@@ -1,10 +1,10 @@
 {
-  "version": "0.0.0.24",
+  "version": "0.0.0.25",
   "release_date": "2026-12-01",
   "homepage": "https://github.com/webronin-inc/PhotoEnjoyer",
-  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v0.0.0.24/PhotoEnjoyer-Setup-0.0.0.24.exe",
-  "sha256": "7c1562a4e2339b6bb56789b8d5c065e13ec0ace3065d9811c9e4fe6db994403f",
-  "notes": "- Меню приложений: тёмная полоса заголовка вместо белой (DWM на Windows 10/11) и честное масштабирование под DPI 100–150 % — текст в карточках больше не налезает друг на друга.\n- Новые разделы в меню: «КП» (коммерческое предложение), «Договор» и «Мероприятия».\n- «КП» и «Договор»: выбор организации — ООО, АНО или ИП — подставляет шапку и реквизиты; поля «Исх. №», дата, «Кому»/«Заказчик», вид экспертизы, объект, вопросы, стоимость (с суммой прописью) и срок; шаблоны заполняют текст в один клик; выбор эксперта подбирает его дипломы и сертификаты с превью; результат сохраняется в Word или PDF.\n- «Мероприятия»: карточка «Новый год» открывает в браузере проект «Тайный Санта» (santa-bureau.layero.app).\n- Для сборки добавлен python-docx (генерация документов) и requirements.txt.",
+  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v0.0.0.25/PhotoEnjoyer-Setup-0.0.0.25.exe",
+  "sha256": "8267f427fff5237157a6d224ebb78dc0c787a0c3f858a17520bbbcef878eab6a",
+  "notes": "- Исправлено: в собранной программе разделы «КП» и «Договор» писали «Раздел пока недоступен в этой сборке. Подробности: No module named docx» — сборка установщика больше не может пройти без python-docx (добавлен в requirements.txt, CI ставит зависимости из него, spec падает с понятной ошибкой, если пакета нет).\n- В requirements.txt добавлен cryptography, от которого зависят вход и проверка подписи обновлений.",
   "plugins": [],
-  "signature": "6OBu9q5IrROfPGxHPT0n65lRjagmAGs3otctlWwDlgpB9n28XyUshVKZEE8vam2Bp8t+a78LXwZFeNiNKjCbDg=="
+  "signature": "3ceOttkOMwc6BmBLE39O8/FE2wknkr8wyWcT8nO/f2TYwBX8In7fxdUekSEXUKPRLatoyH/tjOz2wD6FLh7YAg=="
 }
