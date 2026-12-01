@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 from docx import Document
+from docx.oxml.ns import qn
+from PIL import Image, ImageDraw
 
 from photogrid.documents import money
 from photogrid.documents import models
 from photogrid.documents import templates
+from photogrid.documents import docx_builder
 from photogrid.documents.docx_builder import (
     build_contract_docx, build_proposal_docx, contract_preview_text,
     proposal_preview_text,
@@ -235,11 +238,326 @@ def test_preview_text_has_no_exceptions():
     assert "2.1. Фиксированная плата" in contract_text
 
 
-def test_panel_import_does_not_create_tk():
-    import photogrid.documents.panel as panel
+# ---------------------------------------------------------------- вопросы построчно
+def test_split_questions_line_by_line():
+    assert models.split_questions(["Первый?\n\nВторой?", "  Третий?  "]) == [
+        "Первый?", "Второй?", "Третий?"]
+    assert models.split_questions("") == []
+    assert models.split_questions(None) == []
 
-    assert "DocumentsPanel" not in panel.__dict__   # класс собирается лениво
-    assert panel._PANEL_CLS is None
+    proposal = models.Proposal(firm="ano", questions=[
+        "Первый вопрос?\n\nВторой вопрос?", "Третий вопрос?"])
+    assert proposal.questions == [
+        "Первый вопрос?", "Второй вопрос?", "Третий вопрос?"]
+    assert proposal.question_count == 3
+    assert proposal.numbered_questions() == [
+        "1. Первый вопрос?", "2. Второй вопрос?", "3. Третий вопрос?"]
+
+
+def test_questions_are_separate_paragraphs_in_docx(tmp_path):
+    proposal = _proposal()
+    proposal.questions = [
+        "Какова причина образования следов влаги?\n"
+        "Имеются ли признаки перепланировки?",
+        "",
+        "Какова рыночная стоимость восстановительного ремонта с учётом "
+        "материалов и работ в ценах Калининградской области?",
+    ]
+    path = build_proposal_docx(proposal, tmp_path / "kp_questions.docx")
+    document = Document(path)
+    texts = [paragraph.text.strip() for paragraph in document.paragraphs
+             if paragraph.text.strip()]
+    assert "1. Какова причина образования следов влаги?" in texts
+    assert "2. Имеются ли признаки перепланировки?" in texts
+    assert any(text.startswith("3. Какова рыночная стоимость") for text in texts)
+    # пункты не склеены в один абзац
+    assert not any("\n" in text and text.startswith("1.") for text in texts)
+    # у каждого вопроса свой абзац с отступом первой строки
+    question_paragraphs = [p for p in document.paragraphs
+                           if p.text.strip()[:2] in ("1.", "2.", "3.")]
+    assert len(question_paragraphs) == 3
+    assert all(p.paragraph_format.first_line_indent for p in question_paragraphs)
+
+
+# ---------------------------------------------------------------- виды экспертизы
+def test_area_groups_cover_subcodes_and_data():
+    assert set(models.AREA_GROUPS["stroytech"]["codes"]) == {"16.1", "16.2"}
+    assert set(models.AREA_GROUPS["zemleustroystvo"]["codes"]) == {"27.1", "27.2"}
+    assert set(models.AREA_GROUPS["ocenka"]["codes"]) >= {"34.1", "19.1", "19.2"}
+    assert set(models.AREA_GROUPS["tovaroved"]["codes"]) >= {"12.1", "12.2", "29.1"}
+    assert models.AREA_GROUPS["review"]["kind"] == "review"
+
+    labels = [group["label"] for _key, group in models.area_groups()]
+    for expected in ("Строительно-техническая", "Землеустроительная", "Оценка",
+                     "Финансово-экономическая", "Товароведческая",
+                     "Автотехническая", "Почерковедческая", "Пожарно-техническая",
+                     "Охрана труда", "Лингвистическая",
+                     "Психолого-педагогическая"):
+        assert expected in labels
+    assert "Рецензия" not in labels          # рецензия — отдельный режим
+
+    # все коды справочника есть в реальном experts.json
+    known = {code for code, _short, _kp in models.areas()}
+    for _key, group in models.area_groups():
+        assert set(group["codes"]) <= known
+
+
+def test_area_group_finds_expert_by_subcode():
+    by_group = {expert.key for expert in
+                models.experts_for_area("Строительно-техническая")}
+    assert {"мунько", "матросова"} <= by_group      # сертификаты 16.2
+    assert {"щавелев", "жуков"} <= by_group
+
+    assert models.experts_for_area("stroytech") == models.experts_for_area(
+        "Строительно-техническая")
+    # одиночный код по-прежнему фильтрует по своему коду
+    assert "мунько" in {e.key for e in models.experts_for_area("16.2")}
+    assert "букреев" not in {e.key for e in models.experts_for_area("16.1")}
+
+    proposal = models.Proposal(firm="ano", exam_area="stroytech")
+    assert proposal.exam_area == "stroytech"
+    assert "строительно-техническая" in proposal.exam_kind_full
+    assert models.group_for_code("19.1") == "tovaroved"
+    assert models.group_for_code("34.1") == "ocenka"
+
+
+# ---------------------------------------------------------------- несколько экспертов
+def test_proposal_docx_with_two_experts(tmp_path):
+    proposal = models.Proposal(
+        firm="ano", out_no="1714", out_date="2026-12-01",
+        addressee_lines=["Соломиной Ангелине Владимировне"],
+        exam_area="stroytech", price=135000, term_range="10-15",
+        experts=[models.get_expert("щавелев"), models.get_expert("мунько")],
+    )
+    assert "специалистами" in proposal.experts_header
+    credentials = proposal.effective_credentials
+    assert len(credentials) == 2
+    assert "Щавелевым Сергеем Викторовичем" in credentials[0]
+    assert "Мунько Артемом Сергеевичем" in credentials[1]
+    assert "16.2" in credentials[1]          # подтянулся сертификат «Стройтех»
+
+    path = build_proposal_docx(proposal, tmp_path / "kp_two.docx")
+    text = _document_text(path)
+    assert "специалистами" in text
+    assert "Щавелевым Сергеем Викторовичем" in text
+    assert "Мунько Артемом Сергеевичем" in text
+    expert_paragraphs = [p for p in Document(path).paragraphs
+                         if p.text.startswith("- Щавелевым")
+                         or p.text.startswith("- Мунько")]
+    assert len(expert_paragraphs) == 2      # каждый эксперт — свой абзац
+
+
+# ---------------------------------------------------------------- договор: реквизиты
+def test_contract_passport_and_address_are_separate_lines(tmp_path):
+    contract = models.Contract(
+        firm="ano", contract_no="0870К-2026", price=80000,
+        customers=[models.Customer(
+            kind="физлицо", fio="Головкин Артём Сергеевич",
+            passport="27 24 085618, выдан УМВД России по Калининградской области",
+            address="г. Калининград, ул. 9 Апреля, д. 50, кв. 15",
+        )],
+    )
+    text = _document_text(build_contract_docx(contract, tmp_path / "dog.docx"))
+    assert "Паспорт: 27 24 085618, выдан УМВД России по Калининградской области" in text
+    assert "Адрес: г. Калининград, ул. 9 Апреля, д. 50, кв. 15" in text
+    # это разные строки, а не одно поле «Паспорт и адрес»
+    assert "Паспорт:" in text and "Адрес:" in text
+
+
+# ---------------------------------------------------------------- подпись и печать
+def _fake_png(path: Path, color=(24, 62, 148, 255)) -> Path:
+    image = Image.new("RGBA", (240, 240), (255, 255, 255, 0))
+    ImageDraw.Draw(image).ellipse((8, 8, 232, 232), outline=color, width=8)
+    image.save(path)
+    return path
+
+
+def test_signature_and_stamp_pictures_are_inserted(tmp_path, monkeypatch):
+    signature = _fake_png(tmp_path / "sign_common.png")
+    stamp = _fake_png(tmp_path / "stamp_ano.png", (180, 20, 20, 255))
+    monkeypatch.setattr(docx_builder, "signature_asset", lambda: signature)
+    monkeypatch.setattr(docx_builder, "stamp_asset", lambda firm: stamp)
+
+    path = build_proposal_docx(_proposal(), tmp_path / "kp_sign.docx")
+    document = Document(path)
+    assert len(document.inline_shapes) >= 2          # логотип + подпись
+    anchors = document.element.body.findall(".//" + qn("wp:anchor"))
+    assert anchors                                   # печать поверх строки
+
+    contract = models.Contract(
+        firm="ano", contract_no="1", price=45000,
+        customers=[models.Customer(kind="физлицо", fio="Головкин Артём Сергеевич")],
+    )
+    contract_path = build_contract_docx(contract, tmp_path / "dog_sign.docx")
+    contract_doc = Document(contract_path)
+    assert len(contract_doc.inline_shapes) >= 1
+    assert contract_doc.element.body.findall(".//" + qn("wp:anchor"))
+
+
+def test_missing_signature_files_fall_back_to_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(docx_builder, "signature_asset", lambda: None)
+    monkeypatch.setattr(docx_builder, "stamp_asset", lambda firm: None)
+    path = build_proposal_docx(_proposal(), tmp_path / "kp_no_sign.docx")
+    document = Document(path)
+    assert len(document.inline_shapes) >= 1          # только логотип
+    assert not document.element.body.findall(".//" + qn("wp:anchor"))
+    assert "Е.Н. Щавелева" in _document_text(path)   # текстовая строка подписи
+
+
+# ---------------------------------------------------------------- панель
+@pytest.fixture
+def tk_root():
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("нет дисплея")
+    root.withdraw()
+    yield root
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+
+
+def _panel(root, kind):
+    from photogrid.documents.panel import DocumentsPanel
+    from photogrid.theme import DARK
+
+    widget = DocumentsPanel(root, DARK, kind, lambda: None)
+    widget.pack()
+    widget.start()
+    root.update()
+    return widget
+
+
+def _walk(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from _walk(child)
+
+
+def _label_texts(widget):
+    texts = []
+    for item in _walk(widget):
+        try:
+            if "text" in item.keys():
+                texts.append(str(item.cget("text")))
+        except Exception:
+            continue
+    return texts
+
+
+def test_panel_questions_counter_and_multi_experts(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        panel._set_text(panel.questions_text,
+                        "Первый вопрос?\n\nВторой вопрос?\nТретий вопрос?")
+        panel._update_question_count()
+        assert panel.questions_count.cget("text") == "Вопросов: 3"
+
+        panel._select_expert_keys(["щавелев", "мунько"])
+        assert set(panel._selected_expert_keys()) == {"щавелев", "мунько"}
+        assert len(panel._selected_experts()) == 2
+        assert "Выбрано:" in panel.selected_label.cget("text")
+
+        proposal = panel._make_proposal()
+        assert len(proposal.experts) == 2
+        assert "специалистами" in proposal.experts_header
+        assert proposal.questions == [
+            "Первый вопрос?", "Второй вопрос?", "Третий вопрос?"]
+
+        docs_text = " ".join(_label_texts(panel.docs_inner))
+        assert "Щавелев С.В." in docs_text
+        assert "Мунько А.С." in docs_text
+    finally:
+        panel.destroy()
+
+
+def test_panel_dogovor_has_no_removed_fields_and_separate_passport(tk_root):
+    panel = _panel(tk_root, "dogovor")
+    try:
+        texts = _label_texts(panel)
+        assert "Вид работ" not in texts
+        assert "Объект" not in texts
+        assert "Эксперт" not in texts
+        assert "Паспорт" in texts
+        assert "Адрес" in texts
+
+        panel._set_text(panel.passport_text, "27 24 085618, выдан УМВД")
+        panel._set_text(panel.address_text, "г. Калининград, ул. 9 Апреля, д. 50")
+        panel.out_no_var.set("0870К-2026")
+        panel.price_var.set("80 000")
+        contract = panel._make_contract()
+        customer = contract.customers[0]
+        assert customer.passport == "27 24 085618, выдан УМВД"
+        assert customer.address == "г. Калининград, ул. 9 Апреля, д. 50"
+        assert contract.work_type == "экспертиза"   # поле больше не задаётся
+        assert contract.object_name == ""
+    finally:
+        panel.destroy()
+
+
+def test_panel_import_does_not_create_tk():
+    """Ленивая сборка класса проверяется в чистом процессе: тесты панели
+    (если есть дисплей) могли уже собрать класс в этом интерпретаторе."""
+    code = (
+        "import photogrid.documents.panel as p\n"
+        "print(p._PANEL_CLS is None)\n"
+        "print('DocumentsPanel' in p.__dict__)\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(root),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["True", "False"]
+
+
+@pytest.mark.skipif(not word_available(), reason="Microsoft Word недоступен")
+def test_kp_two_experts_three_questions_fits_one_page(tmp_path):
+    """Типичное КП (2 эксперта, 3 вопроса) должно уложиться в одну страницу.
+
+    Считаем страницы по PDF, который делает сам Word: только так проверяется
+    настоящая вёрстка. Тест идёт отдельным процессом — COM Word нестабилен
+    внутри pytest.
+    """
+    pytest.importorskip("pymupdf")
+    proposal = _proposal()
+    proposal.exam_area = "stroytech"
+    proposal.experts = [
+        models.get_expert("щавелев"), models.get_expert("мунько")]
+    proposal.questions = [
+        "Какова причина образования следов влаги в помещениях кухни и лоджии?",
+        "Имеются ли признаки несанкционированной перепланировки?",
+        "Соответствует ли рыночная стоимость восстановительного ремонта "
+        "действительной стоимости работ с учётом материалов и трудозатрат "
+        "в ценах Калининградской области на дату проведения исследования?",
+    ]
+    docx_path = build_proposal_docx(proposal, tmp_path / "kp_one_page.docx")
+
+    script = r"""
+import sys
+import pymupdf
+from pathlib import Path
+from photogrid.documents.pdf_export import docx_to_pdf
+
+docx_path = Path(sys.argv[1])
+pdf_path = docx_path.with_suffix(".pdf")
+docx_to_pdf(docx_path, pdf_path, timeout=120)
+with pymupdf.open(pdf_path) as document:
+    print(document.page_count)
+"""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(docx_path)],
+        cwd=str(root), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=180,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "1", (result.stdout, result.stderr)
 
 
 @pytest.mark.skipif(not word_available(), reason="Microsoft Word недоступен")

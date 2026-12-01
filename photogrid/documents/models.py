@@ -21,6 +21,8 @@ __all__ = [
     "Firm", "Expert", "ExpertDoc", "Customer", "Proposal", "Contract",
     "load_firms", "firms", "get_firm", "load_experts", "experts", "get_expert",
     "areas", "area_info", "resolve_area", "experts_for_area", "docs_for_expert",
+    "AREA_GROUPS", "area_group_key", "area_groups", "area_codes", "group_for_code",
+    "split_questions", "sign_dir", "sign_asset", "stamp_asset", "signature_asset",
     "format_date_dot", "format_date_long", "parse_date", "MONTHS_GENITIVE",
     "INTRO_MODES", "PAYMENT_MODES", "TERM_PHRASES",
 ]
@@ -52,6 +54,93 @@ TERM_PHRASES = (
     "Срок изготовления экспертизы –",
     "Срок проведения работ –",
 )
+
+
+# ------------------------------------------------------------------ виды экспертизы
+# Пользовательский справочник: в панели и в КП показываем не коды Минюста, а
+# понятные виды экспертизы. Один вид может включать несколько кодов, потому что
+# «строительно-техническая» в данных — это 16.1 (технические исследования) и
+# 16.2 (стоимостные). Из-за этого сертификат 16.2 раньше не находился в виде
+# 16.1, хотя эксперт один и тот же.
+#
+# Наборы кодов сверены с ``direction_codes`` в data/experts.json: у «Товароведческой»
+# в ТЗ были только 12.1/12.2/29.1, но товароведческие сертификаты в данных
+# помечены 19.1/19.2 — добавляем их, иначе специалисты-товароведы не находятся.
+AREA_GROUPS = {
+    "stroytech": {
+        "label": "Строительно-техническая",
+        "codes": ("16.1", "16.2"),
+        "kind": "area",
+    },
+    "zemleustroystvo": {
+        "label": "Землеустроительная",
+        "codes": ("27.1", "27.2"),
+        "kind": "area",
+    },
+    "ocenka": {
+        "label": "Оценка",
+        "codes": ("34.1", "19.1", "19.2"),
+        "kind": "area",
+    },
+    "finance": {
+        "label": "Финансово-экономическая",
+        "codes": ("17.2",),
+        "kind": "area",
+    },
+    "tovaroved": {
+        "label": "Товароведческая",
+        "codes": ("19.1", "19.2", "12.1", "12.2", "29.1"),
+        "kind": "area",
+    },
+    "avto": {
+        "label": "Автотехническая",
+        "codes": ("18.1",),
+        "kind": "area",
+    },
+    "poch": {
+        "label": "Почерковедческая",
+        "codes": ("1.1",),
+        "kind": "area",
+    },
+    "pozh": {
+        "label": "Пожарно-техническая",
+        "codes": ("14.1",),
+        "kind": "area",
+    },
+    "ohrana": {
+        "label": "Охрана труда",
+        "codes": ("13.1",),
+        "kind": "area",
+    },
+    "lingvo": {
+        "label": "Лингвистическая",
+        "codes": ("26.1",),
+        "kind": "area",
+    },
+    "psycho": {
+        "label": "Психолого-педагогическая",
+        "codes": ("психо",),
+        "kind": "area",
+    },
+    # рецензия — не вид экспертизы, а отдельный режим работы панели
+    "review": {
+        "label": "Рецензия",
+        "codes": (),
+        "kind": "review",
+    },
+}
+
+# Основная группа для кода: по ней выбираем вид в форме при применении шаблона.
+# 19.1/19.2 входят сразу в «Оценку» (по ТЗ) и в «Товароведческую» (по данным),
+# поэтому для шаблона «Товароведение» важна именно товароведческая группа.
+_GROUP_BY_CODE = {
+    "16.1": "stroytech", "16.2": "stroytech",
+    "27.1": "zemleustroystvo", "27.2": "zemleustroystvo",
+    "34.1": "ocenka", "19.1": "tovaroved", "19.2": "tovaroved",
+    "17.2": "finance", "12.1": "tovaroved", "12.2": "tovaroved",
+    "29.1": "tovaroved", "18.1": "avto", "1.1": "poch",
+    "14.1": "pozh", "13.1": "ohrana", "26.1": "lingvo", "психо": "psycho",
+}
 
 
 # ------------------------------------------------------------------ пути и JSON
@@ -95,6 +184,34 @@ def _logo_path(raw) -> Path | None:
         return None
     path = data_dir() / Path(str(raw)).name
     return path if path.exists() else None
+
+
+def sign_dir() -> Path:
+    """Папка с печатями и подписью: data/sign (может ещё не существовать)."""
+    return data_dir() / "sign"
+
+
+def sign_asset(name: str) -> Path | None:
+    """Путь к картинке подписи/печати, если файл уже положили рядом с данными.
+
+    Третий агент готовит ``data/sign/*.png`` параллельно, поэтому отсутствие
+    файла — штатная ситуация: документ собирается только с текстовой подписью.
+    """
+    if not name:
+        return None
+    path = sign_dir() / Path(str(name)).name
+    return path if path.exists() else None
+
+
+def stamp_asset(firm) -> Path | None:
+    """Печать организации: stamp_ooo.png / stamp_ano.png / stamp_ip.png."""
+    key = getattr(firm, "key", firm)
+    return sign_asset(f"stamp_{key}.png")
+
+
+def signature_asset() -> Path | None:
+    """Общая подпись руководителя: sign_common.png."""
+    return sign_asset("sign_common.png")
 
 
 # ------------------------------------------------------------------ даты
@@ -463,21 +580,24 @@ class Expert:
     def previews_count(self) -> int:
         return sum(1 for doc in self.documents if doc.has_preview)
 
-    def doc_matches_area(self, doc: ExpertDoc, area: str) -> bool:
+    def doc_matches_area(self, doc: ExpertDoc, area) -> bool:
         if not area:
             return True
-        code = resolve_area(area)
-        return code in (doc.direction_code, doc.area_code) or code in self.direction_codes
+        codes = area_codes(area)
+        return (
+            any(code in (doc.direction_code, doc.area_code) for code in codes)
+            or any(code in self.direction_codes for code in codes)
+        )
 
     def docs_for_area(self, area: str = "") -> list[ExpertDoc]:
         """Документы, относящиеся к виду экспертизы (дипломы — всегда)."""
         if not area:
             return list(self.documents)
-        code = resolve_area(area)
+        codes = area_codes(area)
         result = [
             doc for doc in self.documents
             if doc.kind == "диплом"
-            or code in (doc.direction_code, doc.area_code)
+            or any(code in (doc.direction_code, doc.area_code) for code in codes)
             or not doc.direction_code and not doc.area_code
         ]
         return result or list(self.documents)
@@ -485,21 +605,21 @@ class Expert:
     def credential_text(self, area: str = "") -> str:
         """Абзац «- ФИО - имеющим(ей) …» для блока экспертов КП."""
         name = self.name_instrumental or self.name
-        code = resolve_area(area) if area else ""
+        codes = area_codes(area) if area else ()
         fallback = ""
         for quote in self.kp_credential_quotes:
             text = (quote or "").strip()
             if not text.startswith(f"- {name}"):
                 continue
-            if not code or code in text:
-                return text.rstrip(".") + "."
-            if code in self.direction_codes and not fallback:
+            if not codes or any(code in text for code in codes):
+                return _normalize_spaces(text.rstrip(".")) + "."
+            if any(code in self.direction_codes for code in codes) and not fallback:
                 fallback = text
         if fallback:
-            return fallback.rstrip(".") + "."
-        return self._build_credential(code)
+            return _normalize_spaces(fallback.rstrip(".")) + "."
+        return self._build_credential(codes)
 
-    def _build_credential(self, area: str) -> str:
+    def _build_credential(self, codes=()) -> str:
         female = self.is_female
         having = "имеющей" if female else "имеющим"
         bits: list[str] = [f"- {self.name_instrumental or self.name} - {having} высшее образование"]
@@ -520,7 +640,10 @@ class Expert:
         certs = [
             doc for doc in self.documents
             if doc.kind == "сертификат"
-            and (not area or area in (doc.direction_code, doc.area_code))
+            and (
+                not codes
+                or any(code in (doc.direction_code, doc.area_code) for code in codes)
+            )
         ]
         cert_bits = []
         for doc in certs[:3]:
@@ -533,7 +656,7 @@ class Expert:
                 cert_bits.append(f"Сертификат «{doc.title}»")
         if cert_bits:
             bits.append("; " + "; ".join(cert_bits))
-        return "".join(bits) + "."
+        return _normalize_spaces("".join(bits)) + "."
 
     def to_dict(self) -> dict:
         return {
@@ -594,6 +717,33 @@ def _areas_raw() -> dict:
     return _read_json("experts.json").get("areas") or {}
 
 
+def area_group_key(value) -> str:
+    """Ключ вида экспертизы по ключу, русской подписи или коду направления."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text in AREA_GROUPS:
+        return text
+    for key, group in AREA_GROUPS.items():
+        if text == group["label"].lower():
+            return key
+    code = resolve_area(value)
+    return _GROUP_BY_CODE.get(code, "") if code else ""
+
+
+def area_groups(kind: str = "area") -> list[tuple[str, dict]]:
+    """Виды экспертизы для выпадающего списка (по умолчанию без «Рецензии»)."""
+    return [
+        (key, group) for key, group in AREA_GROUPS.items()
+        if not kind or group.get("kind") == kind
+    ]
+
+
+def group_for_code(code: str) -> str:
+    """Основной вид экспертизы для кода направления (для шаблонов панели)."""
+    return _GROUP_BY_CODE.get(resolve_area(code), "")
+
+
 def areas() -> list[tuple[str, str, str]]:
     """Справочник: [(код, короткое имя, формулировка КП), …]."""
     return [
@@ -628,29 +778,56 @@ def resolve_area(value: str) -> str:
     return ""
 
 
-def area_info(value: str) -> dict:
-    """Словарь направления: name / short / kp; пустой dict, если не найдено."""
+def area_codes(value) -> tuple[str, ...]:
+    """Коды направления: для вида экспертизы — все его коды, для кода — он сам."""
+    text = str(value or "").strip().lower()
+    raw = _areas_raw()
+    if text in raw:
+        return (text,)
+    key = area_group_key(value)
+    if key:
+        return tuple(AREA_GROUPS[key]["codes"])
+    code = resolve_area(value)
+    return (code,) if code else ()
+
+
+def area_info(value) -> dict:
+    """Словарь направления: name / short / kp; пустой dict, если не найдено.
+
+    Для вида экспертизы берём формулировки первого (основного) кода, а
+    короткое имя — русскую подпись вида: «Строительно-техническая».
+    """
+    key = area_group_key(value)
+    if key:
+        group = AREA_GROUPS[key]
+        codes = group["codes"]
+        info = dict(_areas_raw().get(codes[0]) or {}) if codes else {}
+        info["name"] = group["label"]
+        info["short"] = group["label"].lower()
+        return info
     code = resolve_area(value)
     return dict(_areas_raw().get(code) or {})
 
 
-def experts_for_area(area: str) -> list[Expert]:
-    """Эксперты, у которых есть документы по данному направлению.
+def experts_for_area(area) -> list[Expert]:
+    """Эксперты, у которых есть документы по виду экспертизы или коду.
 
-    Сортировка: сначала те, у кого больше документов с этим кодом, затем
-    по числу документов всего и по ФИО.
+    Принимает и ключ/подпись вида («Строительно-техническая», ``stroytech``),
+    и одиночный код («16.2»). Сортировка: сначала те, у кого больше документов
+    по этим кодам, затем по числу документов всего и по ФИО.
     """
-    code = resolve_area(area)
+    codes = area_codes(area)
     scored = []
     for expert in load_experts():
         own = 0
-        if code and code in expert.direction_codes:
-            own += 2
-        own += sum(
-            1 for doc in expert.documents
-            if code and code in (doc.direction_code, doc.area_code)
-        )
-        if not code or own:
+        for code in codes:
+            if code in expert.direction_codes:
+                own += 2
+            own += sum(
+                1 for doc in expert.documents
+                if code in (doc.direction_code, doc.area_code)
+            )
+        if not codes or own:
             scored.append((own, len(expert.documents), expert))
     scored.sort(key=lambda item: (-item[0], -item[1], item[2].name))
     return [item[2] for item in scored]
@@ -663,6 +840,31 @@ def _as_str_list(value) -> list[str]:
     if isinstance(value, str):
         return [line.strip() for line in value.splitlines() if line.strip()]
     return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _normalize_spaces(text) -> str:
+    """Схлопнуть переводы строк и длинные пробелы в цитатах экспертов."""
+    return " ".join(str(text or "").split())
+
+
+def split_questions(value) -> list[str]:
+    """Разбить вопросы построчно: каждая непустая строка — отдельный вопрос.
+
+    В поле панели и в шаблонах вопросы пишут с новой строки, но в модель
+    иногда приходит список строк, каждая из которых сама содержит переводы
+    строк (из JSON или шаблона). Раньше такой «пакет» считался одним вопросом
+    и склеивался в DOCX — теперь режем всегда, пустые строки игнорируем.
+    """
+    if not value:
+        return []
+    chunks = [value] if isinstance(value, str) else [str(item) for item in value]
+    result: list[str] = []
+    for chunk in chunks:
+        for line in chunk.splitlines():
+            line = " ".join(line.split())
+            if line:
+                result.append(line)
+    return result
 
 
 # Морфология ограничена справочником направлений: для «судебная
@@ -754,9 +956,16 @@ class Proposal:
             self.firm = get_firm(self.firm)
         self.out_date = parse_date(self.out_date, date.today())
         self.request_date = parse_date(self.request_date)
-        self.exam_area = resolve_area(self.exam_area) or self.exam_area
+        # явный код направления оставляем кодом, вид экспертизы — ключом вида
+        area_text = str(self.exam_area or "").strip().lower()
+        if area_text in _areas_raw():
+            self.exam_area = resolve_area(area_text)
+        else:
+            self.exam_area = area_group_key(area_text) or (
+                resolve_area(area_text) or self.exam_area)
         self.addressee_lines = _as_str_list(self.addressee_lines)
-        self.questions = _as_str_list(self.questions)
+        # каждая непустая строка — отдельный вопрос (не склеиваем в один)
+        self.questions = split_questions(self.questions)
         self.attachments = _as_str_list(self.attachments)
         self.expert_credentials = _as_str_list(self.expert_credentials)
         if not self.exam_kind:
@@ -916,13 +1125,15 @@ class Proposal:
         return f"На Ваш запрос сообщаем, что {where} возможно {verb} {kind}{obj}, {tail}"
 
     # ---- вопросы
+    @property
+    def question_count(self) -> int:
+        """Сколько вопросов реально уйдёт в документ."""
+        return len(split_questions(self.questions))
+
     def numbered_questions(self) -> list[str]:
-        """Готовые строки вопросов с выбранной нумерацией."""
+        """Готовые строки вопросов: одна строка — один вопрос."""
         result = []
-        for index, question in enumerate(self.questions, 1):
-            question = question.strip()
-            if not question:
-                continue
+        for index, question in enumerate(split_questions(self.questions), 1):
             if self.questions_numbering == "1)":
                 result.append(f"{index}) {question}")
             elif self.questions_numbering == "1":

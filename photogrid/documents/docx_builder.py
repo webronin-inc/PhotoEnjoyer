@@ -14,14 +14,16 @@ from pathlib import Path
 
 from docx import Document
 from docx.enum.section import WD_ORIENT
-from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
+from docx.enum.table import (
+    WD_ALIGN_VERTICAL, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT,
+)
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt, RGBColor
+from docx.shared import Cm, Mm, Pt, RGBColor
 
 from .models import (
-    Contract, Firm, Proposal, format_date_dot,
+    Contract, Firm, Proposal, format_date_dot, signature_asset, stamp_asset,
 )
 from .templates import (
     CONTRACT_SECTIONS, ELECTRONIC_ITEM, FACSIMILE_ITEM,
@@ -37,6 +39,17 @@ FONT = "Times New Roman"
 KP_FONT_SIZE = {"ooo": 13.5, "ano": 12.5, "ip": 14.0}
 CONTRACT_FONT_SIZE = 12.0
 KP_LINE_SPACING = {"ooo": 1.15, "ano": 1.15, "ip": 1.15}
+
+# Ширины картинок в месте подписи (мм). Печать чуть шире подписи и слегка
+# перекрывает строку «____________»; подпись стоит над строкой ФИО.
+# Для договора размеры прежние, для КП — компактные: документ должен
+# укладываться на одну страницу при типичном содержимом.
+SIGNATURE_WIDTH_MM = 36
+STAMP_WIDTH_MM = 40
+KP_SIGNATURE_WIDTH_MM = 27
+KP_STAMP_WIDTH_MM = 35
+# Высота блока подписи КП: подпись (≈22 мм) + строка ФИО (≈5 мм).
+KP_SIGNATURE_BLOCK_MM = 28
 
 
 # ------------------------------------------------------------------ низкий уровень
@@ -211,6 +224,145 @@ def _wrap_words(text, max_len=34):
     return lines
 
 
+# ------------------------------------------------------------------ подпись и печать
+def _add_inline_picture(paragraph, path, width_mm):
+    """Обычная (встроенная) картинка — занимает место в строке, ничего не кроет."""
+    run = paragraph.add_run()
+    run.add_picture(str(path), width=Mm(width_mm))
+    return run
+
+
+def _add_floating_picture(paragraph, path, width_mm, x_mm, y_mm, behind=False):
+    """Картинка «поверх текста» с точным смещением от абзаца.
+
+    python-docx умеет только inline-картинки; печать должна слегка перекрывать
+    строку подписи, поэтому inline заменяем на ``wp:anchor`` с ``wrapNone``.
+    Координаты: X — от колонки, Y — от верха абзаца (можно отрицательные).
+    """
+    run = paragraph.add_run()
+    shape = run.add_picture(str(path), width=Mm(width_mm))
+    inline = shape._inline
+
+    anchor = OxmlElement("wp:anchor")
+    for name, value in (
+        ("distT", "0"), ("distB", "0"), ("distL", "0"), ("distR", "0"),
+        ("simplePos", "0"), ("relativeHeight", "251658240"),
+        ("behindDoc", "1" if behind else "0"), ("locked", "0"),
+        ("layoutInCell", "1"), ("allowOverlap", "1"),
+    ):
+        anchor.set(name, value)
+
+    # Word без wp:simplePos и wp:effectExtent считает документ повреждённым
+    # (проверено открытием через COM) — поэтому повторяем структуру Word.
+    simple_pos = OxmlElement("wp:simplePos")
+    simple_pos.set("x", "0")
+    simple_pos.set("y", "0")
+    anchor.append(simple_pos)
+
+    position_h = OxmlElement("wp:positionH")
+    position_h.set("relativeFrom", "column")
+    offset_h = OxmlElement("wp:posOffset")
+    offset_h.text = str(int(Mm(x_mm).emu))
+    position_h.append(offset_h)
+    anchor.append(position_h)
+
+    position_v = OxmlElement("wp:positionV")
+    position_v.set("relativeFrom", "paragraph")
+    offset_v = OxmlElement("wp:posOffset")
+    offset_v.text = str(int(Mm(y_mm).emu))
+    position_v.append(offset_v)
+    anchor.append(position_v)
+
+    children = {child.tag.split("}")[-1]: child for child in list(inline)}
+    anchor.append(children["extent"])
+    if "effectExtent" in children:
+        anchor.append(children["effectExtent"])
+    else:
+        effect = OxmlElement("wp:effectExtent")
+        for edge in ("l", "t", "r", "b"):
+            effect.set(edge, "0")
+        anchor.append(effect)
+    anchor.append(OxmlElement("wp:wrapNone"))
+    if "docPr" in children:
+        anchor.append(children["docPr"])
+    anchor.append(OxmlElement("wp:cNvGraphicFramePr"))
+    if "graphic" in children:
+        anchor.append(children["graphic"])
+    # inline лежит внутри w:drawing; там же по схеме должен быть wp:anchor
+    inline.getparent().replace(inline, anchor)
+    return anchor
+
+
+def _add_signature_cell(cell, firm, size, line_text, first=True,
+                        prefix="____________ ", with_line=True,
+                        align=WD_ALIGN_PARAGRAPH.RIGHT, reserve_pt=0,
+                        signature_width_mm=SIGNATURE_WIDTH_MM,
+                        stamp_width_mm=STAMP_WIDTH_MM,
+                        stamp_y_mm=-27, stamp_x_mm=None,
+                        line_spacing=None):
+    """Блок «подпись + печать»: подпись над строкой, печать поверх строки.
+
+    Если картинок ещё нет (их готовит другой модуль), печатается только
+    текстовая строка — документ собирается без ошибок.
+    """
+    signature = signature_asset()
+    if reserve_pt:
+        spacer = _cell_paragraph(cell, first)
+        first = False
+        spacer.paragraph_format.space_before = Pt(0)
+        spacer.paragraph_format.space_after = Pt(reserve_pt)
+        _add_run(spacer, "", max(1.0, size - 4))
+
+    if signature:
+        p = _cell_paragraph(cell, first)
+        first = False
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        if line_spacing is not None:
+            p.paragraph_format.line_spacing = line_spacing
+        try:
+            _add_inline_picture(p, signature, signature_width_mm)
+        except Exception:
+            # файл могли недописать/повредить — остаётся текстовая подпись
+            pass
+
+    if with_line:
+        p = _cell_paragraph(cell, first)
+        first = False
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        if line_spacing is not None:
+            p.paragraph_format.line_spacing = line_spacing
+        _add_run(p, prefix, size)
+        _add_run(p, line_text, size)
+    else:
+        p = _cell_paragraph(cell, first)
+        first = False
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        if line_spacing is not None:
+            p.paragraph_format.line_spacing = line_spacing
+        _add_run(p, line_text, size)
+
+    stamp = stamp_asset(firm)
+    if stamp:
+        # печать стоит рядом с подписью и заходит на строку «____________»;
+        # имя справа остаётся открытым
+        try:
+            _add_floating_picture(
+                p, stamp, stamp_width_mm,
+                x_mm=(0 if align != WD_ALIGN_PARAGRAPH.LEFT else 32)
+                if stamp_x_mm is None else stamp_x_mm,
+                y_mm=stamp_y_mm,
+            )
+        except Exception:
+            pass
+    return first
+
+
 # ------------------------------------------------------------------ шапка
 def _add_header(document, firm: Firm, size, text_width):
     table = document.add_table(rows=1, cols=2)
@@ -309,16 +461,18 @@ def _add_kp_body(document, proposal: Proposal, size, line):
     justify = WD_ALIGN_PARAGRAPH.JUSTIFY
 
     p = _para(document, proposal.compose_intro(), size, align=justify,
-              first_line=1.0, space_before=6, space_after=6, line=line)
+              first_line=1.0, space_before=4, space_after=4, line=line)
+    # каждый вопрос — отдельный абзац со своим номером и отступом;
+    # длинный вопрос переносится внутри абзаца, пустые строки уже отброшены
     for line_text in proposal.numbered_questions():
         _para(document, line_text, size, align=justify, first_line=1.0,
-              space_after=0, line=line)
+              space_after=2, line=line)
 
     prefix, strong, suffix = proposal.price_parts
     p = document.add_paragraph()
     p.alignment = justify
     p.paragraph_format.first_line_indent = Cm(1.0)
-    p.paragraph_format.space_before = Pt(8)
+    p.paragraph_format.space_before = Pt(4)
     p.paragraph_format.space_after = Pt(4)
     p.paragraph_format.line_spacing = line
     _add_run(p, prefix, size)
@@ -329,7 +483,7 @@ def _add_kp_body(document, proposal: Proposal, size, line):
     p = document.add_paragraph()
     p.alignment = justify
     p.paragraph_format.first_line_indent = Cm(1.0)
-    p.paragraph_format.space_after = Pt(4)
+    p.paragraph_format.space_after = Pt(3)
     p.paragraph_format.line_spacing = line
     _add_run(p, prefix, size)
     _add_run(p, strong, size, bold=True)
@@ -339,7 +493,7 @@ def _add_kp_body(document, proposal: Proposal, size, line):
         p = document.add_paragraph()
         p.alignment = justify
         p.paragraph_format.first_line_indent = Cm(1.0)
-        p.paragraph_format.space_before = Pt(8)
+        p.paragraph_format.space_before = Pt(4)
         p.paragraph_format.space_after = Pt(2)
         p.paragraph_format.line_spacing = line
         _add_run(p, proposal.experts_header, size, bold=True, underline=True)
@@ -348,21 +502,22 @@ def _add_kp_body(document, proposal: Proposal, size, line):
 
     if proposal.sro_line:
         _para(document, proposal.sro_line, size, align=justify, first_line=1.0,
-              space_before=6, space_after=0, line=line)
+              space_before=4, space_after=0, line=line)
 
     attachments = proposal.effective_attachments
     if attachments:
-        _para(document, proposal.effective_attachments_header, size, bold=True,
-              align=justify, first_line=1.0, space_before=8, space_after=0, line=line)
+        header = _para(document, proposal.effective_attachments_header, size,
+                       bold=True, align=justify, first_line=1.0,
+                       space_before=4, space_after=0, line=line)
+        header.paragraph_format.keep_with_next = True
         for item in attachments:
-            _para(document, item, size, align=justify, first_line=1.0,
-                  space_after=0, line=line)
+            p = _para(document, item, size, align=justify, first_line=1.0,
+                      space_after=0, line=line)
+            # «Приложения:» не должно остаться без подписи на пустой странице
+            p.paragraph_format.keep_with_next = True
 
     if proposal.effective_signature_prefix:
-        _para(document, proposal.effective_signature_prefix, size, align=justify,
-              space_before=26, space_after=0, line=line)
-        _para(document, "", size, space_after=6, line=line)
-        _para(document, proposal.firm.signature_lines[-1], size, align=justify, line=line)
+        _add_kp_signature_with_prefix(document, proposal, size, line)
     else:
         _add_signature(document, proposal, size, line)
 
@@ -375,7 +530,7 @@ def _add_expert_paragraph(document, credential, size, line):
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     p.paragraph_format.first_line_indent = Cm(1.0)
     p.paragraph_format.space_before = Pt(0)
-    p.paragraph_format.space_after = Pt(1)
+    p.paragraph_format.space_after = Pt(0)
     p.paragraph_format.line_spacing = line
     if text.startswith("- "):
         text = text[2:]
@@ -395,28 +550,88 @@ def _add_expert_paragraph(document, credential, size, line):
         _add_run(p, "- " + text, size)
 
 
+def _signature_table_height(table, height_mm):
+    """Зафиксировать высоту строки подписи и запретить её разрыв."""
+    row = table.rows[0]
+    row.height = Mm(height_mm)
+    row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
+    tr_pr = row._tr.get_or_add_trPr()
+    if tr_pr.find(qn("w:cantSplit")) is None:
+        tr_pr.append(OxmlElement("w:cantSplit"))
+
+
 def _add_signature(document, proposal: Proposal, size, line):
+    """Компактная подпись КП: должность слева, подпись/печать справа.
+
+    Блок занимает около 28 мм: подпись 27 мм над строкой ФИО, печать 35 мм
+    стоит рядом и слегка заходит на строку. Так КП с 2 экспертами и 3
+    вопросами укладывается на одну страницу.
+    """
     lines = proposal.firm.signature_lines
     if not lines:
         return
-    _para(document, "", size, space_before=22, space_after=0, line=line)
+    # минимальный зазор: печать не должна заходить на «Приложения»
+    spacer = _para(document, "", 2, space_after=0, line=1.0)
+    spacer.paragraph_format.space_before = Pt(2)
+    spacer.paragraph_format.keep_with_next = True
+
     table = document.add_table(rows=1, cols=2)
     _no_borders(table)
     text_width = _text_width(proposal.firm)
     _fixed_table(table, [text_width * 0.54, text_width * 0.46])
+    _cell_margins(table, 0, 0, 0, 0)
     left, right = table.rows[0].cells
     left.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
     right.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
-    position_lines = lines[:-1]
+
     first = True
-    for text in position_lines:
+    for text in lines[:-1]:
         p = _cell_paragraph(left, first)
         first = False
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.line_spacing = 1.0
+        p.paragraph_format.keep_with_next = True
         _add_run(p, text, size)
-    p = _cell_paragraph(right)
-    p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    _add_run(p, "____________ ", size)
-    _add_run(p, lines[-1], size)
+
+    _add_signature_cell(
+        right, proposal.firm, size, lines[-1], first=True,
+        signature_width_mm=KP_SIGNATURE_WIDTH_MM,
+        stamp_width_mm=KP_STAMP_WIDTH_MM,
+        stamp_y_mm=-22, stamp_x_mm=0, line_spacing=1.0)
+
+    if signature_asset():
+        _signature_table_height(table, KP_SIGNATURE_BLOCK_MM)
+
+
+def _add_kp_signature_with_prefix(document, proposal: Proposal, size, line):
+    """Компактная подпись КП для ИП: «С уважением,» и имя."""
+    firm = proposal.firm
+    prefix = proposal.effective_signature_prefix
+    if prefix:
+        _para(document, prefix, size, align=WD_ALIGN_PARAGRAPH.LEFT,
+              space_before=12, space_after=0, line=1.0)
+    lines = firm.signature_lines
+    if not lines:
+        return
+    spacer = _para(document, "", 2, space_after=0, line=1.0)
+    spacer.paragraph_format.space_before = Pt(2)
+    spacer.paragraph_format.keep_with_next = True
+
+    text_width = _text_width(firm)
+    table = document.add_table(rows=1, cols=1)
+    _no_borders(table)
+    _fixed_table(table, [text_width])
+    _cell_margins(table, 0, 0, 0, 0)
+    cell = table.rows[0].cells[0]
+    _add_signature_cell(
+        cell, firm, size, lines[-1], first=True,
+        with_line=False, align=WD_ALIGN_PARAGRAPH.LEFT,
+        signature_width_mm=KP_SIGNATURE_WIDTH_MM,
+        stamp_width_mm=KP_STAMP_WIDTH_MM,
+        stamp_y_mm=-22, stamp_x_mm=32, line_spacing=1.0)
+    if signature_asset():
+        _signature_table_height(table, KP_SIGNATURE_BLOCK_MM)
 
 
 def build_proposal_docx(proposal: Proposal, path) -> Path:
@@ -434,7 +649,8 @@ def build_proposal_docx(proposal: Proposal, path) -> Path:
     _para(document, "", size, space_after=2, line=line)
 
     p = _para(document, proposal.effective_title, size + 0.5, bold=True,
-              align=WD_ALIGN_PARAGRAPH.CENTER, space_before=8, space_after=8, line=line)
+              align=WD_ALIGN_PARAGRAPH.CENTER, space_before=4, space_after=6,
+              line=line)
     p.paragraph_format.keep_with_next = True
     _add_kp_body(document, proposal, size, line)
 
@@ -540,6 +756,13 @@ def _add_contract_requisites(document, contract: Contract, size, text_width):
 
     first = True
     for line in contract.executor_requisites:
+        if line.strip().startswith("_____"):
+            # последняя строка реквизитов — место подписи: подпись и печать
+            first = _add_signature_cell(
+                left, contract.firm, size - 1.5,
+                contract.firm.signatory_name_short, first=first,
+                prefix="_____________________ ", reserve_pt=70)
+            continue
         p = _cell_paragraph(left, first)
         first = False
         p.paragraph_format.space_after = Pt(0)

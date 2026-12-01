@@ -21,8 +21,9 @@ from .docx_builder import (
     proposal_preview_text,
 )
 from .models import (
-    PAYMENT_MODES, TERM_PHRASES, Contract, Customer, Proposal, areas,
-    experts_for_area, format_date_dot, parse_date,
+    PAYMENT_MODES, TERM_PHRASES, Contract, Customer, Proposal,
+    area_groups, experts_for_area, format_date_dot, group_for_code,
+    parse_date, split_questions,
 )
 from .templates import fill_template, templates_for
 
@@ -33,6 +34,8 @@ ImageTk = None
 GradientButton = None
 enable_mousewheel = None
 _PanelScrollbar = None
+_Card = None
+_ExpertPicker = None
 _PANEL_CLS = None
 
 
@@ -44,14 +47,36 @@ CONDITIONS = [
 ]
 
 
+def _experts_count(count: int) -> str:
+    """«7 экспертов», «3 эксперта», «1 эксперт» — подпись в выпадающем списке."""
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} эксперт"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return f"{count} эксперта"
+    return f"{count} экспертов"
+
+
+def _short_name(expert) -> str:
+    """«Щавелев С.В.» — компактная подпись выбранного эксперта."""
+    parts = (expert.name or "").split()
+    if len(parts) >= 3:
+        return f"{parts[0]} {parts[1][0]}.{parts[2][0]}."
+    if len(parts) == 2:
+        return f"{parts[0]} {parts[1][0]}."
+    return expert.name or ""
+
+
 def _panel_class():
     """Собрать класс панели после импорта Tkinter/Pillow."""
-    global tk, Image, ImageTk, GradientButton, enable_mousewheel, _PanelScrollbar, _PANEL_CLS
+    global tk, Image, ImageTk, GradientButton, enable_mousewheel, _PanelScrollbar
+    global _Card, _ExpertPicker, _PANEL_CLS
     if _PANEL_CLS is not None:
         return _PANEL_CLS
     import tkinter as tk  # noqa: PLC0415 — отложенный импорт
     from PIL import Image, ImageTk  # noqa: PLC0415
-    from ..ui_widgets import GradientButton, enable_mousewheel  # noqa: PLC0415
+    from ..ui_widgets import (  # noqa: PLC0415
+        GradientButton, enable_mousewheel, rounded_rect,
+    )
 
     class PanelScrollbar(tk.Canvas):
         """Тонкая полоса прокрутки в палитре панели.
@@ -136,6 +161,214 @@ def _panel_class():
                 self._command("scroll", int(-event.delta / 120), "units")
             return "break"
 
+    class RoundedCard(tk.Canvas):
+        """Карточка со скруглёнными углами: фон рисуем на Canvas, контент — Frame.
+
+        Внутри карточки — обычный Frame; он получает размер холста минус
+        отступы, поэтому содержимое не наезжает на скругления.
+        """
+
+        def __init__(self, master, palette, padding=12, radius=14):
+            super().__init__(master, bg=palette["bg"], highlightthickness=0,
+                             bd=0, takefocus=0)
+            self._palette = palette
+            self._padding = padding
+            self._radius = radius
+            self.body = tk.Frame(self, bg=palette["surface"])
+            self._window = self.create_window(
+                padding, padding, window=self.body, anchor="nw")
+            self.bind("<Configure>", self._on_resize, add="+")
+
+        def _on_resize(self, event):
+            self.delete("card-bg")
+            rounded_rect(self, 1, 1, max(2, event.width - 1),
+                         max(2, event.height - 1), radius=self._radius,
+                         fill=self._palette["surface"],
+                         outline=self._palette["border"], width=1,
+                         tags="card-bg")
+            self.tag_lower("card-bg")
+            self.itemconfigure(
+                self._window,
+                width=max(1, event.width - 2 * self._padding),
+                height=max(1, event.height - 2 * self._padding),
+            )
+
+    class ExpertPicker(tk.Canvas):
+        """Список экспертов с чекбоксами: клик — отметка, Shift — диапазон.
+
+        Обычный Listbox не умеет показывать чекбоксы, а Treeview в тёмной теме
+        выглядит чужеродно. Рисуем строки сами: чекбокс, ФИО и число документов.
+        """
+
+        def __init__(self, master, palette, px, font, on_change):
+            self._palette = palette
+            self._px = px
+            self._font = font
+            self._on_change = on_change
+            self._row = px(26)
+            super().__init__(master, bg=palette["surface_alt"],
+                             height=self._row * 4, highlightthickness=0,
+                             bd=0, takefocus=0, cursor="hand2")
+            self._experts = []
+            self._selected = []
+            self._anchor = None
+            self._hover = -1
+            self._font_obj = None
+            self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+            self.bind("<Button-1>", self._on_click)
+            self.bind("<Motion>", self._on_motion)
+            self.bind("<Leave>", self._on_leave)
+            self.bind("<MouseWheel>", self._on_wheel)
+
+        # ---- данные
+        @property
+        def experts(self):
+            return list(self._experts)
+
+        def selected_keys(self):
+            return list(self._selected)
+
+        def selected_experts(self):
+            return [expert for expert in self._experts
+                    if expert.key in self._selected]
+
+        def set_experts(self, experts, keys=()):
+            self._experts = list(experts or [])
+            wanted = set(keys or ())
+            self._selected = [e.key for e in self._experts if e.key in wanted]
+            self._anchor = None
+            self._hover = -1
+            self.yview_moveto(0)
+            self._redraw()
+
+        def select_keys(self, keys, notify=True):
+            wanted = set(keys or ())
+            self._selected = [e.key for e in self._experts if e.key in wanted]
+            self._anchor = None
+            self._redraw()
+            self.ensure_visible()
+            if notify and self._on_change:
+                self._on_change()
+
+        def ensure_visible(self):
+            """Прокрутить список так, чтобы отмеченные строки были видны."""
+            if not self._selected or not self._experts:
+                return
+            indexes = [index for index, expert in enumerate(self._experts)
+                       if expert.key in self._selected]
+            if not indexes:
+                return
+            total = max(1, len(self._experts) * self._row)
+            top = max(0, min(indexes) - 1) * self._row
+            self.yview_moveto(top / total)
+
+        # ---- геометрия
+        def _row_at(self, y):
+            index = int(self.canvasy(y) // max(1, self._row))
+            return index if 0 <= index < len(self._experts) else -1
+
+        def _measure(self, text):
+            if self._font_obj is None:
+                import tkinter.font as tkfont  # noqa: PLC0415
+                self._font_obj = tkfont.Font(font=self._font)
+            return self._font_obj.measure(text)
+
+        def _fit_text(self, text, limit):
+            if self._measure(text) <= limit:
+                return text
+            while text and self._measure(text + "…") > limit:
+                text = text[:-1]
+            return text.rstrip() + "…"
+
+        # ---- события
+        def _on_click(self, event):
+            index = self._row_at(event.y)
+            if index < 0:
+                return
+            key = self._experts[index].key
+            shift = bool(event.state & 0x0001)
+            ctrl = bool(event.state & 0x0004)
+            if shift and self._anchor is not None:
+                low, high = sorted((self._anchor, index))
+                if not ctrl:
+                    self._selected = []
+                for position in range(low, high + 1):
+                    item = self._experts[position]
+                    if item.key not in self._selected:
+                        self._selected.append(item.key)
+            else:
+                if key in self._selected:
+                    self._selected.remove(key)
+                else:
+                    self._selected.append(key)
+                self._anchor = index
+            self._redraw()
+            if self._on_change:
+                self._on_change()
+
+        def _on_motion(self, event):
+            index = self._row_at(event.y)
+            if index != self._hover:
+                self._hover = index
+                self._redraw()
+
+        def _on_leave(self, _event):
+            if self._hover != -1:
+                self._hover = -1
+                self._redraw()
+
+        def _on_wheel(self, event):
+            if event.delta:
+                self.yview_scroll(int(-event.delta / 120), "units")
+            return "break"
+
+        # ---- отрисовка
+        def _redraw(self):
+            self.delete("all")
+            p = self._palette
+            width = max(1, self.winfo_width())
+            row = self._row
+            for index, expert in enumerate(self._experts):
+                top = index * row
+                selected = expert.key in self._selected
+                if selected:
+                    rounded_rect(self, 3, top + 1, width - 3, top + row - 1,
+                                 radius=7, fill=p["accent_soft"], outline="")
+                elif index == self._hover:
+                    rounded_rect(self, 3, top + 1, width - 3, top + row - 1,
+                                 radius=7, fill=p["surface_hi"], outline="")
+                box = self._px(13)
+                x0, y0 = self._px(9), top + (row - box) // 2
+                if selected:
+                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=4,
+                                 fill=p["accent"], outline="")
+                    self.create_line(
+                        x0 + self._px(3), y0 + box * 0.55,
+                        x0 + box * 0.42, y0 + box * 0.8,
+                        x0 + box - self._px(3), y0 + box * 0.28,
+                        fill="#ffffff", width=max(1, self._px(2)),
+                        capstyle="round", joinstyle="round")
+                else:
+                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=4,
+                                 fill=p["surface"], outline=p["text_faint"])
+                text_x = x0 + box + self._px(8)
+                count_text = f"{len(expert.documents)} док."
+                count_width = self._measure(count_text) + self._px(12)
+                parts = (expert.name or "").split()
+                if len(parts) >= 3:
+                    full = f"{parts[0]} {parts[1][0]}.{parts[2][0]}."
+                else:
+                    full = expert.name or ""
+                name = self._fit_text(full, width - text_x - count_width)
+                self.create_text(text_x, top + row / 2, text=name, anchor="w",
+                                 fill=p["text"], font=self._font)
+                self.create_text(width - self._px(8), top + row / 2,
+                                 text=count_text, anchor="e",
+                                 fill=p["text_faint"], font=self._font)
+            self.configure(scrollregion=(0, 0, width, max(row, row * len(self._experts))))
+
+    _Card = RoundedCard
+    _ExpertPicker = ExpertPicker
     _PanelScrollbar = PanelScrollbar
     _PANEL_CLS = type(
         "DocumentsPanel",
@@ -174,33 +407,51 @@ class _DocumentsPanelMixin:
         self._term_phrase = TERM_PHRASES[0]
         self._proposal_work_type = "экспертиза"
         self._templates = templates_for(self.kind)
-        self._area_options = [
-            (code, f"{code} · {short}")
-            for code, short, kp_text in areas()
-            if kp_text and kp_text != "-"
-        ]
-        self._area_by_label = {label: code for code, label in self._area_options}
+        # В списке — только понятные виды экспертизы (без кодов Минюста),
+        # с числом специалистов в каждом.
+        self._area_groups = area_groups()
+        self._area_options = []
+        self._area_by_label = {}
+        for key, group in self._area_groups:
+            count = len(experts_for_area(key))
+            label = f"{group['label']} · {_experts_count(count)}"
+            self._area_options.append((label, key))
+            self._area_by_label[label] = key
+        self._area_labels = [label for label, _key in self._area_options]
         self._experts_shown: list = []
+        self._selected_keys: list[str] = []
 
-        # масштаб берём из DPI, чтобы панель росла вместе со шрифтами
+        # масштаб берём из DPI, чтобы панель росла вместе со шрифтами.
+        # До первого update_idletasks Tk ещё не знает фактический DPI и отдаёт
+        # 72 dpi (масштаб 0.75), поэтому сначала «проявляем» окно.
         try:
+            top = parent.winfo_toplevel()
+            top.update_idletasks()
             from ..window_chrome import ui_scale  # noqa: PLC0415 — общий DPI-хелпер
-            self._scale = max(0.75, min(2.5, float(ui_scale(parent.winfo_toplevel()))))
+            self._scale = max(0.75, min(2.5, float(ui_scale(top))))
         except Exception:
             self._scale = 1.0
         self._panel_w, self._panel_h = self._fit_panel(parent)
+        self._base_w, self._base_h = self._px(920), self._px(580)
         self._docs_width = self._calc_docs_width()
         self._size_fitted = False
         self._docs_fit_pending = False
+        self._compact = False
 
         super().__init__(
-            parent, bg=p["surface"], width=self._panel_w, height=self._panel_h,
+            parent, bg=p["bg"], width=self._panel_w, height=self._panel_h,
             highlightthickness=1, highlightbackground=p["border"],
         )
         self.pack_propagate(False)
         self.grid_propagate(False)
         self.bind("<Map>", self._on_mapped, add="+")
         self.bind("<Destroy>", self._on_destroy, add="+")
+        self._parent_configure_id = None
+        try:
+            self._parent_configure_id = parent.bind(
+                "<Configure>", self._on_parent_configure, add="+")
+        except Exception:
+            pass
         self._build()
 
     # ------------------------------------------------------------------ вид
@@ -211,13 +462,24 @@ class _DocumentsPanelMixin:
         if primary and GradientButton is not None:
             return GradientButton(parent, self.p, text=text, icon=None, height=38,
                                   command=command)
-        return tk.Button(
+        return self._ghost_button(parent, text, command, width=width)
+
+    def _ghost_button(self, parent, text, command, width=None, bg=None,
+                      size=9, padx=12, pady=7):
+        """Вторичная кнопка с hover-подсветкой в палитре панели."""
+        base = bg or self.p["surface_alt"]
+        button = tk.Button(
             parent, text=text, command=command, bd=0, relief="flat",
-            cursor="hand2", bg=self.p["surface_alt"], fg=self.p["text"],
+            cursor="hand2", bg=base, fg=self.p["text_dim"],
             activebackground=self.p["surface_hi"], activeforeground=self.p["text"],
-            font=self._font(9), padx=self._px(12), pady=self._px(8),
+            font=self._font(size), padx=self._px(padx), pady=self._px(pady),
             highlightthickness=0, takefocus=0, width=width,
         )
+        button.bind("<Enter>", lambda _e: button.configure(
+            bg=self.p["surface_hi"], fg=self.p["text"]))
+        button.bind("<Leave>", lambda _e: button.configure(
+            bg=base, fg=self.p["text_dim"]))
+        return button
 
     def _entry(self, parent, width=12, textvariable=None):
         return tk.Entry(
@@ -243,6 +505,39 @@ class _DocumentsPanelMixin:
             anchor=kwargs.pop("anchor", "w"), justify=kwargs.pop("justify", "left"),
             **kwargs,
         )
+
+    def _card(self, parent, padding=12):
+        """Карточка со скруглёнными углами; контент кладём в ``.body``."""
+        return _Card(parent, self.p, padding=self._px(padding),
+                     radius=self._px(14))
+
+    def _section(self, parent, title, hint=""):
+        """Секция-карточка внутри формы: заголовок, акцентная черта, тело."""
+        p = self.p
+        outer = tk.Frame(parent, bg=p["surface_alt"],
+                         highlightthickness=1,
+                         highlightbackground=p["border"])
+        outer.pack(fill=tk.X, pady=(0, self._px(2)))
+        head = tk.Frame(outer, bg=p["surface_alt"])
+        head.pack(fill=tk.X, padx=self._px(10), pady=(self._px(3), 0))
+        tk.Frame(head, bg=p["accent"], width=self._px(3),
+                 height=self._px(11)).pack(side=tk.LEFT, padx=(0, self._px(7)))
+        tk.Label(head, text=title.upper(), bg=p["surface_alt"],
+                 fg=p["text_dim"], font=self._font(8, True)).pack(side=tk.LEFT)
+        if hint:
+            tk.Label(head, text=hint, bg=p["surface_alt"],
+                     fg=p["text_faint"], font=self._font(7)).pack(side=tk.RIGHT)
+        body = tk.Frame(outer, bg=p["surface_alt"])
+        body.pack(fill=tk.X, padx=self._px(10), pady=(self._px(2), self._px(3)))
+        return body
+
+    def _field_group(self, parent, label):
+        """Подпись над полем — в узких колонках это компактнее сетки."""
+        box = tk.Frame(parent, bg=self.p["surface_alt"])
+        box.pack(fill=tk.X, pady=(0, self._px(4)))
+        tk.Label(box, text=label, bg=self.p["surface_alt"],
+                 fg=self.p["text_faint"], font=self._font(8)).pack(anchor="w")
+        return box
 
     # ------------------------------------------------------------ вспомогательное
     def _px(self, value):
@@ -283,7 +578,13 @@ class _DocumentsPanelMixin:
         if event.widget is not self or self._size_fitted:
             return
         self._size_fitted = True
+        self._apply_compact_layout()
         self._adapt_size()
+
+    def _on_parent_configure(self, event):
+        """Родитель вырос (окно ещё разворачивалось) — панель догоняет размер."""
+        if event.widget is self.master and self._size_fitted and not self._closed:
+            self._adapt_size()
 
     def _adapt_size(self):
         try:
@@ -294,19 +595,39 @@ class _DocumentsPanelMixin:
         if parent_w <= 1 or parent_h <= 1:
             return
         margin = 2 * self._px(20)
-        width = max(320, min(self._panel_w, parent_w - margin))
-        height = max(300, min(self._panel_h, parent_h - margin))
+        width = max(320, min(self._base_w, parent_w - margin))
+        height = max(300, min(self._base_h, parent_h - margin))
         if (width, height) == (self._panel_w, self._panel_h):
             return
         self._panel_w, self._panel_h = width, height
         self.configure(width=width, height=height)
         self._apply_docs_width()
+        self._apply_compact_layout()
+
+    def _apply_compact_layout(self):
+        """На низком окне показываем меньше строк, чтобы форма не уезжала."""
+        compact = self._panel_h < self._px(570)
+        self._compact = compact
+        if hasattr(self, "questions_text"):
+            lines = 2 if compact else 3
+            if int(self.questions_text.cget("height")) != lines:
+                self.questions_text.configure(height=lines)
+        if hasattr(self, "expert_picker"):
+            rows = 2 if compact else 4
+            height = self._px(26 * rows)
+            if int(self.expert_picker.cget("height")) != height:
+                self.expert_picker.configure(height=height)
+                self.expert_picker._redraw()
+                self.after_idle(self.expert_picker.ensure_visible)
+        self._update_firm_banner()
+        self._sync_form_scroll()
 
     # ------------------------------------------------------------ поля и кнопки
     def _field(self, parent, width=None, textvariable=None):
         """Однострочное поле с рамкой: (контейнер, Entry)."""
-        frame = tk.Frame(parent, bg=self.p["surface"], height=self._px(26),
-                         highlightthickness=1, highlightbackground=self.p["border"])
+        frame = tk.Frame(parent, bg=self.p["surface"], height=self._px(25),
+                         highlightthickness=1, highlightbackground=self.p["border"],
+                         highlightcolor=self.p["accent"])
         if width is not None:
             frame.configure(width=self._px(width))
         frame.pack_propagate(False)
@@ -323,9 +644,10 @@ class _DocumentsPanelMixin:
 
     def _inn_field(self, parent, width=140, textvariable=None):
         """Поле ИНН: серая подпись «ИНН» внутри рамки, справа — ввод цифр."""
-        frame = tk.Frame(parent, bg=self.p["surface"], height=self._px(26),
+        frame = tk.Frame(parent, bg=self.p["surface"], height=self._px(25),
                          width=self._px(width), highlightthickness=1,
-                         highlightbackground=self.p["border"])
+                         highlightbackground=self.p["border"],
+                         highlightcolor=self.p["accent"])
         frame.pack_propagate(False)
         frame.grid_propagate(False)
         tk.Label(frame, text="ИНН", bg=self.p["surface"], fg=self.p["text_faint"],
@@ -344,7 +666,8 @@ class _DocumentsPanelMixin:
     def _text_field(self, parent, lines=2):
         """Многострочное поле: рамка снаружи, внутри — Text без своей рамки."""
         frame = tk.Frame(parent, bg=self.p["surface"], highlightthickness=1,
-                         highlightbackground=self.p["border"])
+                         highlightbackground=self.p["border"],
+                         highlightcolor=self.p["accent"])
         widget = tk.Text(
             frame, height=lines, width=1, wrap="word", bd=0, relief="flat",
             bg=self.p["surface"], fg=self.p["text"],
@@ -355,12 +678,13 @@ class _DocumentsPanelMixin:
         self._focus_border(frame, widget)
         return frame, widget
 
-    def _select(self, parent, variable, values, command=None, width=None):
+    def _select(self, parent, variable, values, command=None, width=None,
+                size=9):
         """Выпадающий список в стиле панели: поле + аккуратный «▾»."""
         p = self.p
-        frame = tk.Frame(parent, bg=p["surface"], height=self._px(26),
+        frame = tk.Frame(parent, bg=p["surface"], height=self._px(25),
                          highlightthickness=1, highlightbackground=p["border"],
-                         cursor="hand2")
+                         highlightcolor=p["accent"], cursor="hand2")
         if width is not None:
             frame.configure(width=self._px(width))
         frame.pack_propagate(False)
@@ -369,7 +693,7 @@ class _DocumentsPanelMixin:
                          font=self._font(11), padx=self._px(3))
         arrow.pack(side=tk.RIGHT, fill=tk.Y)
         label = tk.Label(frame, textvariable=variable, bg=p["surface"], fg=p["text"],
-                         font=self._font(9), anchor="w", padx=self._px(5))
+                         font=self._font(size), anchor="w", padx=self._px(5))
         label.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         menu = tk.Menu(frame, tearoff=0, bg=p["surface_alt"], fg=p["text"],
                        activebackground=p["accent"], activeforeground="#ffffff",
@@ -410,24 +734,24 @@ class _DocumentsPanelMixin:
         """Полоса прокрутки в палитре панели (см. PanelScrollbar)."""
         return _PanelScrollbar(parent, self.p, command, width=self._px(width))
 
-    def _bar_button(self, parent, text, command, primary=False):
+    def _bar_button(self, parent, text, command, primary=False, width=None):
         """Кнопка нижней строки в контейнере фиксированной высоты."""
-        height = self._px(34)
+        height = self._px(36)
         box = tk.Frame(parent, bg=self.p["surface"], height=height)
         box.pack_propagate(False)
         if primary and GradientButton is not None:
             button = GradientButton(box, self.p, text=text, icon=None,
                                     height=height, command=command)
-        else:
-            button = tk.Button(
-                box, text=text, command=command, bd=0, relief="flat",
-                cursor="hand2", bg=self.p["surface_alt"], fg=self.p["text"],
-                activebackground=self.p["surface_hi"], activeforeground=self.p["text"],
-                font=self._font(9), padx=self._px(14), pady=0,
-                highlightthickness=0, takefocus=0,
-            )
+            button.pack(fill=tk.BOTH, expand=True)
+            box.configure(width=button.winfo_reqwidth())
+            return box, button
+        button = self._ghost_button(box, text, command, padx=14, pady=0,
+                                    size=9)
         button.pack(fill=tk.BOTH, expand=True)
-        box.configure(width=button.winfo_reqwidth())
+        if width is not None:
+            box.configure(width=self._px(width))
+        else:
+            box.configure(width=button.winfo_reqwidth())
         return box, button
 
     # ------------------------------------------------------------ placeholder
@@ -480,79 +804,90 @@ class _DocumentsPanelMixin:
     # ------------------------------------------------------------ каркас панели
     def _build(self):
         p = self.p
+        from .. import icons  # noqa: PLC0415 — неоновые иконки раздела
+
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        head = tk.Frame(self, bg=p["surface"], height=self._px(54))
-        head.grid(row=0, column=0, sticky="ew", padx=self._px(18),
-                  pady=(self._px(10), 0))
+        head = tk.Frame(self, bg=p["bg"], height=self._px(72))
+        head.grid(row=0, column=0, sticky="ew", padx=self._px(20),
+                  pady=(self._px(12), 0))
         head.grid_propagate(False)
-        head.grid_columnconfigure(1, weight=1)
+        head.grid_columnconfigure(2, weight=1)
 
-        back = self._button(head, "←  Назад", self._back)
-        back.grid(row=0, column=0, sticky="w")
+        self._icon_canvas = tk.Canvas(
+            head, width=self._px(46), height=self._px(46), bg=p["bg"],
+            highlightthickness=0, bd=0)
+        self._icon_canvas.grid(row=0, column=0, rowspan=2, sticky="w")
+        icons.draw_neon(
+            self._icon_canvas, "megaphone" if self.kind == "kp" else "book",
+            self._px(23), self._px(23), size=self._px(26),
+            color=icons.NEON["violet"])
 
-        title_box = tk.Frame(head, bg=p["surface"])
-        title_box.grid(row=0, column=1, sticky="w", padx=(self._px(12), 0))
+        back = self._ghost_button(head, "←  Назад", self._back, bg=p["bg"],
+                                  padx=10, pady=6)
+        back.grid(row=0, column=1, rowspan=2, sticky="w",
+                  padx=(self._px(10), self._px(14)))
+
+        title_box = tk.Frame(head, bg=p["bg"])
+        title_box.grid(row=0, column=2, rowspan=2, sticky="w")
         self.title_label = tk.Label(
             title_box,
             text="Коммерческое предложение" if self.kind == "kp" else "Договор",
-            bg=p["surface"], fg=p["text"], font=self._font(16, True),
+            bg=p["bg"], fg=p["text"], font=self._font(19, True),
         )
         self.title_label.pack(anchor="w")
         self.subtitle = tk.Label(
             title_box,
-            text=("Шапка, стоимость, эксперты и выгрузка в Word / PDF"
+            text=("Вид экспертизы, вопросы и специалисты — готовый Word / PDF"
                   if self.kind == "kp" else
-                  "Разделы 1–7, стоимость, эксперты и выгрузка в Word / PDF"),
-            bg=p["surface"], fg=p["text_dim"], font=self._font(8),
+                  "Реквизиты заказчика, условия и выгрузка в Word / PDF"),
+            bg=p["bg"], fg=p["text_dim"], font=self._font(10),
         )
-        self.subtitle.pack(anchor="w")
+        self.subtitle.pack(anchor="w", pady=(self._px(2), 0))
 
-        org_box = tk.Frame(head, bg=p["surface"])
-        org_box.grid(row=0, column=2, sticky="e")
-        tk.Label(org_box, text="ОРГАНИЗАЦИЯ", bg=p["surface"], fg=p["text_faint"],
-                 font=self._font(8, True)).pack(anchor="e", pady=(0, self._px(3)))
-        seg = tk.Frame(org_box, bg=p["border"])
+        org_box = tk.Frame(head, bg=p["bg"])
+        org_box.grid(row=0, column=3, rowspan=2, sticky="e")
+        tk.Label(org_box, text="ОРГАНИЗАЦИЯ", bg=p["bg"], fg=p["text_faint"],
+                 font=self._font(8, True)).pack(anchor="e", pady=(0, self._px(4)))
+        seg = tk.Frame(org_box, bg=p["border"], padx=1, pady=1)
         seg.pack()
         self._org_buttons = {}
         for index, (key, label) in enumerate((("ooo", "ООО"), ("ano", "АНО"), ("ip", "ИП"))):
             button = tk.Button(
                 seg, text=label, command=lambda k=key: self._set_org(k),
                 bd=0, relief="flat", cursor="hand2", font=self._font(9, True),
-                padx=self._px(14), pady=self._px(5), highlightthickness=0,
+                padx=self._px(14), pady=self._px(6), highlightthickness=0,
                 takefocus=0,
             )
             button.pack(side=tk.LEFT, padx=(0 if index == 0 else 1, 0))
             self._org_buttons[key] = button
 
         tk.Frame(self, bg=p["border"], height=1).grid(
-            row=1, column=0, sticky="ew", padx=self._px(18), pady=(self._px(8), 0))
+            row=1, column=0, sticky="ew", padx=self._px(20), pady=(self._px(10), 0))
 
-        body = tk.Frame(self, bg=p["surface"])
-        body.grid(row=2, column=0, sticky="nsew", padx=self._px(18),
+        body = tk.Frame(self, bg=p["bg"])
+        body.grid(row=2, column=0, sticky="nsew", padx=self._px(20),
                   pady=(self._px(8), 0))
         body.grid_columnconfigure(0, weight=1)
         body.grid_rowconfigure(0, weight=1)
 
-        self.form = tk.Frame(body, bg=p["surface_alt"], highlightthickness=1,
-                             highlightbackground=p["border"])
+        self.form = self._card(body, padding=8)
         self.form.grid(row=0, column=0, sticky="nsew")
-        self.form.grid_columnconfigure(0, weight=1)
-        self.form.grid_rowconfigure(0, weight=1)
+        self.form.body.grid_columnconfigure(0, weight=1)
+        self.form.body.grid_rowconfigure(0, weight=1)
         self._build_form()
 
-        self.docs = tk.Frame(body, bg=p["surface_alt"], width=self._docs_width,
-                             highlightthickness=1,
-                             highlightbackground=p["border"])
+        self.docs = self._card(body, padding=10)
+        self.docs.configure(width=self._docs_width)
         self.docs.grid(row=0, column=1, sticky="nsew", padx=(self._px(12), 0))
         self.docs.grid_propagate(False)
-        self.docs.grid_columnconfigure(0, weight=1)
-        self.docs.grid_rowconfigure(1, weight=0)
+        self.docs.body.grid_columnconfigure(0, weight=1)
+        self.docs.body.grid_rowconfigure(1, weight=0)
         self._build_docs()
 
-        bar = tk.Frame(self, bg=p["surface"], height=self._px(36))
-        bar.grid(row=3, column=0, sticky="ew", padx=self._px(18),
+        bar = tk.Frame(self, bg=p["surface"], height=self._px(54))
+        bar.grid(row=3, column=0, sticky="ew", padx=self._px(20),
                  pady=(self._px(8), self._px(10)))
         bar.grid_propagate(False)
         bar.grid_columnconfigure(0, weight=1)
@@ -568,30 +903,30 @@ class _DocumentsPanelMixin:
         self._status_font = tkfont.Font(font=self._font(9))
 
         preview_box, self.btn_preview = self._bar_button(
-            bar, "Предпросмотр", self._preview)
-        preview_box.grid(row=0, column=1, padx=(self._px(8), 0), sticky="e")
+            bar, "Предпросмотр", self._preview, width=118)
+        preview_box.grid(row=0, column=1, padx=(self._px(10), 0), sticky="e")
+        pdf_box, self.btn_pdf = self._bar_button(bar, "Скачать PDF", self._save_pdf)
+        pdf_box.grid(row=0, column=2, padx=(self._px(8), 0), sticky="e")
         word_box, self.btn_word = self._bar_button(
             bar, "Скачать Word", self._save_word, primary=True)
-        word_box.grid(row=0, column=2, padx=(self._px(8), 0), sticky="e")
-        pdf_box, self.btn_pdf = self._bar_button(bar, "Скачать PDF", self._save_pdf)
-        pdf_box.grid(row=0, column=3, padx=(self._px(8), 0), sticky="e")
+        word_box.grid(row=0, column=3, padx=(self._px(8), 0), sticky="e")
 
     # ------------------------------------------------------------ форма
     def _build_form(self):
         p = self.p
-        holder = tk.Frame(self.form, bg=p["surface_alt"])
+        holder = tk.Frame(self.form.body, bg=p["surface"])
         holder.grid(row=0, column=0, sticky="nsew")
         holder.grid_columnconfigure(0, weight=1)
         holder.grid_rowconfigure(0, weight=1)
 
-        self.form_canvas = tk.Canvas(holder, bg=p["surface_alt"],
+        self.form_canvas = tk.Canvas(holder, bg=p["surface"],
                                      highlightthickness=0, bd=0)
         self.form_scroll = self._scrollbar(holder, self.form_canvas.yview)
         self.form_canvas.configure(yscrollcommand=self._on_form_yscroll)
         self.form_canvas.grid(row=0, column=0, sticky="nsew")
-        self.form_inner = tk.Frame(self.form_canvas, bg=p["surface_alt"])
+        self.form_inner = tk.Frame(self.form_canvas, bg=p["surface"])
         self._form_window = self.form_canvas.create_window(
-            (self._px(12), self._px(6)), window=self.form_inner, anchor="nw")
+            (self._px(2), self._px(2)), window=self.form_inner, anchor="nw")
         self._form_scroll_shown = False
         self.form_inner.bind("<Configure>", self._on_form_inner_configure, add="+")
         self.form_canvas.bind("<Configure>", self._on_form_canvas_configure, add="+")
@@ -608,7 +943,8 @@ class _DocumentsPanelMixin:
             item for item in (
                 getattr(self, "expert_list", None),
                 getattr(self, "questions_text", None),
-                getattr(self, "details_text", None),
+                getattr(self, "passport_text", None),
+                getattr(self, "address_text", None),
                 getattr(self, "addr_text", None),
             ) if item is not None
         )
@@ -626,180 +962,218 @@ class _DocumentsPanelMixin:
 
     def _fill_form(self):
         p, inner = self.p, self.form_inner
-        gap, row_gap = self._px(8), self._px(4)
-        top = self._px(4)
-        inner.grid_columnconfigure(0, minsize=self._px(102))
-        inner.grid_columnconfigure(1, weight=1)
-        row = 0
+        inner.grid_columnconfigure(0, weight=1)
 
-        # организация
-        self.firm_info = self._label(inner, "", size=8, color=p["text_faint"],
-                                     anchor="nw", justify="left")
-        self.firm_info.grid(row=row, column=0, columnspan=2, sticky="ew",
-                            pady=(0, gap))
+        # фирма — тихая плашка над секциями
+        banner = tk.Frame(inner, bg=p["accent_soft"])
+        banner.grid(row=0, column=0, sticky="ew", pady=(0, self._px(4)))
+        self.firm_info = tk.Label(
+            banner, text="", bg=p["accent_soft"], fg=p["text_dim"],
+            font=self._font(8), anchor="w", justify="left",
+        )
+        self.firm_info.pack(fill=tk.X, padx=self._px(9), pady=self._px(1))
         self._wrap_labels.append(self.firm_info)
-        row += 1
 
-        # номер и дата
-        self._label(inner, "Исх. №" if self.kind == "kp" else "Договор №").grid(
-            row=row, column=0, sticky="w")
-        meta = tk.Frame(inner, bg=p["surface_alt"])
-        meta.grid(row=row, column=1, sticky="ew", pady=(0, row_gap))
+        # две колонки: слева реквизиты и эксперты, справа предмет и условия
+        columns = tk.Frame(inner, bg=p["surface"])
+        columns.grid(row=1, column=0, sticky="nsew")
+        columns.grid_columnconfigure(0, weight=46, uniform="form")
+        columns.grid_columnconfigure(1, weight=54, uniform="form")
+        left = tk.Frame(columns, bg=p["surface"])
+        left.grid(row=0, column=0, sticky="new")
+        right = tk.Frame(columns, bg=p["surface"])
+        right.grid(row=0, column=1, sticky="new",
+                   padx=(self._px(10), 0))
+
+        self._fill_document_section(left)
+        if self.kind == "kp":
+            self._fill_experts_section(left)
+            self._fill_expertise_section(right)
+            self._fill_terms_section(right)
+        else:
+            self._fill_customer_section(left)
+            self._fill_terms_section(right, with_payment=True)
+
+    # ---- секции формы
+    def _fill_document_section(self, parent):
+        p = self.p
+        body = self._section(parent, "Реквизиты документа")
+
+        meta = tk.Frame(body, bg=p["surface_alt"])
+        meta.pack(fill=tk.X, pady=(0, self._px(6)))
         meta.grid_columnconfigure(0, weight=1)
+        meta.grid_columnconfigure(1, minsize=self._px(86))
+        left = tk.Frame(meta, bg=p["surface_alt"])
+        left.grid(row=0, column=0, sticky="ew")
+        tk.Label(left, text="Исх. №" if self.kind == "kp" else "Договор №",
+                 bg=p["surface_alt"], fg=p["text_faint"],
+                 font=self._font(8)).pack(anchor="w")
         self.out_no_var = tk.StringVar(value="")
-        out_box, self.out_no_entry = self._field(meta, textvariable=self.out_no_var)
-        out_box.grid(row=0, column=0, sticky="ew")
-        self._label(meta, "от").grid(row=0, column=1,
-                                    padx=(self._px(8), self._px(4)), sticky="e")
+        out_box, self.out_no_entry = self._field(left, textvariable=self.out_no_var)
+        out_box.pack(fill=tk.X)
+        right = tk.Frame(meta, bg=p["surface_alt"])
+        right.grid(row=0, column=1, sticky="ew", padx=(self._px(8), 0))
+        tk.Label(right, text="от", bg=p["surface_alt"], fg=p["text_faint"],
+                 font=self._font(8)).pack(anchor="w")
         self.date_var = tk.StringVar(value=format_date_dot(date.today()))
         date_box, self.date_entry = self._field(
-            meta, width=96, textvariable=self.date_var)
-        date_box.grid(row=0, column=2, sticky="ew")
-        row += 1
+            right, width=86, textvariable=self.date_var)
+        date_box.pack(fill=tk.X)
 
-        # адресат и ИНН — одна линия: подпись | наименование | ИНН
-        self._label(inner, "Кому" if self.kind == "kp" else "Заказчик").grid(
-            row=row, column=0, sticky="nw", pady=(top, 0))
-        addr = tk.Frame(inner, bg=p["surface_alt"])
-        addr.grid(row=row, column=1, sticky="ew", pady=(0, gap))
+        addr = self._field_group(
+            body, "Кому" if self.kind == "kp" else "Заказчик")
         addr_box, self.addr_text = self._text_field(addr, lines=2)
-        addr_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        addr_box.pack(fill=tk.X)
         self.inn_var = tk.StringVar(value="")
         inn_box, self.inn_entry = self._inn_field(
-            addr, width=140, textvariable=self.inn_var)
-        inn_box.pack(side=tk.LEFT, anchor="n", padx=(self._px(8), 0))
-        row += 1
+            body, width=120, textvariable=self.inn_var)
+        inn_box.pack(fill=tk.X)
 
-        if self.kind == "kp":
-            row = self._fill_area_row(inner, row, row_gap)
-            row = self._fill_object_row(inner, row, row_gap)
-            row = self._fill_questions_row(inner, row, gap, top)
-        else:
-            row = self._fill_worktype_row(inner, row, row_gap)
-            row = self._fill_object_row(inner, row, row_gap)
-            row = self._fill_passport_row(inner, row, gap, top)
+    def _fill_expertise_section(self, parent):
+        p = self.p
+        body = self._section(parent, "Экспертиза")
 
-        row = self._fill_money_row(inner, row, row_gap)
-        row = self._fill_term_row(inner, row, gap)
-        self._fill_experts_row(inner, row, top)
-
-    def _fill_area_row(self, parent, row, row_gap):
-        self._label(parent, "Вид экспертизы").grid(row=row, column=0, sticky="w")
+        area_group = self._field_group(body, "Вид экспертизы")
         preferred = next(
-            (label for code, label in self._area_options if code == "16.1"),
-            self._area_options[0][1] if self._area_options else "",
+            (label for label, key in self._area_options if key == "stroytech"),
+            self._area_labels[0] if self._area_labels else "",
         )
         self.area_var = tk.StringVar(value=preferred)
         self.area_menu = self._select(
-            parent, self.area_var, [label for _code, label in self._area_options],
-            command=lambda _v: self._on_area())
-        self.area_menu.grid(row=row, column=1, sticky="ew", pady=(0, row_gap))
-        return row + 1
+            area_group, self.area_var, self._area_labels,
+            command=lambda _v: self._on_area(), size=8)
+        self.area_menu.pack(fill=tk.X)
 
-    def _fill_worktype_row(self, parent, row, row_gap):
-        self._label(parent, "Вид работ").grid(row=row, column=0, sticky="w")
-        line = tk.Frame(parent, bg=self.p["surface_alt"])
-        line.grid(row=row, column=1, sticky="ew", pady=(0, row_gap))
-        line.grid_columnconfigure(2, weight=1)
-        self.work_type_var = tk.StringVar(value="экспертиза")
-        self.work_type_menu = self._select(
-            line, self.work_type_var, ["экспертиза", "рецензия", "исследование"],
-            width=110)
-        self.work_type_menu.grid(row=0, column=0, sticky="w")
-        self._label(line, "оплата").grid(
-            row=0, column=1, padx=(self._px(8), self._px(8)), sticky="w")
-        self.payment_var = tk.StringVar(value=PAYMENT_MODES[0][1])
-        self.payment_menu = self._select(
-            line, self.payment_var, [label for _code, label in PAYMENT_MODES])
-        self.payment_menu.grid(row=0, column=2, sticky="ew")
-        # вид экспертизы в договоре не выводится, но нужен для фильтра
-        preferred = next(
-            (label for code, label in self._area_options if code == "16.1"),
-            self._area_options[0][1] if self._area_options else "",
-        )
-        self.area_var = tk.StringVar(value=preferred)
-        return row + 1
-
-    def _fill_object_row(self, parent, row, row_gap):
-        self._label(parent, "Объект").grid(row=row, column=0, sticky="w")
+        object_group = self._field_group(body, "Объект")
         self.object_var = tk.StringVar(value="")
-        box, self.object_entry = self._field(parent, textvariable=self.object_var)
-        box.grid(row=row, column=1, sticky="ew", pady=(0, row_gap))
-        return row + 1
+        box, self.object_entry = self._field(
+            object_group, textvariable=self.object_var)
+        box.pack(fill=tk.X)
 
-    def _fill_questions_row(self, parent, row, gap, top):
-        self._label(parent, "Вопросы").grid(row=row, column=0, sticky="nw",
-                                           pady=(top, 0))
-        box, self.questions_text = self._text_field(parent, lines=3)
-        box.grid(row=row, column=1, sticky="ew", pady=(0, gap))
+        qwrap = tk.Frame(body, bg=p["surface_alt"])
+        qwrap.pack(fill=tk.X, pady=(0, self._px(2)))
+        qhead = tk.Frame(qwrap, bg=p["surface_alt"])
+        qhead.pack(fill=tk.X)
+        tk.Label(qhead, text="Вопросы", bg=p["surface_alt"],
+                 fg=p["text_faint"], font=self._font(8)).pack(side=tk.LEFT)
+        self.questions_count = tk.Label(
+            qhead, text="Вопросов: 0", bg=p["surface_alt"],
+            fg=p["text_faint"], font=self._font(8), anchor="e",
+        )
+        self.questions_count.pack(side=tk.RIGHT)
+        box, self.questions_text = self._text_field(qwrap, lines=3)
+        box.pack(fill=tk.X)
         self._set_placeholder(self.questions_text,
                               "каждый вопрос — с новой строки")
-        return row + 1
+        self._bind_questions_counter()
 
-    def _fill_passport_row(self, parent, row, gap, top):
-        self._label(parent, "Паспорт").grid(row=row, column=0, sticky="nw",
-                                           pady=(top, 0))
-        box, self.details_text = self._text_field(parent, lines=2)
-        box.grid(row=row, column=1, sticky="ew", pady=(0, gap))
+    def _bind_questions_counter(self):
+        """Счётчик «Вопросов: N» обновляется при любом изменении поля."""
+        self.questions_text.bind(
+            "<<Modified>>", self._on_questions_modified, add="+")
+        self.questions_text.bind(
+            "<KeyRelease>", lambda _e: self._update_question_count(), add="+")
+        self.questions_text.bind(
+            "<FocusOut>", lambda _e: self._update_question_count(), add="+")
+
+    def _on_questions_modified(self, _event=None):
+        try:
+            if not self.questions_text.edit_modified():
+                return
+            self.questions_text.edit_modified(False)
+        except tk.TclError:
+            return
+        self._update_question_count()
+
+    def _update_question_count(self):
+        if not hasattr(self, "questions_count"):
+            return
+        count = len(split_questions(self._text_value(self.questions_text)))
+        self.questions_count.configure(
+            text=f"Вопросов: {count}",
+            fg=self.p["text_dim"] if count else self.p["text_faint"])
+
+    def _fill_customer_section(self, parent):
+        body = self._section(parent, "Заказчик")
+        passport = self._field_group(body, "Паспорт")
+        box, self.passport_text = self._text_field(passport, lines=2)
+        box.pack(fill=tk.X)
         self._set_placeholder(
-            self.details_text, "1-я строка — паспорт, 2-я — адрес заказчика")
-        return row + 1
+            self.passport_text, "серия и номер, кем и когда выдан")
+        address = self._field_group(body, "Адрес")
+        box, self.address_text = self._text_field(address, lines=2)
+        box.pack(fill=tk.X)
+        self._set_placeholder(
+            self.address_text, "адрес заказчика для реквизитов договора")
 
-    def _fill_money_row(self, parent, row, row_gap):
-        self._label(parent, "Стоимость").grid(row=row, column=0, sticky="w")
-        line = tk.Frame(parent, bg=self.p["surface_alt"])
-        line.grid(row=row, column=1, sticky="ew", pady=(0, row_gap))
+    def _fill_terms_section(self, parent, with_payment=False):
+        p = self.p
+        body = self._section(parent, "Стоимость и срок")
+        if with_payment:
+            pay_group = self._field_group(body, "Оплата")
+            self.payment_var = tk.StringVar(value=PAYMENT_MODES[0][1])
+            self.payment_menu = self._select(
+                pay_group, self.payment_var,
+                [label for _code, label in PAYMENT_MODES])
+            self.payment_menu.pack(fill=tk.X)
+
+        price_group = self._field_group(body, "Стоимость")
+        line = tk.Frame(price_group, bg=p["surface_alt"])
+        line.pack(fill=tk.X)
         self.price_var = tk.StringVar(value="")
         self._price_vcmd = (self.register(self._validate_price), "%P")
         box, self.price_entry = self._field(
-            line, width=90, textvariable=self.price_var)
+            line, width=68, textvariable=self.price_var)
         self.price_entry.configure(validate="key", validatecommand=self._price_vcmd)
         self.price_entry.bind("<KeyRelease>", lambda _e: self._update_words())
         box.pack(side=tk.LEFT)
         # «руб.» вместо «₽»: знак рубля есть не во всех сборках Windows и в
         # мелком кегле читается как «Р».
-        self._label(line, "руб.", size=10, color=self.p["text_dim"]).pack(
-            side=tk.LEFT, padx=(self._px(6), self._px(8)))
+        self._label(line, "руб.", size=9, color=p["text_dim"]).pack(
+            side=tk.LEFT, padx=(self._px(5), self._px(4)))
         self.words_label = self._label(
-            line, "—", size=8, color=self.p["text_faint"], anchor="w")
+            line, "—", size=7, color=p["text_faint"], anchor="w")
         self.words_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        return row + 1
 
-    def _fill_term_row(self, parent, row, gap):
-        self._label(parent, "Срок").grid(row=row, column=0, sticky="w")
-        line = tk.Frame(parent, bg=self.p["surface_alt"])
-        line.grid(row=row, column=1, sticky="ew", pady=(0, gap))
+        term_group = self._field_group(body, "Срок")
+        line = tk.Frame(term_group, bg=p["surface_alt"])
+        line.pack(fill=tk.X)
         line.grid_columnconfigure(2, weight=1)
         self.term_var = tk.StringVar(value="10-15")
         box, self.term_entry = self._field(
-            line, width=84, textvariable=self.term_var)
+            line, width=56, textvariable=self.term_var)
         box.grid(row=0, column=0, sticky="w")
-        self._label(line, "раб. дней").grid(
-            row=0, column=1, padx=(self._px(6), self._px(8)), sticky="w")
+        self._label(line, "раб. дней", size=8).grid(
+            row=0, column=1, padx=(self._px(4), self._px(5)), sticky="w")
         self.condition_var = tk.StringVar(value=CONDITIONS[0][1])
         self.condition_menu = self._select(
-            line, self.condition_var, [label for _code, label in CONDITIONS])
+            line, self.condition_var, [label for _code, label in CONDITIONS],
+            size=8)
         self.condition_menu.grid(row=0, column=2, sticky="ew")
-        return row + 1
 
-    def _fill_experts_row(self, parent, row, top):
-        self._label(parent, "Эксперт").grid(row=row, column=0, sticky="nw",
-                                          pady=(top, 0))
-        box = tk.Frame(parent, bg=self.p["surface_alt"])
-        box.grid(row=row, column=1, sticky="ew")
-        box.grid_columnconfigure(0, weight=1)
-        self.expert_list = tk.Listbox(
-            box, height=6, selectmode=tk.EXTENDED, bd=0, relief="flat",
-            bg=self.p["surface"], fg=self.p["text"],
-            selectbackground=self.p["accent"], selectforeground="#ffffff",
-            font=self._font(9), highlightthickness=1,
-            highlightbackground=self.p["border"], activestyle="none",
+    def _fill_experts_section(self, parent):
+        p = self.p
+        body = self._section(parent, "Эксперты",
+                             "Ctrl / Shift")
+        self.selected_label = tk.Label(
+            body, text="Выбрано: —", bg=p["surface_alt"],
+            fg=p["text_dim"], font=self._font(8), anchor="w", justify="left",
         )
-        self.expert_list.grid(row=0, column=0, sticky="nsew")
-        scroll = self._scrollbar(box, self.expert_list.yview)
+        self.selected_label.pack(fill=tk.X, pady=(0, self._px(3)))
+        self._wrap_labels.append(self.selected_label)
+
+        line = tk.Frame(body, bg=p["surface_alt"])
+        line.pack(fill=tk.X)
+        line.grid_columnconfigure(0, weight=1)
+        self.expert_picker = _ExpertPicker(
+            line, p, self._px, self._font(9), self._on_expert_selection)
+        self.expert_picker.grid(row=0, column=0, sticky="ew")
+        self.expert_picker.configure(height=self._px(26 * 3))
+        scroll = self._scrollbar(line, self.expert_picker.yview)
         scroll.grid(row=0, column=1, sticky="ns")
-        self.expert_list.configure(yscrollcommand=scroll.set)
-        self.expert_list.bind("<<ListboxSelect>>", lambda _e: self._on_expert())
+        self.expert_picker.configure(yscrollcommand=scroll.set)
+        # совместимость: раньше это был Listbox с тем же именем
+        self.expert_list = self.expert_picker
 
     # ------------------------------------------------------------ прокрутка формы
     def _on_form_inner_configure(self, _event=None):
@@ -807,11 +1181,11 @@ class _DocumentsPanelMixin:
         self._sync_form_scroll()
 
     def _on_form_canvas_configure(self, event):
-        width = max(1, event.width - 2 * self._px(12))
+        width = max(1, event.width - 2 * self._px(2))
         self.form_canvas.itemconfigure(self._form_window, width=width)
         self.form_canvas.configure(scrollregion=self.form_canvas.bbox("all"))
         for label in getattr(self, "_wrap_labels", ()):
-            label.configure(wraplength=max(self._px(160), width))
+            label.configure(wraplength=max(self._px(120), width - self._px(44)))
         self._sync_form_scroll()
 
     def _on_form_yscroll(self, first, last):
@@ -822,7 +1196,7 @@ class _DocumentsPanelMixin:
         if getattr(self, "_closed", False):
             return
         try:
-            need = (self.form_inner.winfo_reqheight() + self._px(12)
+            need = (self.form_inner.winfo_reqheight()
                     > self.form_canvas.winfo_height() + 1)
         except tk.TclError:
             return
@@ -837,36 +1211,47 @@ class _DocumentsPanelMixin:
     # ------------------------------------------------------------ правая колонка
     def _build_docs(self):
         p = self.p
-        self._docs_head = head = tk.Frame(self.docs, bg=p["surface_alt"])
-        head.grid(row=0, column=0, sticky="ew", padx=self._px(10),
-                  pady=(self._px(8), self._px(2)))
-        tk.Label(head, text="ДОКУМЕНТЫ ЭКСПЕРТА", bg=p["surface_alt"],
-                 fg=p["text_faint"], font=self._font(8, True)).pack(anchor="w")
+        self._docs_head = head = tk.Frame(self.docs.body, bg=p["surface"])
+        head.grid(row=0, column=0, sticky="ew", padx=self._px(6),
+                  pady=(self._px(4), self._px(4)))
+        tk.Label(head,
+                 text="ДОКУМЕНТЫ ЭКСПЕРТОВ" if self.kind == "kp"
+                 else "ПАРАМЕТРЫ ДОГОВОРА",
+                 bg=p["surface"], fg=p["text_faint"],
+                 font=self._font(8, True)).pack(anchor="w")
         self.docs_expert = tk.Label(
-            head, text="Выберите эксперта", bg=p["surface_alt"], fg=p["text"],
+            head,
+            text="Выберите эксперта" if self.kind == "kp" else "Реквизиты и условия",
+            bg=p["surface"], fg=p["text"],
             font=self._font(10, True), anchor="w", justify="left",
-            wraplength=self._docs_width - self._px(24),
+            wraplength=self._docs_width - self._px(30),
         )
         self.docs_expert.pack(fill=tk.X, pady=(self._px(2), 0))
 
-        wrap = tk.Frame(self.docs, bg=p["surface_alt"])
-        wrap.grid(row=1, column=0, sticky="nsew", padx=self._px(6),
+        wrap = tk.Frame(self.docs.body, bg=p["surface"])
+        wrap.grid(row=1, column=0, sticky="nsew", padx=self._px(4),
                   pady=(self._px(2), 0))
         wrap.grid_columnconfigure(0, weight=1)
         wrap.grid_rowconfigure(0, weight=1)
-        self.docs_canvas = tk.Canvas(wrap, bg=p["surface_alt"], highlightthickness=0)
+        self.docs_canvas = tk.Canvas(wrap, bg=p["surface"], highlightthickness=0)
         scroll = self._scrollbar(wrap, self.docs_canvas.yview)
         self.docs_canvas.configure(yscrollcommand=scroll.set)
         self.docs_canvas.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
-        self.docs_inner = tk.Frame(self.docs_canvas, bg=p["surface_alt"])
+        self.docs_inner = tk.Frame(self.docs_canvas, bg=p["surface"])
         self._docs_window = self.docs_canvas.create_window(
             (0, 0), window=self.docs_inner, anchor="nw")
         self.docs_inner.bind("<Configure>", self._on_docs_inner_configure, add="+")
         self.docs_canvas.bind("<Configure>", self._on_docs_canvas_configure, add="+")
         if enable_mousewheel is not None:
             enable_mousewheel(self.docs_canvas)
+        if self.kind == "dogovor":
+            # договору документы эксперта не нужны — сразу шаблоны
+            wrap.grid_remove()
+            self.docs.body.grid_rowconfigure(2, weight=1)
         self._build_templates()
+        if self.kind == "dogovor" and hasattr(self, "_docs_rail"):
+            self._docs_rail.grid_rowconfigure(2, weight=0)
         self._render_docs()
 
     def _on_docs_inner_configure(self, _event=None):
@@ -918,7 +1303,7 @@ class _DocumentsPanelMixin:
                                   for tile in group) + self._px(3))
         order = sorted(rows)
         total_bottom = max(bottoms.values())
-        column = self.docs.winfo_height()
+        column = self.docs.body.winfo_height()
         rail_height = self._docs_rail.winfo_reqheight()
         chrome = (self._grid_pady(self._docs_head)
                   + self._grid_pady(self.docs_canvas.master)
@@ -946,8 +1331,8 @@ class _DocumentsPanelMixin:
         leftover = column - self._docs_head.winfo_height() - height - rail_height - chrome
         stretch = (len(self._templates) > 4
                    and 0 < leftover <= self._px(120))
-        self.docs.grid_rowconfigure(1, weight=0)
-        self.docs.grid_rowconfigure(2, weight=1 if stretch else 0)
+        self.docs.body.grid_rowconfigure(1, weight=0)
+        self.docs.body.grid_rowconfigure(2, weight=1 if stretch else 0)
         if hasattr(self, "_tpl_grid"):
             for number in range(self._tpl_rows):
                 self._tpl_grid.grid_rowconfigure(number, weight=1 if stretch else 0)
@@ -958,17 +1343,17 @@ class _DocumentsPanelMixin:
     def _build_templates(self):
         """Шаблоны — кликабельные плитки под документами эксперта."""
         p = self.p
-        self._docs_rail = rail = tk.Frame(self.docs, bg=p["surface_alt"])
-        rail.grid(row=2, column=0, sticky="nsew", padx=self._px(10),
-                  pady=(self._px(6), self._px(8)))
+        self._docs_rail = rail = tk.Frame(self.docs.body, bg=p["surface"])
+        rail.grid(row=2, column=0, sticky="nsew", padx=self._px(6),
+                  pady=(self._px(8), self._px(4)))
         rail.grid_columnconfigure(0, weight=1)
         rail.grid_rowconfigure(2, weight=1)
         separator = tk.Frame(rail, bg=p["border"], height=1)
         separator.grid(row=0, column=0, sticky="ew", pady=(0, self._px(6)))
-        tk.Label(rail, text="ШАБЛОНЫ", bg=p["surface_alt"], fg=p["text_faint"],
+        tk.Label(rail, text="ШАБЛОНЫ", bg=p["surface"], fg=p["text_faint"],
                  font=self._font(8, True)).grid(
                      row=1, column=0, sticky="w", pady=(0, self._px(4)))
-        self._tpl_grid = grid = tk.Frame(rail, bg=p["surface_alt"])
+        self._tpl_grid = grid = tk.Frame(rail, bg=p["surface"])
         grid.grid(row=2, column=0, sticky="nsew")
         columns = 4 if len(self._templates) > 4 else max(2, len(self._templates))
         for column in range(columns):
@@ -981,7 +1366,7 @@ class _DocumentsPanelMixin:
         for index, item in enumerate(self._templates):
             button = tk.Button(
                 grid, text=item["card"], command=lambda t=item: self._apply_template(t),
-                bd=0, relief="flat", cursor="hand2", bg=p["surface"],
+                bd=0, relief="flat", cursor="hand2", bg=p["surface_alt"],
                 fg=p["text_dim"], activebackground=p["accent_soft"],
                 activeforeground=p["text"], font=self._font(font_size),
                 padx=self._px(1), pady=self._px(3), highlightthickness=1,
@@ -992,11 +1377,14 @@ class _DocumentsPanelMixin:
             button.bind("<Enter>", lambda _e, b=button: b.configure(
                 bg=p["surface_hi"], fg=p["text"]))
             button.bind("<Leave>", lambda _e, b=button: b.configure(
-                bg=p["surface"], fg=p["text_dim"]))
+                bg=p["surface_alt"], fg=p["text_dim"]))
         if len(self._templates) <= 4:
+            note = ("Шаблоны заполняют реквизиты заказчика, срок и стоимость."
+                    if self.kind == "dogovor" else
+                    "Шаблоны заполняют вид экспертизы, объект, срок и стоимость.")
             tk.Label(
-                rail, text="Шаблоны заполняют вид работ, объект, срок и стоимость.",
-                bg=p["surface_alt"], fg=p["text_faint"], font=self._font(8),
+                rail, text=note,
+                bg=p["surface"], fg=p["text_faint"], font=self._font(8),
                 anchor="w", justify="left",
                 wraplength=max(self._px(140), self._docs_width - self._px(24)),
             ).grid(row=3, column=0, sticky="ew", pady=(self._px(4), 0))
@@ -1019,7 +1407,7 @@ class _DocumentsPanelMixin:
             template = self._templates[0] if self._templates else None
             if template:
                 self._apply_template(template)
-            self._select_expert_keys(["щавелев"])
+            self._select_expert_keys(["щавелева", "мунько"])
             self.out_no_var.set("1714")
             self._set_text(self.addr_text, "Соломиной Ангелине Владимировне")
             self._update_words()
@@ -1029,10 +1417,13 @@ class _DocumentsPanelMixin:
             self.inn_var.set("")
             self.price_var.set("80 000")
             self.term_var.set("10-15")
-            self.object_var.set("объекта экспертизы, указанного в Заявке Заказчика")
             self._set_text(
-                self.details_text,
-                "27 24 085618, выдан УМВД России по Калининградской области\n"
+                self.passport_text,
+                "27 24 085618, выдан УМВД России по Калининградской области "
+                "16.05.2016",
+            )
+            self._set_text(
+                self.address_text,
                 "г. Калининград, ул. 9 Апреля, д. 50, кв. 15",
             )
             self._update_words()
@@ -1041,6 +1432,15 @@ class _DocumentsPanelMixin:
     def _firm(self):
         from .models import get_firm
         return get_firm(self._firm_key)
+
+    def _update_firm_banner(self):
+        """В низком окне оставляем только название — реквизиты есть в документах."""
+        if not hasattr(self, "firm_info"):
+            return
+        firm = self._firm()
+        text = firm.short_name if getattr(self, "_compact", False) else (
+            f"{firm.short_name}  ·  {firm.legal_line}")
+        self.firm_info.configure(text=text)
 
     def _set_org(self, key):
         self._firm_key = key
@@ -1053,76 +1453,73 @@ class _DocumentsPanelMixin:
                 activebackground=self.p["accent_hi"] if selected else self.p["surface_hi"],
                 activeforeground="#ffffff" if selected else self.p["text"],
             )
-        self.firm_info.configure(
-            text=f"{firm.short_name}\n{firm.legal_line}  ·  {firm.contacts_line}",
-            fg=self.p["text_dim"],
-        )
+            if selected:
+                button.unbind("<Enter>")
+                button.unbind("<Leave>")
+            else:
+                button.bind("<Enter>", lambda _e, b=button: b.configure(
+                    bg=self.p["surface_hi"], fg=self.p["text"]))
+                button.bind("<Leave>", lambda _e, b=button: b.configure(
+                    bg=self.p["surface_alt"], fg=self.p["text_dim"]))
+        self._update_firm_banner()
 
     # ------------------------------------------------------------------ поля
-    def _area_code(self):
+    def _area_key(self):
         return self._area_by_label.get(self.area_var.get(), "")
 
     def _on_area(self):
-        code = self._area_code()
+        if self.kind != "kp" or not hasattr(self, "area_var"):
+            return
+        key = self._area_key()
         self._proposal_work_type = "экспертиза"
-        selected = set(self._selected_expert_keys())
-        self.expert_list.delete(0, "end")
-        self._experts_shown = experts_for_area(code)
-        for expert in self._experts_shown:
-            self.expert_list.insert(
-                "end", f"{expert.name}  ·  {len(expert.documents)} док.")
-        for index, expert in enumerate(self._experts_shown):
-            if expert.key in selected:
-                self.expert_list.selection_set(index)
-        if not self.expert_list.curselection() and self._experts_shown:
-            self.expert_list.selection_set(0)
-        selection = self.expert_list.curselection()
-        if selection:
-            self.expert_list.activate(selection[0])
-            self.expert_list.see(selection[0])
-        self._on_expert()
+        previous = set(self._selected_expert_keys())
+        self._experts_shown = experts_for_area(key)
+        keep = [e.key for e in self._experts_shown if e.key in previous]
+        if not keep and self._experts_shown:
+            keep = [self._experts_shown[0].key]
+        self._selected_keys = keep
+        if hasattr(self, "expert_picker"):
+            self.expert_picker.set_experts(self._experts_shown, keep)
+            self.after_idle(self.expert_picker.ensure_visible)
+        self._on_expert_selection()
         self._update_words()
 
     def _selected_expert_keys(self):
-        if not hasattr(self, "expert_list"):
+        if not hasattr(self, "expert_picker"):
             return []
-        return [
-            self._experts_shown[index].key
-            for index in self.expert_list.curselection()
-            if 0 <= index < len(self._experts_shown)
-        ]
+        return self.expert_picker.selected_keys()
 
     def _selected_experts(self):
-        return [
-            self._experts_shown[index]
-            for index in self.expert_list.curselection()
-            if 0 <= index < len(self._experts_shown)
-        ]
+        if not hasattr(self, "expert_picker"):
+            return []
+        keys = set(self.expert_picker.selected_keys())
+        return [expert for expert in self._experts_shown if expert.key in keys]
 
     def _select_expert_keys(self, keys):
-        """Выделить экспертов по id (для шаблона и демонстрации)."""
-        if not hasattr(self, "expert_list"):
+        """Отметить экспертов по id (для шаблона и демонстрации)."""
+        if not hasattr(self, "expert_picker"):
             return
         wanted = set(keys or ())
-        self.expert_list.selection_clear(0, "end")
-        for index, expert in enumerate(self._experts_shown):
-            if expert.key in wanted:
-                self.expert_list.selection_set(index)
-        if not self.expert_list.curselection() and self._experts_shown:
-            self.expert_list.selection_set(0)
-        selection = self.expert_list.curselection()
-        if selection:
-            self.expert_list.activate(selection[0])
-            self.expert_list.see(selection[0])
-        self._on_expert()
+        self.expert_picker.select_keys(wanted, notify=False)
+        if not self._selected_expert_keys() and self._experts_shown:
+            self.expert_picker.select_keys(
+                [self._experts_shown[0].key], notify=False)
+        self._on_expert_selection()
+
+    def _on_expert_selection(self):
+        experts = self._selected_experts()
+        if hasattr(self, "selected_label"):
+            text = ", ".join(_short_name(expert) for expert in experts)
+            self.selected_label.configure(
+                text="Выбрано: " + (text or "—"),
+                fg=self.p["text"] if experts else self.p["text_dim"])
+        names = ", ".join(_short_name(expert) for expert in experts)
+        self.docs_expert.configure(text=names or "Выберите эксперта")
+        self._render_docs()
 
     def _on_expert(self):
-        experts = self._selected_experts()
-        if experts:
-            self.docs_expert.configure(text=experts[0].name)
-        else:
-            self.docs_expert.configure(text="Выберите эксперта")
-        self._render_docs()
+        """Совместимость со старым именем обработчика выбора эксперта."""
+        self._on_expert_selection()
 
     def _terms(self):
         for code, label in CONDITIONS:
@@ -1144,7 +1541,7 @@ class _DocumentsPanelMixin:
             return
         try:
             self.words_label.configure(
-                text=f"{money.amount_words(value)} {money.rubles_word(int(value))}",
+                text=money.amount_words(value),
                 fg=self.p["text_dim"],
             )
         except ValueError:
@@ -1153,13 +1550,15 @@ class _DocumentsPanelMixin:
     def _apply_template(self, template):
         data = fill_template(template, self._firm())
         if self.kind == "kp":
+            group_key = group_for_code(data.get("area", ""))
             label = next(
-                (label for code, label in self._area_options if code == data["area"]), None)
+                (label for label, key in self._area_options if key == group_key), None)
             if label:
                 self.area_var.set(label)
                 self._on_area()
             self.object_var.set(data["object_name"])
             self._set_text(self.questions_text, "\n".join(data["questions"]))
+            self._update_question_count()
             self.term_var.set(data["term_range"])
             self._term_phrase = data["term_phrase"]
             condition = data["term_condition"]
@@ -1167,12 +1566,11 @@ class _DocumentsPanelMixin:
                 if code == condition:
                     self.condition_var.set(cond_label)
                     break
-        else:
-            self.work_type_var.set(data["work_type"])
-            self.object_var.set(data["object_name"])
-            self.term_var.set((data["term_work"] or "").split()[0] if data["term_work"] else "")
-        if self.kind == "kp":
             self._proposal_work_type = data.get("work_type", "экспертиза")
+        else:
+            # договор не спрашивает вид работ и объект: шаблон задаёт срок и цену
+            self.term_var.set(
+                (data["term_work"] or "").split()[0] if data["term_work"] else "")
         self.price_var.set(money.format_digits(data["price"], nbsp=False))
         self._update_words()
         self._set_status(f"Шаблон «{data['title']}» применён")
@@ -1190,17 +1588,13 @@ class _DocumentsPanelMixin:
         return lines
 
     def _make_proposal(self) -> Proposal:
-        questions = [
-            line.strip()
-            for line in self._text_value(self.questions_text).splitlines()
-            if line.strip()
-        ]
+        questions = split_questions(self._text_value(self.questions_text))
         return Proposal(
             firm=self._firm(),
             out_no=self.out_no_var.get().strip(),
             out_date=parse_date(self.date_var.get(), date.today()),
             addressee_lines=self._addressee_lines(),
-            exam_area=self._area_code(),
+            exam_area=self._area_key(),
             work_type=self._proposal_work_type,
             object_name=self.object_var.get().strip(),
             questions=questions,
@@ -1212,7 +1606,6 @@ class _DocumentsPanelMixin:
         )
 
     def _make_contract(self) -> Contract:
-        work_type = self.work_type_var.get().strip() or "экспертиза"
         payment = "50/50" if self.payment_var.get() == "50 % + 50 %" else "100"
         term = self.term_var.get().strip()
         raw_lines = [
@@ -1220,26 +1613,27 @@ class _DocumentsPanelMixin:
             for line in self._text_value(self.addr_text).splitlines()
             if line.strip()
         ]
-        details = [
-            line.strip()
-            for line in self._text_value(self.details_text).splitlines()
+        passport_lines = [
+            " ".join(line.split())
+            for line in self._text_value(self.passport_text).splitlines()
+            if line.strip()
+        ]
+        address_lines = [
+            " ".join(line.split())
+            for line in self._text_value(self.address_text).splitlines()
             if line.strip()
         ]
         customer = Customer.from_lines(raw_lines, self.inn_var.get().strip())
-        if details:
-            customer.passport = details[0]
-        if len(details) > 1:
-            customer.address = details[1]
+        customer.passport = ", ".join(passport_lines)
+        customer.address = ", ".join(address_lines)
         return Contract(
             firm=self._firm(),
             contract_no=self.out_no_var.get().strip(),
             contract_date=parse_date(self.date_var.get(), date.today()),
             customers=[customer],
-            work_type=work_type,
             price=self._price(),
             payment_mode=payment,
             term_work=f"{term} рабочих дней" if term else "",
-            object_name=self.object_var.get().strip(),
         )
 
     def _validate(self, model) -> bool:
@@ -1434,54 +1828,71 @@ class _DocumentsPanelMixin:
             child.destroy()
         experts = self._selected_experts()
         if not experts:
+            if self.kind == "dogovor":
+                # у договора нет выбора эксперта — сразу показываем шаблоны
+                self._schedule_docs_fit()
+                return
+            prompt = ("Выберите эксперта слева — покажу его дипломы и сертификаты.")
             tk.Label(
                 self.docs_inner,
-                text="Выберите эксперта слева — покажу его дипломы и сертификаты.",
-                bg=self.p["surface_alt"], fg=self.p["text_faint"],
+                text=prompt,
+                bg=self.p["surface"], fg=self.p["text_faint"],
                 font=self._font(9), justify="left", anchor="nw",
                 wraplength=max(self._px(120), self._docs_width - self._px(36)),
-            ).pack(fill=tk.X, padx=self._px(8), pady=self._px(16))
-            self._schedule_docs_fit()
-            return
-        expert = experts[0]
-        self.docs_expert.configure(text=expert.name)
-        docs = expert.documents
-        if not docs:
-            tk.Label(
-                self.docs_inner, text="У эксперта нет загруженных документов.",
-                bg=self.p["surface_alt"], fg=self.p["text_faint"],
-                font=self._font(9),
-                wraplength=max(self._px(120), self._docs_width - self._px(36)),
-            ).pack(fill=tk.X, padx=self._px(8), pady=self._px(16))
+            ).grid(row=0, column=0, columnspan=2, sticky="ew",
+                   padx=self._px(8), pady=self._px(12))
             self._schedule_docs_fit()
             return
         self.docs_inner.grid_columnconfigure(0, weight=1)
         self.docs_inner.grid_columnconfigure(1, weight=1)
-        for index, doc in enumerate(docs):
-            tile = self._doc_tile(self.docs_inner, doc)
-            tile.grid(row=index // 2, column=index % 2, sticky="nsew",
-                      padx=self._px(3), pady=self._px(3))
+        row = 0
+        for expert in experts:
+            docs = expert.documents
+            if len(experts) > 1:
+                tk.Label(
+                    self.docs_inner,
+                    text=f"{_short_name(expert)}  ·  {len(docs)} док.",
+                    bg=self.p["surface"], fg=self.p["text_dim"],
+                    font=self._font(8, True), anchor="w",
+                ).grid(row=row, column=0, columnspan=2, sticky="ew",
+                       padx=self._px(4), pady=(self._px(8), self._px(2)))
+                row += 1
+            if not docs:
+                tk.Label(
+                    self.docs_inner, text="У эксперта нет загруженных документов.",
+                    bg=self.p["surface"], fg=self.p["text_faint"],
+                    font=self._font(9), anchor="w",
+                    wraplength=max(self._px(120), self._docs_width - self._px(36)),
+                ).grid(row=row, column=0, columnspan=2, sticky="ew",
+                       padx=self._px(8), pady=self._px(8))
+                row += 1
+                continue
+            for index, doc in enumerate(docs):
+                tile = self._doc_tile(self.docs_inner, doc)
+                tile.grid(row=row + index // 2, column=index % 2, sticky="nsew",
+                          padx=self._px(3), pady=self._px(3))
+            row += (len(docs) + 1) // 2
         self._schedule_docs_fit()
 
     def _doc_tile(self, parent, doc):
         p = self.p
         thumb_w = max(80, self._px(136))
-        tile = tk.Frame(parent, bg=p["surface"], highlightthickness=1,
+        tile = tk.Frame(parent, bg=p["surface_alt"], highlightthickness=1,
                         highlightbackground=p["border"], cursor="hand2")
         photo = self._thumb(doc.preview_path)
         if photo is not None:
-            image_label = tk.Label(tile, image=photo, bg=p["surface"], bd=0)
+            image_label = tk.Label(tile, image=photo, bg=p["surface_alt"], bd=0)
             image_label.image = photo
             image_label.pack(fill=tk.BOTH, expand=True, pady=(self._px(3), 0))
         else:
             image_label = tk.Label(
                 tile, text=(doc.file.rsplit(".", 1)[-1].upper() if "." in doc.file else "ДОК"),
-                bg=p["surface"], fg=p["text_faint"], font=self._font(13, True),
+                bg=p["surface_alt"], fg=p["text_faint"], font=self._font(13, True),
                 height=4,
             )
             image_label.pack(fill=tk.BOTH, expand=True, pady=(self._px(3), 0))
         caption = tk.Label(
-            tile, text=doc.label, bg=p["surface"], fg=p["text_dim"],
+            tile, text=doc.label, bg=p["surface_alt"], fg=p["text_dim"],
             font=self._font(7), justify="center",
             wraplength=max(self._px(90), thumb_w - self._px(4)),
         )
@@ -1550,6 +1961,12 @@ class _DocumentsPanelMixin:
         if event.widget is not self:
             return
         self._closed = True
+        if self._parent_configure_id is not None:
+            try:
+                self.master.unbind("<Configure>", self._parent_configure_id)
+            except Exception:
+                pass
+            self._parent_configure_id = None
         if self._job is not None:
             try:
                 self.after_cancel(self._job)
