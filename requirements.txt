@@ -2,6 +2,7 @@
 # Этим же файлом пользуются CI и сборка установщика — не дублируйте список
 # в .github/workflows/*.yml.
 Pillow>=9
+pypdf>=5
 python-docx>=1.1
 cryptography>=41
 pywin32>=306; sys_platform == "win32"

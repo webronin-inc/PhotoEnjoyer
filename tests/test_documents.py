@@ -12,6 +12,7 @@ from photogrid.documents import money
 from photogrid.documents import models
 from photogrid.documents import templates
 from photogrid.documents import docx_builder
+from photogrid.documents import pdf_export
 from photogrid.documents.docx_builder import (
     build_contract_docx, build_proposal_docx, contract_preview_text,
     proposal_preview_text,
@@ -329,7 +330,7 @@ def test_proposal_docx_with_two_experts(tmp_path):
         exam_area="stroytech", price=135000, term_range="10-15",
         experts=[models.get_expert("щавелев"), models.get_expert("мунько")],
     )
-    assert "специалистами" in proposal.experts_header
+    assert "экспертами" in proposal.experts_header
     credentials = proposal.effective_credentials
     assert len(credentials) == 2
     assert "Щавелевым Сергеем Викторовичем" in credentials[0]
@@ -338,13 +339,156 @@ def test_proposal_docx_with_two_experts(tmp_path):
 
     path = build_proposal_docx(proposal, tmp_path / "kp_two.docx")
     text = _document_text(path)
-    assert "специалистами" in text
+    assert "экспертами" in text
     assert "Щавелевым Сергеем Викторовичем" in text
     assert "Мунько Артемом Сергеевичем" in text
     expert_paragraphs = [p for p in Document(path).paragraphs
                          if p.text.startswith("- Щавелевым")
                          or p.text.startswith("- Мунько")]
     assert len(expert_paragraphs) == 2      # каждый эксперт — свой абзац
+
+
+# ---------------------------------------------------------------- выбор документов
+def _doc(expert_key: str, title: str):
+    """Ссылка на документ эксперта по названию — как галочка в панели."""
+    expert = models.get_expert(expert_key)
+    doc = next(doc for doc in expert.documents if doc.title == title)
+    return expert, models.DocumentRef.from_doc(expert, doc)
+
+
+def _selected_proposal(**kwargs):
+    """КП по стройтехнике, где у каждого эксперта отмечен один сертификат."""
+    shchavelev, stroy_shch = _doc("щавелев", "Стройтех")
+    munko, stroy_munko = _doc("мунько", "Стройтех")
+    values = dict(
+        firm="ano", out_no="1714", out_date="2026-12-01",
+        addressee_lines=["Соломиной Ангелине Владимировне"],
+        exam_area="stroytech", price=135000, term_range="10-15",
+        experts=[shchavelev, munko],
+        selected_documents=[stroy_shch, stroy_munko],
+    )
+    values.update(kwargs)
+    return models.Proposal(**values)
+
+
+def test_selected_documents_drive_expert_text_and_appendix_order(tmp_path):
+    """Снятые галочки убирают документы из текста и из приложений."""
+    proposal = _selected_proposal()
+    credentials = proposal.effective_credentials
+    assert len(credentials) == 2
+    # Щавелев: только сертификат «Стройтех» с номером и сроком
+    assert "сертификат соответствия № 260346.91" in credentials[0].lower()
+    assert "25.08.2027" in credentials[0]
+    assert "диплом ДВС 0571905" not in credentials[0]
+    assert "Пожар" not in credentials[0]
+    # Мунько: его сертификат 16.2, дипломы сняты
+    assert "сертификат соответствия № 250353.91" in credentials[1].lower()
+    assert "31.08.2028" in credentials[1]
+
+    path = build_proposal_docx(proposal, tmp_path / "kp_selected.docx")
+    text = _document_text(path)
+    assert "260346.91" in text and "250353.91" in text
+    assert "диплом ДВС 0571905" not in text   # цитата из образца не подмешалась
+    assert "ПГС" not in text
+
+    files = proposal.appendix_files()
+    assert len(files) == 2
+    assert all(Path(item).is_absolute() for item in files)
+    assert Path(files[0]).name.startswith("Щавелев_Стройтех")
+    assert Path(files[1]).name.startswith("Мунько_Стройтех")
+
+
+def test_empty_selection_means_no_documents():
+    """«Снять всё» — явный пустой список, а не «выбор не задавали»."""
+    shchavelev, _only = _doc("щавелев", "Стройтех")
+    proposal = models.Proposal(
+        firm="ano", exam_area="stroytech", experts=[shchavelev],
+        selected_documents=[],
+    )
+    assert proposal.selected_documents == []
+    assert "№" not in proposal.effective_credentials[0]
+    assert proposal.appendix_files() == []
+    assert "Сертификат" not in proposal.effective_credentials[0]
+
+
+def test_default_document_selection_matches_area():
+    expert = models.get_expert("щавелев")
+    checked = {
+        doc.title for doc in expert.documents
+        if expert.doc_selected_by_default(doc, "stroytech")
+    }
+    assert {"ПГС", "Стройтех"} <= checked
+    assert "Пожар" not in checked             # 14.1 — не наша экспертиза
+    assert "Реквизиты документов" not in checked
+
+    stat = models.get_expert("стасюк")
+    sro = next(doc for doc in stat.documents if doc.is_sro)
+    assert not stat.doc_selected_by_default(sro, "34.1")
+    assert not stat.doc_selected_by_default(
+        next(doc for doc in stat.documents if doc.kind == "полис"), "34.1")
+
+
+def test_sro_toggle_adds_appendix_line(tmp_path):
+    """ООО — СРО по умолчанию; тумблер добавляет строку в приложения."""
+    default = models.Proposal(firm="ooo", experts=[models.get_expert("щавелев")])
+    assert default.sro_enabled
+    assert "Свидетельство о членстве в СРО" in default.effective_attachments
+
+    path = build_proposal_docx(default, tmp_path / "kp_ooo_sro.docx")
+    text = _document_text(path)
+    assert "Свидетельство о членстве в СРО" in text
+    assert "Приложения:" in text
+
+    off = models.Proposal(firm="ooo", sro_clause=False,
+                          experts=[models.get_expert("щавелев")])
+    assert not off.sro_enabled
+    assert "Свидетельство о членстве в СРО" not in off.effective_attachments
+
+    # АНО без СРО: ни строки, ни файла
+    ano = models.Proposal(firm="ano", experts=[models.get_expert("щавелев")])
+    assert not ano.sro_enabled
+    assert "Свидетельство о членстве в СРО" not in ano.effective_attachments
+
+
+def test_sro_file_goes_last_in_appendix_files(tmp_path):
+    sro_file = tmp_path / "svidetelstvo_sro.png"
+    sro_file.write_bytes(b"png")
+    proposal = _selected_proposal(
+        firm="ooo", sro_clause=True, sro_file=sro_file)
+    files = proposal.appendix_files()
+    assert Path(files[-1]) == sro_file.resolve()
+    assert len(files) == 3
+    assert proposal.appendix_documents()[-1].caption == "Свидетельство о членстве в СРО"
+
+
+def test_generated_documents_have_no_specialist_word(tmp_path):
+    """В тексте КП и договора людей называем экспертами.
+
+    Букреев выбран специально: в данных у его диплома официальное название
+    «диплом специалиста», и без чистки оно попадало в собранный DOCX.
+    """
+    expert = models.get_expert("букреев")
+    diploma = next(
+        doc for doc in expert.documents
+        if "специалист" in (doc.doc_form or "").lower())
+    proposal = models.Proposal(
+        firm="ano", out_no="1714", exam_area="психо", price=65000,
+        term_range="15-20", experts=[expert],
+        selected_documents=[models.DocumentRef.from_doc(expert, diploma)],
+    )
+    kp_text = _document_text(build_proposal_docx(proposal, tmp_path / "kp.docx"))
+    assert "специалист" not in kp_text.lower()
+    assert "диплом эксперта" in kp_text.lower()
+
+    contract = models.Contract(
+        firm="ooo", contract_no="0865К-2026", price=45000,
+        term_work="10-15 рабочих дней",
+        customers=[models.Customer(kind="физлицо", fio="Головкин Артём Сергеевич")],
+    )
+    contract_text = _document_text(
+        build_contract_docx(contract, tmp_path / "dogovor.docx"))
+    assert "специалист" not in contract_text.lower()
+    assert "заключение эксперта" in contract_text.lower()
 
 
 # ---------------------------------------------------------------- договор: реквизиты
@@ -463,13 +607,79 @@ def test_panel_questions_counter_and_multi_experts(tk_root):
 
         proposal = panel._make_proposal()
         assert len(proposal.experts) == 2
-        assert "специалистами" in proposal.experts_header
+        assert "экспертами" in proposal.experts_header
         assert proposal.questions == [
             "Первый вопрос?", "Второй вопрос?", "Третий вопрос?"]
 
         docs_text = " ".join(_label_texts(panel.docs_inner))
         assert "Щавелев С.В." in docs_text
         assert "Мунько А.С." in docs_text
+    finally:
+        panel.destroy()
+
+
+def test_panel_document_checkboxes_selection_and_sro_toggle(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        panel._select_expert_keys(["щавелев", "мунько"])
+        total = len(panel._visible_docs())
+        assert total > 0
+        assert len(panel._doc_vars) == total             # чекбокс у каждого превью
+
+        counter = panel.docs_selected_label.cget("text")
+        assert counter.startswith("Выбрано: ")
+        chosen = panel._make_proposal().selected_documents
+        assert chosen and len(chosen) < total           # «реестр/полис» сняты
+        assert all(not ref.is_sro for ref in chosen)    # СРО — отдельный тумблер
+
+        panel._docs_select_none()
+        assert panel.docs_selected_label.cget("text").endswith(f"0 из {total}")
+        empty = panel._make_proposal()
+        assert empty.selected_documents == []
+        assert empty.appendix_files() == []
+
+        panel._docs_select_all()
+        assert len(panel._make_proposal().selected_documents) == total
+
+        panel._docs_select_area()
+        by_area = panel._make_proposal().selected_documents
+        assert 0 < len(by_area) < total
+
+        # ООО: по умолчанию включено, тумблер активен
+        panel._set_org("ooo")
+        assert panel.sro_check.get() is True
+        assert panel.sro_check.enabled is True
+        assert panel.sro_hint.cget("text") == ""
+        assert "Свидетельство о членстве в СРО" in (
+            panel._make_proposal().effective_attachments)
+
+        # АНО: документа нет — тумблер неактивен с подсказкой
+        panel._set_org("ano")
+        assert panel.sro_check.get() is False
+        assert panel.sro_check.enabled is False
+        assert panel.sro_hint.cget("text") == "документ не загружен"
+        assert "Свидетельство о членстве в СРО" not in (
+            panel._make_proposal().effective_attachments)
+    finally:
+        panel.destroy()
+
+
+def test_panel_default_documents_follow_expertise_kind(tk_root):
+    """При смене вида экспертизы галочки пересобираются по направлению."""
+    panel = _panel(tk_root, "kp")
+    try:
+        panel._select_expert_keys(["щавелев"])
+        before = {
+            ref.caption for ref in panel._make_proposal().selected_documents}
+        label = next(
+            (label for label, key in panel._area_options if key == "poch"), None)
+        if label is not None:
+            panel.area_var.set(label)
+            panel._on_area()
+            after = {
+                ref.caption for ref in panel._make_proposal().selected_documents}
+            assert before != after
+            assert any("Почерковедение" in caption for caption in after)
     finally:
         panel.destroy()
 
@@ -591,3 +801,211 @@ print("ok")
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert (tmp_path / "kp_pdf.pdf").exists()
+
+
+# ---------------------------------------------------------------- PDF с приложениями
+def _one_page_pdf(path: Path, size=(300, 200), color="white") -> Path:
+    """Одностраничный PDF из картинки — без ReportLab, только Pillow."""
+    Image.new("RGB", size, color).save(path, "PDF", resolution=72)
+    return path
+
+
+def _stub_docx_to_pdf(monkeypatch, pages: int = 1):
+    """Word в CI может отсутствовать: базовый PDF подменяем страницами Pillow."""
+    def fake(docx_path, pdf_path, timeout=120.0):
+        images = [Image.new("RGB", (300, 200), "white") for _ in range(pages)]
+        images[0].save(pdf_path, "PDF", save_all=True,
+                       append_images=images[1:], resolution=72)
+        return Path(pdf_path)
+
+    monkeypatch.setattr(pdf_export, "docx_to_pdf", fake)
+    return fake
+
+
+def _outline_titles(outline) -> list[str]:
+    """Плоский список заголовков закладок pypdf (с вложенными группами)."""
+    titles = []
+    for item in outline:
+        if isinstance(item, list):
+            titles.extend(_outline_titles(item))
+        elif isinstance(item, dict):
+            title = item.get("/Title")
+            if title:
+                titles.append(str(title))
+    return titles
+
+
+def test_build_pdf_with_appendix_merges_pdfs_in_order(tmp_path, monkeypatch):
+    pytest.importorskip("pypdf")
+    _stub_docx_to_pdf(monkeypatch)
+    first = _one_page_pdf(tmp_path / "first.pdf", (400, 300), "red")
+    second = _one_page_pdf(tmp_path / "second.pdf", (500, 400), "green")
+    docx_path = tmp_path / "doc.docx"
+    docx_path.write_bytes(b"docx")
+
+    result = pdf_export.build_pdf_with_appendix(
+        docx_path, tmp_path / "out.pdf", [first, second])
+    assert result == {"pages": 3, "appended": 2, "skipped": []}
+
+    import pypdf
+
+    reader = pypdf.PdfReader(tmp_path / "out.pdf")
+    sizes = [
+        (round(float(page.mediabox.width)), round(float(page.mediabox.height)))
+        for page in reader.pages
+    ]
+    # сначала базовый документ, затем приложения строго в порядке выбора
+    assert sizes == [(300, 200), (400, 300), (500, 400)]
+    assert {"first", "second"} <= set(_outline_titles(reader.outline))
+
+
+def test_build_pdf_with_appendix_fits_jpg_into_a4(tmp_path, monkeypatch):
+    pytest.importorskip("pypdf")
+    pymupdf = pytest.importorskip("pymupdf")
+    _stub_docx_to_pdf(monkeypatch)
+    jpg = tmp_path / "scan.jpg"
+    Image.new("RGB", (700, 300), "black").save(jpg, quality=95)
+    docx_path = tmp_path / "doc.docx"
+    docx_path.write_bytes(b"docx")
+
+    result = pdf_export.build_pdf_with_appendix(
+        docx_path, tmp_path / "out.pdf", [jpg])
+    assert result["pages"] == 2
+    assert result["appended"] == 1
+
+    with pymupdf.open(tmp_path / "out.pdf") as document:
+        page = document[1]
+        page_width, page_height = page.rect.width, page.rect.height
+        assert abs(page_width - 595.28) < 1.5   # A4
+        assert abs(page_height - 841.89) < 1.5
+        pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csRGB, alpha=False)
+        rendered = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+    # Чёрная картинка целиком: по её границам видно поля и сохранение пропорций.
+    dark = rendered.convert("L").point(lambda value: 255 if value < 128 else 0)
+    box = dark.getbbox()
+    assert box is not None
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    assert abs(width / height - 700 / 300) < 0.06   # не растянута
+    assert left >= 38 and right <= page_width - 38    # поля ~15 мм
+    assert top >= 38 and bottom <= page_height - 38   # не обрезана
+
+
+def test_build_pdf_with_appendix_skips_missing_and_broken(tmp_path, monkeypatch):
+    pytest.importorskip("pypdf")
+    _stub_docx_to_pdf(monkeypatch)
+    valid = _one_page_pdf(tmp_path / "valid.pdf", (350, 250), "blue")
+    missing = tmp_path / "missing.pdf"
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(b"not a png at all")
+    docx_path = tmp_path / "doc.docx"
+    docx_path.write_bytes(b"docx")
+
+    result = pdf_export.build_pdf_with_appendix(
+        docx_path, tmp_path / "out.pdf", [valid, missing, broken])
+    assert result["pages"] == 2                 # база + единственный валидный
+    assert result["appended"] == 1
+    skipped = dict(result["skipped"])
+    assert str(missing) in skipped
+    assert "не найден" in skipped[str(missing)]
+    assert str(broken) in skipped
+
+
+def test_build_pdf_with_appendix_without_files_keeps_base(tmp_path, monkeypatch):
+    pytest.importorskip("pypdf")
+    _stub_docx_to_pdf(monkeypatch, pages=2)
+    docx_path = tmp_path / "doc.docx"
+    docx_path.write_bytes(b"docx")
+
+    result = pdf_export.build_pdf_with_appendix(
+        docx_path, tmp_path / "out.pdf", [])
+    assert result == {"pages": 2, "appended": 0, "skipped": []}
+
+    import pypdf
+
+    assert len(pypdf.PdfReader(tmp_path / "out.pdf").pages) == 2
+
+
+def test_docx_appendix_is_converted_by_word_function(tmp_path, monkeypatch):
+    """DOCX-приложение уходит в конвертер Word отдельным временным PDF."""
+    pytest.importorskip("pypdf")
+    calls = []
+
+    def fake(docx_path, pdf_path, timeout=120.0):
+        calls.append((Path(docx_path), Path(pdf_path)))
+        pages = 1 if len(calls) == 1 else 2
+        images = [Image.new("RGB", (300, 200), "white") for _ in range(pages)]
+        images[0].save(pdf_path, "PDF", save_all=True,
+                       append_images=images[1:], resolution=72)
+        return Path(pdf_path)
+
+    monkeypatch.setattr(pdf_export, "docx_to_pdf", fake)
+    base_docx = tmp_path / "doc.docx"
+    base_docx.write_bytes(b"docx")
+    appendix_docx = tmp_path / "diplom.docx"
+    appendix_docx.write_bytes(b"docx")
+
+    result = pdf_export.build_pdf_with_appendix(
+        base_docx, tmp_path / "out.pdf", [appendix_docx])
+    assert result["pages"] == 3
+    assert result["skipped"] == []
+    assert len(calls) == 2
+    assert calls[0][0] == base_docx.resolve()
+    assert calls[1][0] == appendix_docx
+    assert calls[1][1].name.startswith("word_")
+
+
+def test_panel_pdf_button_builds_with_appendix(tk_root, tmp_path, monkeypatch):
+    """Кнопка «Скачать PDF» передаёт в сборщик галочки документов и СРО."""
+    from tkinter import filedialog
+
+    from photogrid.documents import panel as panel_module
+
+    panel = _panel(tk_root, "kp")
+    try:
+        panel.out_no_var.set("1714")
+        panel._set_text(panel.addr_text, "Соломиной Ангелине Владимировне")
+        panel._set_text(panel.questions_text, "Какова причина образования следов влаги?")
+        panel.price_var.set("135000")
+        panel.term_var.set("10-15")
+        panel._select_expert_keys(["щавелев"])
+        selected = panel._make_proposal().appendix_files()
+        assert selected
+
+        capture: dict = {"initial": []}
+
+        def fake_build(docx_path, pdf_path, appendix_files, **kwargs):
+            capture["files"] = list(appendix_files)
+            Path(pdf_path).write_bytes(b"%PDF-1.4 fake")
+            return {"pages": 5, "appended": len(appendix_files), "skipped": []}
+
+        def fake_save(**kwargs):
+            capture["initial"].append(kwargs.get("initialfile"))
+            return str(tmp_path / "out.pdf")
+
+        def fake_run_task(label, worker):
+            panel._set_status(worker())
+
+        monkeypatch.setattr(pdf_export, "word_available", lambda: True)
+        monkeypatch.setattr(pdf_export, "build_pdf_with_appendix", fake_build)
+        monkeypatch.setattr(
+            panel_module, "build_proposal_docx",
+            lambda model, path: Path(path).write_bytes(b"docx"))
+        monkeypatch.setattr(filedialog, "asksaveasfilename", fake_save)
+        monkeypatch.setattr(panel, "_run_task", fake_run_task)
+
+        panel._save_pdf()
+        assert capture["files"] == selected
+        assert capture["initial"][-1].endswith(" (с приложениями).pdf")
+        assert panel._status_full == "PDF с приложениями: 5 стр."
+
+        # Без галочек и без СРО — прежнее имя файла и честный статус.
+        panel._docs_select_none()
+        panel._set_org("ano")
+        panel._save_pdf()
+        assert capture["files"] == []
+        assert " (с приложениями)" not in capture["initial"][-1]
+        assert panel._status_full == "PDF: 5 стр. (приложения не выбраны)"
+    finally:
+        panel.destroy()

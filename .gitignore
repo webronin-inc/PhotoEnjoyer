@@ -18,3 +18,4 @@ secrets/
 *.pfx
 photoenjoyer_data/
 server/data/
+.tmp/

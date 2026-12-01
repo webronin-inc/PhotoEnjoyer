@@ -18,13 +18,15 @@ from . import money
 
 
 __all__ = [
-    "Firm", "Expert", "ExpertDoc", "Customer", "Proposal", "Contract",
+    "Firm", "Expert", "ExpertDoc", "DocumentRef", "ProposalDocument",
+    "Customer", "Proposal", "Contract",
     "load_firms", "firms", "get_firm", "load_experts", "experts", "get_expert",
     "areas", "area_info", "resolve_area", "experts_for_area", "docs_for_expert",
     "AREA_GROUPS", "area_group_key", "area_groups", "area_codes", "group_for_code",
     "split_questions", "sign_dir", "sign_asset", "stamp_asset", "signature_asset",
     "format_date_dot", "format_date_long", "parse_date", "MONTHS_GENITIVE",
     "INTRO_MODES", "PAYMENT_MODES", "TERM_PHRASES",
+    "SRO_ATTACHMENT_LINE", "sro_document", "sro_available", "document_file_path",
 ]
 
 
@@ -50,7 +52,7 @@ PAYMENT_MODES = (
 TERM_PHRASES = (
     "Срок проведения работ по всем объектам –",
     "Срок проведения –",
-    "Срок предоставления заключения специалиста –",
+    "Срок предоставления заключения эксперта –",
     "Срок изготовления экспертизы –",
     "Срок проведения работ –",
 )
@@ -65,7 +67,7 @@ TERM_PHRASES = (
 #
 # Наборы кодов сверены с ``direction_codes`` в data/experts.json: у «Товароведческой»
 # в ТЗ были только 12.1/12.2/29.1, но товароведческие сертификаты в данных
-# помечены 19.1/19.2 — добавляем их, иначе специалисты-товароведы не находятся.
+# помечены 19.1/19.2 — добавляем их, иначе эксперты-товароведы не находятся.
 AREA_GROUPS = {
     "stroytech": {
         "label": "Строительно-техническая",
@@ -186,6 +188,59 @@ def _logo_path(raw) -> Path | None:
     return path if path.exists() else None
 
 
+def _project_root() -> Path:
+    """Корень проекта (папка PhotoEnjoyer), рядом с пакетом ``photogrid``."""
+    return _package_dir().parents[1]
+
+
+def _document_candidates(raw) -> list[Path]:
+    """Куда смотреть исходник документа: ``media/experts/...`` из experts.json.
+
+    В ``experts.json`` путь записан от корня проекта (``media/experts/…``), а
+    рядом с запущенным приложением медиа может лежать и внутри ``data/``.
+    Порядок важен: сначала корень проекта, затем папка данных, затем сам файл
+    без подпапок — так работает и исходники, и собранный EXE.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    path = Path(text)
+    if path.is_absolute():
+        return [path]
+    return [
+        _project_root() / path,
+        data_dir() / path,
+        data_dir() / path.name,
+    ]
+
+
+def document_file_path(raw) -> Path | None:
+    """Абсолютный путь к исходнику документа, если файл действительно есть."""
+    for candidate in _document_candidates(raw):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _firm_sro_file(key: str, raw_file) -> Path | None:
+    """Файл свидетельства СРО организации.
+
+    В ``firms.json`` поле ``sro.file`` пока не заполнено, поэтому пробуем и
+    договорённость об имени: ``sro_ooo.pdf`` / ``sro_ooo.png`` рядом с данными
+    или в ``media``. Нет файла — не страшно: в КП уйдёт только текстовая строка.
+    """
+    names = []
+    if raw_file:
+        names.append(raw_file)
+    names.extend((f"sro_{key}.pdf", f"sro_{key}.docx",
+                  f"sro_{key}.png", f"sro_{key}.jpg"))
+    for name in names:
+        path = document_file_path(name)
+        if path is not None:
+            return path
+    return None
+
+
 def sign_dir() -> Path:
     """Папка с печатями и подписью: data/sign (может ещё не существовать)."""
     return data_dir() / "sign"
@@ -292,6 +347,7 @@ class Firm:
     sro_is_member: bool
     sro_text: str
     sro_registry: str
+    sro_file: Path | None
     logo_path: Path | None
     logo_width_cm: float
     kp_template_pages: int
@@ -446,6 +502,7 @@ class Firm:
             sro_is_member=bool(sro.get("is_member")),
             sro_text=sro.get("text") or "",
             sro_registry=sro.get("registry_number") or "",
+            sro_file=_firm_sro_file(key, sro.get("file")),
             logo_path=_logo_path(branding.get("logo")),
             logo_width_cm=logo_width,
             kp_template_pages=int(templates.get("kp_pages") or 1),
@@ -506,10 +563,26 @@ class ExpertDoc:
     area_code: str
     pages: int | None
     preview_path: Path | None
+    path: str = ""
+    document_path: Path | None = None
 
     @property
     def has_preview(self) -> bool:
         return self.preview_path is not None
+
+    @property
+    def is_sro(self) -> bool:
+        """Свидетельство о членстве в СРО — отдельный вид приложения."""
+        return (self.kind or "").strip().lower() == "сро"
+
+    @property
+    def attachment_path(self) -> Path | None:
+        """Файл для приложений: исходник, а если его нет — превью-страница.
+
+        Исходные PDF/DOCX лежат в ``media/experts/…`` и в сборку не входят,
+        поэтому для PDF-модуля отдаём хотя бы отрендеренную страницу-скан.
+        """
+        return self.document_path or self.preview_path
 
     @property
     def label(self) -> str:
@@ -531,6 +604,7 @@ class ExpertDoc:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "ExpertDoc":
+        path = raw.get("path") or ""
         return cls(
             file=raw.get("file") or "",
             title=raw.get("title") or "",
@@ -543,7 +617,24 @@ class ExpertDoc:
             area_code=raw.get("area_code") or "",
             pages=raw.get("pages"),
             preview_path=_preview_path(raw.get("preview")),
+            path=path,
+            document_path=document_file_path(path),
         )
+
+
+def _neutralize_specialist(text: str) -> str:
+    """Приводим обозначение людей, выполняющих экспертизу, к слову «эксперт».
+
+    Официальные названия документов в данных иногда содержат «диплом
+    специалиста»; при явном выборе документов такие строки попадают в текст
+    КП, поэтому заменяем только корень и сохраняем падеж
+    («специалистами» → «экспертами»).
+    """
+    if not text:
+        return text
+    return (str(text)
+            .replace("Специалист", "Эксперт")
+            .replace("специалист", "эксперт"))
 
 
 def _patronymic_is_female(name: str) -> bool:
@@ -602,8 +693,35 @@ class Expert:
         ]
         return result or list(self.documents)
 
-    def credential_text(self, area: str = "") -> str:
-        """Абзац «- ФИО - имеющим(ей) …» для блока экспертов КП."""
+    def doc_selected_by_default(self, doc: ExpertDoc, area="") -> bool:
+        """Отмечать ли документ галочкой при выборе вида экспертизы.
+
+        По умолчанию включены дипломы и сертификаты по направлению; реестр,
+        полис и СРО — выключены (СРО включается отдельным тумблером).
+        """
+        kind = (doc.kind or "").strip().lower()
+        if kind in ("реестр", "полис", "сро"):
+            return False
+        if kind == "диплом":
+            return True
+        codes = area_codes(area) if area else ()
+        if not codes:
+            return True
+        if not doc.direction_code and not doc.area_code:
+            return True
+        return any(
+            code in (doc.direction_code, doc.area_code) for code in codes)
+
+    def credential_text(self, area: str = "", documents=None) -> str:
+        """Абзац «- ФИО - имеющим(ей) …» для блока экспертов КП.
+
+        ``documents`` — явный выбор пользователя: тогда цитаты из образцов не
+        используем (они упоминают документы, которые могли снять) и собираем
+        абзац только из отмеченных дипломов и сертификатов.
+        """
+        if documents is not None:
+            codes = area_codes(area) if area else ()
+            return self._build_credential(codes, list(documents))
         name = self.name_instrumental or self.name
         codes = area_codes(area) if area else ()
         fallback = ""
@@ -612,21 +730,32 @@ class Expert:
             if not text.startswith(f"- {name}"):
                 continue
             if not codes or any(code in text for code in codes):
-                return _normalize_spaces(text.rstrip(".")) + "."
+                return _neutralize_specialist(
+                    _normalize_spaces(text.rstrip(".")) + ".")
             if any(code in self.direction_codes for code in codes) and not fallback:
                 fallback = text
         if fallback:
-            return _normalize_spaces(fallback.rstrip(".")) + "."
+            return _neutralize_specialist(
+                _normalize_spaces(fallback.rstrip(".")) + ".")
         return self._build_credential(codes)
 
-    def _build_credential(self, codes=()) -> str:
+    def _build_credential(self, codes=(), documents=None) -> str:
+        """Собрать абзац об образовании и сертификатах.
+
+        ``documents`` = None — берём все документы эксперта (прежнее поведение
+        с ограничением длины). Список (в том числе пустой) — это выбор
+        пользователя: перечисляем ровно отмеченные документы.
+        """
+        document_list = list(self.documents if documents is None else documents)
+        explicit = documents is not None
         female = self.is_female
         having = "имеющей" if female else "имеющим"
-        bits: list[str] = [f"- {self.name_instrumental or self.name} - {having} высшее образование"]
+        bits: list[str] = [
+            f"- {self.name_instrumental or self.name} - {having} высшее образование"]
 
-        diplomas = [doc for doc in self.documents if doc.kind == "диплом"]
+        diplomas = [doc for doc in document_list if doc.kind == "диплом"]
         diploma_bits = []
-        for doc in diplomas[:2]:
+        for doc in (diplomas if explicit else diplomas[:2]):
             form = (doc.doc_form or "").strip()
             form = re.sub(r"\s*\(\d{4}\)\s*$", "", form)
             if not form or form.lower() in ("диплом", "диплом о профессиональной переподготовке"):
@@ -638,7 +767,7 @@ class Expert:
             bits.append(", " + "; ".join(diploma_bits))
 
         certs = [
-            doc for doc in self.documents
+            doc for doc in document_list
             if doc.kind == "сертификат"
             and (
                 not codes
@@ -646,17 +775,29 @@ class Expert:
             )
         ]
         cert_bits = []
-        for doc in certs[:3]:
+        for doc in (certs if explicit else certs[:3]):
             if doc.cert_number:
                 text = f"Сертификат соответствия № {doc.cert_number}"
                 if doc.direction_code:
                     text += f" по направлению {doc.direction_code}"
+                if doc.cert_valid_until:
+                    text += f", сроком по {doc.cert_valid_until}"
                 cert_bits.append(text)
             else:
-                cert_bits.append(f"Сертификат «{doc.title}»")
+                text = f"Сертификат «{doc.title}»"
+                if doc.cert_valid_until:
+                    text += f", сроком по {doc.cert_valid_until}"
+                cert_bits.append(text)
         if cert_bits:
-            bits.append("; " + "; ".join(cert_bits))
-        return _normalize_spaces("".join(bits)) + "."
+            if diploma_bits:
+                bits.append("; " + "; ".join(cert_bits))
+            else:
+                # без дипломов «имеющим высшее образование; Сертификат…»
+                # читается плохо — продолжаем фразу строчной буквой
+                first = cert_bits[0][:1].lower() + cert_bits[0][1:]
+                bits.append(", " + "; ".join([first, *cert_bits[1:]]))
+        return _neutralize_specialist(
+            _normalize_spaces("".join(bits)) + ".")
 
     def to_dict(self) -> dict:
         return {
@@ -709,6 +850,136 @@ def get_expert(key: str) -> Expert:
 def docs_for_expert(key: str) -> list[ExpertDoc]:
     """Документы эксперта для правой панели (с превью и без)."""
     return list(get_expert(key).documents)
+
+
+# ------------------------------------------------------------------ выбор документов
+SRO_ATTACHMENT_LINE = "Свидетельство о членстве в СРО"
+
+
+@dataclass(frozen=True)
+class DocumentRef:
+    """Документ из выбора пользователя для текста КП и приложений.
+
+    Хранится отдельно от ``Expert``: PDF-модулю нужен готовый список файлов,
+    а панели — стабильный ключ выбора. ``path`` — абсолютный путь к файлу
+    (исходник из ``media`` или его превью-страница), ``include_in_appendix``
+    позволяет упомянуть документ в тексте, но не прикладывать файл.
+    """
+
+    path: Path | None = None
+    expert_id: str = ""
+    kind: str = ""
+    caption: str = ""
+    file: str = ""
+    include_in_appendix: bool = True
+
+    @classmethod
+    def from_doc(cls, expert, doc: ExpertDoc,
+                 include_in_appendix: bool = True) -> "DocumentRef":
+        """Ссылка на документ эксперта; путь берём существующий."""
+        expert_id = getattr(expert, "key", str(expert or ""))
+        return cls(
+            path=doc.attachment_path,
+            expert_id=expert_id,
+            kind=doc.kind,
+            caption=doc.label,
+            file=doc.file,
+            include_in_appendix=include_in_appendix,
+        )
+
+    @property
+    def is_sro(self) -> bool:
+        return (self.kind or "").strip().lower() == "сро"
+
+    def matches(self, doc: ExpertDoc) -> bool:
+        """Тот ли это документ эксперта (по файлу, иначе по виду и подписи)."""
+        if self.file and doc.file:
+            return self.file == doc.file
+        return self.kind == doc.kind and self.caption == doc.label
+
+    def to_dict(self) -> dict:
+        return {
+            "path": str(self.path) if self.path else "",
+            "expert_id": self.expert_id,
+            "kind": self.kind,
+            "caption": self.caption,
+            "file": self.file,
+            "include_in_appendix": bool(self.include_in_appendix),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "DocumentRef":
+        path = str(raw.get("path") or "").strip()
+        return cls(
+            path=Path(path) if path else None,
+            expert_id=raw.get("expert_id") or "",
+            kind=raw.get("kind") or "",
+            caption=raw.get("caption") or "",
+            file=raw.get("file") or "",
+            include_in_appendix=bool(raw.get("include_in_appendix", True)),
+        )
+
+
+# удобное имя из ТЗ: модель выбранного документа для приложений
+ProposalDocument = DocumentRef
+
+
+def _organization_sro_file() -> Path | None:
+    """Свидетельство СРО организации в медиа-папке (имя содержит «СРО»).
+
+    В ``media/experts/_Организация`` лежит скан «ВЫПИСКА СРО инженерные
+    изыскания.pdf» — он относится к ООО. В репозитории медиа может не быть,
+    тогда функция вернёт None.
+    """
+    folders = (
+        _project_root() / "media" / "experts" / "_Организация",
+        data_dir() / "experts" / "_Организация",
+    )
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for item in sorted(folder.iterdir()):
+            if item.is_file() and "сро" in item.name.lower():
+                return item.resolve()
+    return None
+
+
+def sro_document(firm, experts=()) -> Path | None:
+    """Файл свидетельства СРО: firms.json → медиа организации → эксперт.
+
+    У ООО свидетельство есть только текстом в ``firms.json`` (реквизиты
+    членства), у Стасюка — отдельный файл ``kind: "СРО"``. Если ни файла, ни
+    блока нет, возвращаем None: панель покажет «документ не загружен».
+    """
+    if not isinstance(firm, Firm):
+        firm = get_firm(firm)
+    if firm.sro_file is not None:
+        return firm.sro_file
+    text = (firm.sro_text or "").strip()
+    if firm.sro_is_member and text and text != "TODO":
+        organisation = _organization_sro_file()
+        if organisation is not None:
+            return organisation
+    for expert in experts or ():
+        for doc in expert.documents:
+            if doc.is_sro and doc.attachment_path is not None:
+                return doc.attachment_path
+    return None
+
+
+def sro_available(firm, experts=()) -> bool:
+    """Можно ли включить «Приложить СРО» для этой организации и экспертов.
+
+    Блок ``sro`` в ``firms.json`` (членство + формулировка) сам по себе
+    считается подтверждением: текст КП берётся оттуда, а файл свидетельства
+    PDF-модуль может положить рядом (``sro_<ключ>.pdf``) или получить отдельно.
+    """
+    if not isinstance(firm, Firm):
+        firm = get_firm(firm)
+    text = (firm.sro_text or "").strip()
+    if firm.sro_is_member and text and text != "TODO":
+        return True
+    return sro_document(firm, experts) is not None
 
 
 # ------------------------------------------------------------------ направления
@@ -842,6 +1113,25 @@ def _as_str_list(value) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
+def _as_document_refs(value) -> list[DocumentRef] | None:
+    """Привести выбор документов к списку DocumentRef (None — выбора нет)."""
+    if value is None:
+        return None
+    if isinstance(value, (DocumentRef, dict)):
+        value = [value]
+    result: list[DocumentRef] = []
+    for item in value:
+        if isinstance(item, DocumentRef):
+            result.append(item)
+        elif isinstance(item, dict):
+            result.append(DocumentRef.from_dict(item))
+        elif isinstance(item, ExpertDoc):
+            result.append(DocumentRef(
+                path=item.attachment_path, kind=item.kind,
+                caption=item.label, file=item.file))
+    return result
+
+
 def _normalize_spaces(text) -> str:
     """Схлопнуть переводы строк и длинные пробелы в цитатах экспертов."""
     return " ".join(str(text or "").split())
@@ -942,7 +1232,11 @@ class Proposal:
     term_condition: str = ""
     experts: list[Expert] = field(default_factory=list)
     expert_credentials: list[str] = field(default_factory=list)
+    # None — выбор не задавали (берём цитаты/все документы, как раньше);
+    # список (даже пустой) — явный выбор галочек в панели.
+    selected_documents: list[DocumentRef] | None = None
     sro_clause: bool | None = None
+    sro_file: Path | None = None
     attachments_header: str = ""
     attachments: list[str] = field(default_factory=list)
     signature_prefix: str = ""
@@ -968,6 +1262,9 @@ class Proposal:
         self.questions = split_questions(self.questions)
         self.attachments = _as_str_list(self.attachments)
         self.expert_credentials = _as_str_list(self.expert_credentials)
+        self.selected_documents = _as_document_refs(self.selected_documents)
+        if self.sro_file:
+            self.sro_file = Path(self.sro_file).expanduser().resolve()
         if not self.exam_kind:
             self.exam_kind = area_info(self.exam_area).get("short") or self.exam_area
         if not self.exam_kind_full:
@@ -1021,14 +1318,35 @@ class Proposal:
     @property
     def experts_header(self) -> str:
         if len(self.experts) == 1:
-            return "Экспертиза может быть проведена следующим специалистом:"
-        return "Экспертиза может быть проведена следующими специалистами:"
+            return "Экспертиза может быть проведена следующим экспертом:"
+        return "Экспертиза может быть проведена следующими экспертами:"
 
     @property
     def effective_credentials(self) -> list[str]:
         if self.expert_credentials:
             return list(self.expert_credentials)
+        if self.selected_documents is not None:
+            # явный выбор галочек: цитаты из образцов не подходят — они
+            # упоминают документы, которые пользователь мог снять
+            return [
+                expert.credential_text(
+                    self.exam_area, documents=self.selected_docs_for(expert))
+                for expert in self.experts
+            ]
         return [expert.credential_text(self.exam_area) for expert in self.experts]
+
+    def selected_docs_for(self, expert) -> list[ExpertDoc]:
+        """Отмеченные документы конкретного эксперта (для текста КП)."""
+        if not self.selected_documents:
+            return []
+        refs = [
+            ref for ref in self.selected_documents
+            if ref.expert_id == expert.key and not ref.is_sro
+        ]
+        if not refs:
+            return []
+        return [doc for doc in expert.documents
+                if any(ref.matches(doc) for ref in refs)]
 
     @property
     def effective_attachments_header(self) -> str:
@@ -1039,12 +1357,21 @@ class Proposal:
     @property
     def effective_attachments(self) -> list[str]:
         if self.attachments:
-            return list(self.attachments)
-        if not self.experts:
-            return []
-        if self.firm.key == "ip":
-            return ["1. Документы об образовании"]
-        return ["Документы экспертов."]
+            items = list(self.attachments)
+        elif not self.experts:
+            items = []
+        elif self.firm.key == "ip":
+            items = ["1. Документы об образовании"]
+        else:
+            items = ["Документы экспертов."]
+        # включённый тумблер СРО добавляет строку в приложения; явно
+        # переданный список приложений тоже уважаем и не дублируем строку
+        if self.sro_enabled and not any("СРО" in item.upper() for item in items):
+            numbered = bool(items) and items[0][:1].isdigit()
+            items.append(
+                f"{len(items) + 1}. {SRO_ATTACHMENT_LINE}" if numbered
+                else SRO_ATTACHMENT_LINE)
+        return items
 
     @property
     def effective_signature_prefix(self) -> str:
@@ -1054,14 +1381,61 @@ class Proposal:
     def sro_enabled(self) -> bool:
         if self.sro_clause is not None:
             return bool(self.sro_clause)
-        return bool(self.firm.sro_is_member and self.firm.sro_text and self.firm.sro_text != "TODO")
+        return bool(self.firm.sro_is_member and self.firm.sro_text
+                    and self.firm.sro_text.strip() != "TODO")
+
+    @property
+    def sro_available(self) -> bool:
+        """Есть ли чем подтвердить СРО (блок в firms.json или файл)."""
+        return sro_available(self.firm, self.experts)
+
+    @property
+    def sro_path(self) -> Path | None:
+        """Файл свидетельства СРО для приложений (если он есть)."""
+        if not self.sro_enabled:
+            return None
+        if self.sro_file is not None:
+            return self.sro_file
+        return sro_document(self.firm, self.experts)
 
     @property
     def sro_line(self) -> str:
         if not self.sro_enabled:
             return ""
+        text = (self.firm.sro_text or "").strip()
+        if not text or text == "TODO":
+            return ""
         # в образце была опечатка «оценки»» — чистим двойную кавычку
-        return re.sub(r"»»", "»", self.firm.sro_text).strip()
+        return re.sub(r"»»", "»", text)
+
+    def appendix_documents(self) -> list[DocumentRef]:
+        """Документы приложений: выбор пользователя, затем свидетельство СРО.
+
+        Порядок — как эксперты в КП (и как документы внутри карточки эксперта),
+        чтобы PDF-модуль прикладывал файлы в том же порядке, что и текст.
+        """
+        refs: list[DocumentRef] = []
+        if self.selected_documents:
+            order = {expert.key: index for index, expert in enumerate(self.experts)}
+            refs = sorted(
+                [ref for ref in self.selected_documents if ref.include_in_appendix],
+                key=lambda ref: order.get(ref.expert_id, len(order)),
+            )
+        if self.sro_enabled and self.sro_path is not None:
+            path = self.sro_path
+            refs.append(DocumentRef(
+                path=path, kind="СРО", caption=SRO_ATTACHMENT_LINE,
+                file=path.name))
+        return refs
+
+    def appendix_files(self) -> list[str]:
+        """Абсолютные пути файлов приложений в порядке экспертов.
+
+        PDF-модулю достаточно этого списка; документы без файла (нет ни
+        исходника, ни превью) пропускаются.
+        """
+        return [str(ref.path) for ref in self.appendix_documents()
+                if ref.path is not None]
 
     # ---- вступление
     def _kind_with_repeat(self) -> str:
@@ -1181,6 +1555,11 @@ class Proposal:
             "price": self.price,
             "questions": list(self.questions),
             "experts": [expert.key for expert in self.experts],
+            "selected_documents": [
+                ref.to_dict() for ref in self.selected_documents or ()],
+            "sro_enabled": self.sro_enabled,
+            "sro_file": str(self.sro_path) if self.sro_path else "",
+            "appendix_files": self.appendix_files(),
         }
 
 

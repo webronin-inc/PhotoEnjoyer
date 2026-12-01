@@ -25,6 +25,16 @@ if importlib.util.find_spec("docx") is None:
 docx_datas, docx_bins, docx_hidden = collect_all("docx")
 print(f"[spec] ✓ python-docx: {len(docx_datas)} файлов, {len(docx_hidden)} скрытых импортов")
 
+# ---- pypdf (склейка КП/договора с приложениями) ----
+# Приложения к PDF собираются pypdf, поэтому пакет должен попасть в сборку
+# целиком: у него есть подмодули, которые PyInstaller не видит по импортам.
+if importlib.util.find_spec("pypdf") is None:
+    raise SystemExit(
+        "[spec] ✗ pypdf не установлен: соберите окружение по requirements.txt "
+        "(pip install -r requirements.txt). Иначе PDF с приложениями не соберётся.")
+pypdf_hidden = collect_submodules("pypdf")
+print(f"[spec] ✓ pypdf: {len(pypdf_hidden)} скрытых импортов")
+
 # ---- данные генератора документов (firms.json, experts.json, превью, логотипы) ----
 documents_datas = []
 documents_data_dir = HERE / "photogrid" / "documents" / "data"
@@ -77,7 +87,7 @@ a = Analysis(
     pathex=[str(HERE)],
     binaries=dnd_bins + docx_bins,
     datas=dnd_datas + docx_datas + documents_datas + extra_datas,
-    hiddenimports=dnd_hidden + docx_hidden + photogrid_submodules + [
+    hiddenimports=dnd_hidden + docx_hidden + pypdf_hidden + photogrid_submodules + [
         "win32clipboard",
         "win32con",
         "win32api",

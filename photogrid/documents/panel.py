@@ -21,9 +21,9 @@ from .docx_builder import (
     proposal_preview_text,
 )
 from .models import (
-    PAYMENT_MODES, TERM_PHRASES, Contract, Customer, Proposal,
-    area_groups, experts_for_area, format_date_dot, group_for_code,
-    parse_date, split_questions,
+    PAYMENT_MODES, TERM_PHRASES, Contract, Customer,
+    DocumentRef, Proposal, area_groups, experts_for_area, format_date_dot,
+    group_for_code, parse_date, split_questions, sro_available, sro_document,
 )
 from .templates import fill_template, templates_for
 
@@ -36,6 +36,7 @@ enable_mousewheel = None
 _PanelScrollbar = None
 _Card = None
 _ExpertPicker = None
+_PanelCheck = None
 _PANEL_CLS = None
 
 
@@ -69,7 +70,7 @@ def _short_name(expert) -> str:
 def _panel_class():
     """Собрать класс панели после импорта Tkinter/Pillow."""
     global tk, Image, ImageTk, GradientButton, enable_mousewheel, _PanelScrollbar
-    global _Card, _ExpertPicker, _PANEL_CLS
+    global _Card, _ExpertPicker, _PanelCheck, _PANEL_CLS
     if _PANEL_CLS is not None:
         return _PANEL_CLS
     import tkinter as tk  # noqa: PLC0415 — отложенный импорт
@@ -367,8 +368,95 @@ def _panel_class():
                                  fill=p["text_faint"], font=self._font)
             self.configure(scrollregion=(0, 0, width, max(row, row * len(self._experts))))
 
+    class PanelCheck(tk.Canvas):
+        """Галочка документа или тумблер СРО в палитре панели.
+
+        Системный ``tk.Checkbutton`` на Windows рисует белый квадрат, который
+        выбивается из тёмной темы, поэтому и галочку, и переключатель рисуем
+        сами — как в списке экспертов.
+        """
+
+        def __init__(self, master, palette, variable, px, command=None,
+                     style="check", background=None):
+            self._palette = palette
+            self._px = px
+            self._variable = variable
+            self._command = command
+            self._style = style
+            self._background = background or palette["surface_alt"]
+            width = px(26) if style == "switch" else px(15)
+            height = px(15)
+            super().__init__(master, width=width, height=height,
+                             bg=self._background, highlightthickness=0, bd=0,
+                             cursor="hand2", takefocus=0)
+            self._enabled = True
+            self.bind("<Button-1>", self._on_click)
+            variable.trace_add("write", lambda *_args: self.redraw())
+            self.redraw()
+
+        @property
+        def enabled(self) -> bool:
+            return self._enabled
+
+        def set_enabled(self, enabled: bool):
+            self._enabled = bool(enabled)
+            self.configure(cursor="hand2" if self._enabled else "arrow")
+            self.redraw()
+
+        def get(self) -> bool:
+            return bool(self._variable.get())
+
+        def _on_click(self, _event=None):
+            if not self._enabled:
+                return None
+            self._variable.set(not self._variable.get())
+            if self._command is not None:
+                self._command()
+            return None
+
+        def redraw(self):
+            self.delete("all")
+            if self._style == "switch":
+                self._draw_switch()
+            else:
+                self._draw_check()
+
+        def _draw_check(self):
+            p, px = self._palette, self._px
+            size = px(15)
+            if bool(self._variable.get()):
+                rounded_rect(self, 1, 1, size - 1, size - 1, radius=4,
+                             fill=p["accent"], outline="")
+                self.create_line(
+                    size * 0.28, size * 0.52, size * 0.45, size * 0.70,
+                    size * 0.74, size * 0.30, fill="#ffffff",
+                    width=max(1, px(2)), capstyle="round", joinstyle="round")
+            else:
+                rounded_rect(self, 1, 1, size - 1, size - 1, radius=4,
+                             fill=p["surface"], outline=p["text_faint"])
+
+        def _draw_switch(self):
+            p, px = self._palette, self._px
+            width, height = px(26), px(15)
+            on = bool(self._variable.get())
+            if on:
+                fill = p["accent"] if self._enabled else p["surface_hi"]
+                outline = "" if self._enabled else p["border"]
+            else:
+                fill = p["surface"]
+                outline = p["text_faint"] if self._enabled else p["border"]
+            rounded_rect(self, 0, 0, width - 1, height - 1,
+                         radius=height // 2, fill=fill, outline=outline)
+            radius = height // 2 - px(2)
+            cy = height / 2
+            cx = width - radius - px(3) if on else radius + px(3)
+            self.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                             fill="#ffffff" if self._enabled else p["text_faint"],
+                             outline="")
+
     _Card = RoundedCard
     _ExpertPicker = ExpertPicker
+    _PanelCheck = PanelCheck
     _PanelScrollbar = PanelScrollbar
     _PANEL_CLS = type(
         "DocumentsPanel",
@@ -408,7 +496,7 @@ class _DocumentsPanelMixin:
         self._proposal_work_type = "экспертиза"
         self._templates = templates_for(self.kind)
         # В списке — только понятные виды экспертизы (без кодов Минюста),
-        # с числом специалистов в каждом.
+        # с числом экспертов в каждом.
         self._area_groups = area_groups()
         self._area_options = []
         self._area_by_label = {}
@@ -420,6 +508,10 @@ class _DocumentsPanelMixin:
         self._area_labels = [label for label, _key in self._area_options]
         self._experts_shown: list = []
         self._selected_keys: list[str] = []
+        # выбор документов: ключ (id эксперта, файл) → включён ли в КП
+        self._doc_checked: dict[tuple[str, str], bool] = {}
+        self._doc_vars: dict[tuple[str, str], object] = {}
+        self._sro_firm_key = None
 
         # масштаб берём из DPI, чтобы панель росла вместе со шрифтами.
         # До первого update_idletasks Tk ещё не знает фактический DPI и отдаёт
@@ -480,6 +572,13 @@ class _DocumentsPanelMixin:
         button.bind("<Leave>", lambda _e: button.configure(
             bg=base, fg=self.p["text_dim"]))
         return button
+
+    def _check(self, parent, variable, command=None, style="check",
+               background=None):
+        """Своя галочка/тумблер в палитре панели (не белый системный)."""
+        return _PanelCheck(
+            parent, self.p, variable, self._px, command=command,
+            style=style, background=background)
 
     def _entry(self, parent, width=12, textvariable=None):
         return tk.Entry(
@@ -839,7 +938,7 @@ class _DocumentsPanelMixin:
         self.title_label.pack(anchor="w")
         self.subtitle = tk.Label(
             title_box,
-            text=("Вид экспертизы, вопросы и специалисты — готовый Word / PDF"
+            text=("Вид экспертизы, вопросы и эксперты — готовый Word / PDF"
                   if self.kind == "kp" else
                   "Реквизиты заказчика, условия и выгрузка в Word / PDF"),
             bg=p["bg"], fg=p["text_dim"], font=self._font(10),
@@ -1227,6 +1326,7 @@ class _DocumentsPanelMixin:
             wraplength=self._docs_width - self._px(30),
         )
         self.docs_expert.pack(fill=tk.X, pady=(self._px(2), 0))
+        self._build_docs_controls(head)
 
         wrap = tk.Frame(self.docs.body, bg=p["surface"])
         wrap.grid(row=1, column=0, sticky="nsew", padx=self._px(4),
@@ -1253,6 +1353,166 @@ class _DocumentsPanelMixin:
         if self.kind == "dogovor" and hasattr(self, "_docs_rail"):
             self._docs_rail.grid_rowconfigure(2, weight=0)
         self._render_docs()
+
+    def _build_docs_controls(self, head):
+        """Над списком документов: «Выбрано: N из M», кнопки и тумблер СРО."""
+        if self.kind != "kp":
+            return
+        p = self.p
+        bar = tk.Frame(head, bg=p["surface"])
+        bar.pack(fill=tk.X, pady=(self._px(4), 0))
+        self.docs_selected_label = tk.Label(
+            bar, text="Выбрано: 0 из 0", bg=p["surface"], fg=p["text_dim"],
+            font=self._font(8), anchor="w",
+        )
+        self.docs_selected_label.pack(side=tk.LEFT)
+        # справа налево: «Снять», «Только по виду», «Все» → слева направо
+        for text, command in (("Снять", self._docs_select_none),
+                              ("Только по виду", self._docs_select_area),
+                              ("Все", self._docs_select_all)):
+            self._ghost_button(
+                bar, text, command, size=7, padx=5, pady=2,
+            ).pack(side=tk.RIGHT, padx=(self._px(2), 0))
+
+        sro = tk.Frame(head, bg=p["surface"])
+        sro.pack(fill=tk.X, pady=(self._px(3), 0))
+        self.sro_var = tk.BooleanVar(value=False)
+        self.sro_check = self._check(
+            sro, self.sro_var, self._on_sro_toggle, style="switch",
+            background=p["surface"])
+        self.sro_check.pack(side=tk.LEFT)
+        self.sro_label = tk.Label(
+            sro, text="Приложить СРО", bg=p["surface"], fg=p["text_dim"],
+            font=self._font(8), anchor="w", cursor="hand2")
+        self.sro_label.pack(side=tk.LEFT, padx=(self._px(6), 0))
+        self.sro_label.bind("<Button-1>", self._on_sro_label_click)
+        self.sro_hint = tk.Label(
+            sro, text="", bg=p["surface"], fg=p["text_faint"],
+            font=self._font(7), anchor="w",
+        )
+        self.sro_hint.pack(side=tk.LEFT, padx=(self._px(6), 0))
+
+    # ------------------------------------------------------------ выбор документов
+    @staticmethod
+    def _doc_key(expert, doc):
+        """Стабильный ключ галочки: эксперт + имя файла документа."""
+        return (expert.key, doc.file or doc.title or doc.label)
+
+    def _visible_docs(self, experts=None) -> list[tuple[object, object]]:
+        """Пары (эксперт, документ) для правой колонки, кроме СРО.
+
+        СРО — не галочка эксперта, а общий тумблер «Приложить СРО»: так
+        свидетельство не попадёт в КП дважды.
+        """
+        pairs = []
+        for expert in (self._selected_experts() if experts is None else experts):
+            for doc in expert.documents:
+                if doc.is_sro:
+                    continue
+                pairs.append((expert, doc))
+        return pairs
+
+    def _ensure_doc_defaults(self, experts=None):
+        """Проставить галочки по виду экспертизы для ещё не размеченных документов."""
+        area = self._area_key() if self.kind == "kp" else ""
+        for expert, doc in self._visible_docs(
+                self._selected_experts() if experts is None else experts):
+            key = self._doc_key(expert, doc)
+            if key not in self._doc_checked:
+                self._doc_checked[key] = expert.doc_selected_by_default(doc, area)
+
+    def _reset_doc_selection(self):
+        """Смена вида экспертизы: галочки заново по умолчанию."""
+        self._doc_checked.clear()
+        self._doc_vars.clear()
+        self._ensure_doc_defaults()
+
+    def _set_doc_checked(self, predicate):
+        """Отметить/снять документы: predicate(expert, doc) -> bool."""
+        for expert, doc in self._visible_docs():
+            key = self._doc_key(expert, doc)
+            value = bool(predicate(expert, doc))
+            self._doc_checked[key] = value
+            var = self._doc_vars.get(key)
+            if var is not None:
+                try:
+                    var.set(value)
+                except tk.TclError:
+                    pass
+        self._update_docs_counter()
+
+    def _docs_select_all(self):
+        self._set_doc_checked(lambda _expert, _doc: True)
+
+    def _docs_select_area(self):
+        area = self._area_key()
+        self._set_doc_checked(
+            lambda expert, doc: expert.doc_selected_by_default(doc, area))
+
+    def _docs_select_none(self):
+        self._set_doc_checked(lambda _expert, _doc: False)
+
+    def _on_doc_toggle(self, expert, doc, var):
+        """Клик по галочке у превью: запомнить выбор и обновить счётчик."""
+        self._doc_checked[self._doc_key(expert, doc)] = bool(var.get())
+        self._update_docs_counter()
+
+    def _update_docs_counter(self):
+        """«Выбрано: N из M» по всем показанным экспертам."""
+        if not hasattr(self, "docs_selected_label"):
+            return
+        pairs = self._visible_docs()
+        chosen = sum(
+            1 for expert, doc in pairs
+            if self._doc_checked.get(self._doc_key(expert, doc)))
+        self.docs_selected_label.configure(
+            text=f"Выбрано: {chosen} из {len(pairs)}",
+            fg=self.p["text"] if chosen else self.p["text_dim"])
+
+    def _selected_document_refs(self) -> list[DocumentRef]:
+        """Выбор галочек в модели: по порядку экспертов и документов."""
+        refs = []
+        for expert, doc in self._visible_docs():
+            if self._doc_checked.get(self._doc_key(expert, doc)):
+                refs.append(DocumentRef.from_doc(expert, doc))
+        return refs
+
+    # ------------------------------------------------------------ тумблер СРО
+    def _sro_ready(self) -> bool:
+        """Есть ли свидетельство СРО: блок в firms.json или файл у эксперта."""
+        return sro_available(self._firm(), self._selected_experts())
+
+    def _sro_path(self):
+        """Файл СРО для приложений (может быть None — тогда только строка в КП)."""
+        return sro_document(self._firm(), self._selected_experts())
+
+    def _on_sro_toggle(self):
+        if self.sro_var.get() and not self._sro_ready():
+            self.sro_var.set(False)
+
+    def _on_sro_label_click(self, _event=None):
+        """Клик по подписи тоже переключает тумблер (если он активен)."""
+        if self.sro_check.enabled:
+            self.sro_var.set(not self.sro_var.get())
+            self._on_sro_toggle()
+
+    def _update_sro_state(self):
+        """По умолчанию СРО включено у ООО; без документа — тумблер неактивен."""
+        if not hasattr(self, "sro_check"):
+            return
+        firm = self._firm()
+        ready = self._sro_ready()
+        if self._sro_firm_key != firm.key:
+            # при смене организации возвращаем значение по умолчанию
+            self._sro_firm_key = firm.key
+            self.sro_var.set(bool(ready and firm.key == "ooo"))
+        elif not ready:
+            self.sro_var.set(False)
+        self.sro_check.set_enabled(ready)
+        self.sro_label.configure(
+            fg=self.p["text_dim"] if ready else self.p["text_faint"],
+            cursor="hand2" if ready else "arrow")
+        self.sro_hint.configure(text="" if ready else "документ не загружен")
 
     def _on_docs_inner_configure(self, _event=None):
         self._schedule_docs_fit()
@@ -1462,6 +1722,8 @@ class _DocumentsPanelMixin:
                 button.bind("<Leave>", lambda _e, b=button: b.configure(
                     bg=self.p["surface_alt"], fg=self.p["text_dim"]))
         self._update_firm_banner()
+        # у ООО тумблер СРО по умолчанию включён, у АНО/ИП — выключен
+        self._update_sro_state()
 
     # ------------------------------------------------------------------ поля
     def _area_key(self):
@@ -1481,6 +1743,8 @@ class _DocumentsPanelMixin:
         if hasattr(self, "expert_picker"):
             self.expert_picker.set_experts(self._experts_shown, keep)
             self.after_idle(self.expert_picker.ensure_visible)
+        # другой вид экспертизы — другой набор документов по умолчанию
+        self._reset_doc_selection()
         self._on_expert_selection()
         self._update_words()
 
@@ -1515,7 +1779,10 @@ class _DocumentsPanelMixin:
                 fg=self.p["text"] if experts else self.p["text_dim"])
         names = ", ".join(_short_name(expert) for expert in experts)
         self.docs_expert.configure(text=names or "Выберите эксперта")
+        self._ensure_doc_defaults(experts)
+        self._update_sro_state()
         self._render_docs()
+        self._update_docs_counter()
 
     def _on_expert(self):
         """Совместимость со старым именем обработчика выбора эксперта."""
@@ -1589,6 +1856,7 @@ class _DocumentsPanelMixin:
 
     def _make_proposal(self) -> Proposal:
         questions = split_questions(self._text_value(self.questions_text))
+        sro_enabled = bool(self.sro_var.get()) if hasattr(self, "sro_var") else False
         return Proposal(
             firm=self._firm(),
             out_no=self.out_no_var.get().strip(),
@@ -1603,6 +1871,10 @@ class _DocumentsPanelMixin:
             term_range=self.term_var.get().strip(),
             term_condition=self._terms(),
             experts=self._selected_experts(),
+            # явный список (даже пустой) — «Снять всё» значит «без документов»
+            selected_documents=self._selected_document_refs(),
+            sro_clause=sro_enabled,
+            sro_file=self._sro_path() if sro_enabled else None,
         )
 
     def _make_contract(self) -> Contract:
@@ -1707,7 +1979,7 @@ class _DocumentsPanelMixin:
         if self._busy:
             return
         from tkinter import filedialog, messagebox
-        from .pdf_export import docx_to_pdf, word_available
+        from .pdf_export import build_pdf_with_appendix, word_available
 
         if not word_available():
             self._set_status(
@@ -1728,7 +2000,12 @@ class _DocumentsPanelMixin:
         model = self._make_proposal() if self.kind == "kp" else self._make_contract()
         if not self._validate(model):
             return
+        # Приложения — ровно то, что отмечено галочками, плюс СРО при тумблере.
+        appendix_files = self._pdf_appendix_files(model)
         initial = model.default_filename().replace(".docx", ".pdf")
+        if appendix_files:
+            suffix = Path(initial).suffix or ".pdf"
+            initial = f"{Path(initial).stem} (с приложениями){suffix}"
         path = filedialog.asksaveasfilename(
             parent=self, title="Сохранить PDF", defaultextension=".pdf",
             initialfile=initial, filetypes=[("Документ PDF", "*.pdf")],
@@ -1741,10 +2018,34 @@ class _DocumentsPanelMixin:
             with tempfile.TemporaryDirectory(prefix="photoenjoyer_doc_") as tmp:
                 docx_path = Path(tmp) / "document.docx"
                 builder(model, docx_path)
-                docx_to_pdf(docx_path, path)
-            return f"PDF сохранён: {Path(path).name}"
+                result = build_pdf_with_appendix(
+                    docx_path, path, appendix_files)
+            return self._pdf_status(result, len(appendix_files))
 
         self._run_task("Собираем PDF через Word…", work)
+
+    @staticmethod
+    def _pdf_appendix_files(model) -> list[str]:
+        """Файлы приложений из текущей модели (КП; у договора их может не быть)."""
+        getter = getattr(model, "appendix_files", None)
+        if not callable(getter):
+            return []
+        try:
+            return [str(item) for item in getter() if item]
+        except Exception:  # noqa: BLE001 — приложения не должны мешать экспорту
+            return []
+
+    @staticmethod
+    def _pdf_status(result, requested: int) -> str:
+        """Статус после сохранения: сколько страниц и сколько приложений вошло."""
+        pages = int((result or {}).get("pages") or 0)
+        if not requested:
+            return f"PDF: {pages} стр. (приложения не выбраны)"
+        appended = int((result or {}).get("appended") or 0)
+        status = f"PDF с приложениями: {pages} стр."
+        if appended < requested:
+            status += f" (добавлено {appended} из {requested})"
+        return status
 
     def _run_task(self, label, worker):
         self._busy = True
@@ -1845,9 +2146,11 @@ class _DocumentsPanelMixin:
             return
         self.docs_inner.grid_columnconfigure(0, weight=1)
         self.docs_inner.grid_columnconfigure(1, weight=1)
+        self._doc_vars = {}
         row = 0
         for expert in experts:
-            docs = expert.documents
+            # СРО показываем не плиткой, а тумблером «Приложить СРО»
+            docs = [doc for doc in expert.documents if not doc.is_sro]
             if len(experts) > 1:
                 tk.Label(
                     self.docs_inner,
@@ -1868,13 +2171,13 @@ class _DocumentsPanelMixin:
                 row += 1
                 continue
             for index, doc in enumerate(docs):
-                tile = self._doc_tile(self.docs_inner, doc)
+                tile = self._doc_tile(self.docs_inner, expert, doc)
                 tile.grid(row=row + index // 2, column=index % 2, sticky="nsew",
                           padx=self._px(3), pady=self._px(3))
             row += (len(docs) + 1) // 2
         self._schedule_docs_fit()
 
-    def _doc_tile(self, parent, doc):
+    def _doc_tile(self, parent, expert, doc):
         p = self.p
         thumb_w = max(80, self._px(136))
         tile = tk.Frame(parent, bg=p["surface_alt"], highlightthickness=1,
@@ -1897,6 +2200,17 @@ class _DocumentsPanelMixin:
             wraplength=max(self._px(90), thumb_w - self._px(4)),
         )
         caption.pack(fill=tk.X, padx=self._px(3), pady=(self._px(1), self._px(3)))
+
+        # галочка выбора в правом верхнем углу плитки, рядом с превью;
+        # у портретных сканов справа остаётся поля, поэтому чекбокс не
+        # перекрывает сам документ
+        key = self._doc_key(expert, doc)
+        var = tk.BooleanVar(value=bool(self._doc_checked.get(key)))
+        self._doc_vars[key] = var
+        check = self._check(
+            tile, var, lambda: self._on_doc_toggle(expert, doc, var))
+        check.place(relx=1.0, x=-self._px(3), y=self._px(3), anchor="ne")
+
         for widget in (tile, image_label, caption):
             widget.bind("<Button-1>", lambda _e, d=doc: self._open_doc(d))
             widget.bind("<MouseWheel>", self._on_docs_wheel, add="+")
