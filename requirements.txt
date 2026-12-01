@@ -1,0 +1,6 @@
+# Зависимости PhotoEnjoyer (Windows).
+# python-docx нужен генератору КП и договоров (photogrid/documents).
+Pillow>=9
+python-docx>=1.1
+pywin32>=306; sys_platform == "win32"
+tkinterdnd2>=0.3

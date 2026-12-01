@@ -14,6 +14,22 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 # ---- tkinterdnd2 ----
 dnd_datas, dnd_bins, dnd_hidden = collect_all("tkinterdnd2")
 
+# ---- python-docx (генератор КП и договоров) ----
+docx_datas, docx_bins, docx_hidden = collect_all("docx")
+
+# ---- данные генератора документов (firms.json, experts.json, превью, логотипы) ----
+documents_datas = []
+documents_data_dir = HERE / "photogrid" / "documents" / "data"
+if documents_data_dir.exists():
+    for item in documents_data_dir.rglob("*"):
+        if item.is_file():
+            rel_parent = item.parent.relative_to(documents_data_dir)
+            dest = Path("photogrid") / "documents" / "data" / rel_parent
+            documents_datas.append((str(item), str(dest)))
+    print(f"[spec] ✓ documents data: {len(documents_datas)} файлов")
+else:
+    print(f"[spec] ⚠ нет данных документов: {documents_data_dir}")
+
 # ---- дополнительные ресурсы ----
 extra_datas = []
 
@@ -51,12 +67,15 @@ print(f"[spec] photogrid submodules: {len(photogrid_submodules)}")
 a = Analysis(
     ["sikisiki.py"],
     pathex=[str(HERE)],
-    binaries=dnd_bins,
-    datas=dnd_datas + extra_datas,
-    hiddenimports=dnd_hidden + photogrid_submodules + [
+    binaries=dnd_bins + docx_bins,
+    datas=dnd_datas + docx_datas + documents_datas + extra_datas,
+    hiddenimports=dnd_hidden + docx_hidden + photogrid_submodules + [
         "win32clipboard",
         "win32con",
         "win32api",
+        "win32com",
+        "win32com.client",
+        "pythoncom",
     ],
     hookspath=[],
     hooksconfig={},

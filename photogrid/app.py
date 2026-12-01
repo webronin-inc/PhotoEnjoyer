@@ -17,6 +17,7 @@ from . import anim, branding, fx, hotkeys, icons, popup
 from .toast import ToastManager
 from .core import build_collage
 from .theme import apply_theme, DARK, LIGHT
+from .window_chrome import schedule_dark_titlebar
 from .ui_widgets import (
     HoverButton, Slot, LogoMark, IconButton, ColorSwatch,
     SegmentedControl, CaptionEntry, neon_color, NEON_LEVELS,
@@ -44,6 +45,11 @@ class App:
         self.root.geometry("1320x840")
         self.root.minsize(1120, 720)
         self._set_window_icon()
+        # системная полоса заголовка — в тон выбранной теме (DWM, только Windows)
+        schedule_dark_titlebar(self.root, dark=self.palette is DARK,
+                               caption_color=self.palette["bg"],
+                               text_color=self.palette["text"],
+                               border_color=self.palette["border"])
 
         # ---- состояние ----
         _cols, _rows = LAYOUTS.get(self.config["layout"], (2, 2))
@@ -2139,12 +2145,19 @@ def _relaunch_process():
 
 
 def run():
+    # DPI-awareness до создания Tk-корня: при запуске в обход sikisiki.py
+    # (python -m, ярлык, тесты) окно иначе растянется битмапом на 125–150 %.
+    from .window_chrome import enable_dpi_awareness
+    enable_dpi_awareness()
     try:
         from tkinterdnd2 import TkinterDnD
         root = TkinterDnD.Tk()
     except ImportError:
         root = tk.Tk()
         print("ℹ tkinterdnd2 не установлен — drag & drop будет отключён.")
+
+    # тёмная полоса заголовка для всех экранов, включая окно входа
+    schedule_dark_titlebar(root)
 
     # ---- вход: включается, когда указан адрес сервера и есть открытый ключ ----
     session = None

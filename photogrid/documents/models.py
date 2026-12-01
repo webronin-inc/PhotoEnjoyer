@@ -1,0 +1,1242 @@
+"""Модели данных КП и договора, загрузка справочников и подбор экспертов.
+
+Пакет не должен требовать дисплея: здесь нет ни Tkinter, ни Pillow. Все
+пути к превью и логотипам разрешаются относительно ``data/`` пакета, поэтому
+данные работают и из исходников, и из сборки PyInstaller.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from functools import lru_cache
+from pathlib import Path
+
+from . import money
+
+
+__all__ = [
+    "Firm", "Expert", "ExpertDoc", "Customer", "Proposal", "Contract",
+    "load_firms", "firms", "get_firm", "load_experts", "experts", "get_expert",
+    "areas", "area_info", "resolve_area", "experts_for_area", "docs_for_expert",
+    "format_date_dot", "format_date_long", "parse_date", "MONTHS_GENITIVE",
+    "INTRO_MODES", "PAYMENT_MODES", "TERM_PHRASES",
+]
+
+
+MONTHS_GENITIVE = (
+    "", "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+)
+
+INTRO_MODES = (
+    ("request", "По запросу"),
+    ("request_date", "По запросу с датой"),
+    ("case", "По гражданскому делу"),
+    ("case_framed", "В рамках дела"),
+    ("appraisal", "Услуги по оценке"),
+    ("price_offer", "Ценовое предложение"),
+)
+
+PAYMENT_MODES = (
+    ("100", "100 % при заключении"),
+    ("50/50", "50 % + 50 %"),
+)
+
+TERM_PHRASES = (
+    "Срок проведения работ по всем объектам –",
+    "Срок проведения –",
+    "Срок предоставления заключения специалиста –",
+    "Срок изготовления экспертизы –",
+    "Срок проведения работ –",
+)
+
+
+# ------------------------------------------------------------------ пути и JSON
+def _package_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def data_dir() -> Path:
+    """Папка с firms.json/experts.json — в исходниках или внутри EXE."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "photogrid" / "documents" / "data")
+    candidates.append(_package_dir() / "data")
+    for path in candidates:
+        if (path / "firms.json").exists():
+            return path
+    return candidates[-1]
+
+
+def _read_json(name: str) -> dict:
+    path = data_dir() / name
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Не найден файл данных {name}. Ожидался: {path}"
+        ) from exc
+
+
+def _preview_path(raw) -> Path | None:
+    if not raw:
+        return None
+    path = data_dir() / "previews" / Path(str(raw)).name
+    return path if path.exists() else None
+
+
+def _logo_path(raw) -> Path | None:
+    if not raw:
+        return None
+    path = data_dir() / Path(str(raw)).name
+    return path if path.exists() else None
+
+
+# ------------------------------------------------------------------ даты
+def parse_date(value, default=None):
+    """Принять date/datetime/«01.12.2026»/«2026-12-01»; иначе default."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return default
+
+
+def format_date_dot(value) -> str:
+    """01.12.2026 — формат строки «Исх. № … от …»."""
+    parsed = parse_date(value)
+    return f"{parsed:%d.%m.%Y}" if parsed else ""
+
+
+def format_date_long(value) -> str:
+    """«01» декабря 2026 года — формат даты договора."""
+    parsed = parse_date(value)
+    if not parsed:
+        return ""
+    return f"«{parsed.day:02d}» {MONTHS_GENITIVE[parsed.month]} {parsed.year} года"
+
+
+# ------------------------------------------------------------------ фирмы
+@dataclass(frozen=True)
+class Firm:
+    """Одна из трёх организаций: ООО, АНО или ИП."""
+
+    key: str
+    label: str
+    kind: str
+    full_name: str
+    short_name: str
+    name_in_sentence: str
+    brand_line: str
+    brand_line_caps: bool
+    inn: str
+    kpp: str
+    ogrn: str
+    ogrnip: str
+    okpo: str
+    addr_legal: str
+    addr_postal: str
+    addr_factual: str
+    phone: str
+    phone2: str
+    email: str
+    email_alt: str
+    site: str
+    rs: str
+    bank_name: str
+    bik: str
+    ks: str
+    signatory_title: str
+    signatory_title_header: str
+    signatory_name_short: str
+    signatory_name_full: str
+    signatory_name_genitive: str
+    signatory_name_instrumental: str
+    signatory_basis: str
+    signatory_gender: str
+    kp_signature_lines: tuple[str, ...]
+    kp_signature_prefix: str
+    vat: str
+    vat_reason: str
+    usn: bool
+    sro_is_member: bool
+    sro_text: str
+    sro_registry: str
+    logo_path: Path | None
+    logo_width_cm: float
+    kp_template_pages: int
+    dogovor_subject: str
+    todo: tuple[str, ...] = ()
+
+    # ---- производные строки шапки
+    @property
+    def legal_line(self) -> str:
+        parts = []
+        if self.inn:
+            parts.append(f"ИНН {self.inn}")
+        if self.kpp:
+            parts.append(f"КПП {self.kpp}")
+        if self.ogrn:
+            parts.append(f"ОГРН {self.ogrn}")
+        if self.ogrnip and self.ogrnip != "TODO":
+            parts.append(f"ОГРНИП {self.ogrnip}")
+        return " ".join(parts)
+
+    @property
+    def contacts_line(self) -> str:
+        pieces = []
+        if self.phone:
+            pieces.append(f"Телефон {self.phone}")
+        if self.phone2:
+            pieces.append(self.phone2)
+        if self.email and self.email != "TODO":
+            pieces.append(f"email: {self.email}")
+        return ", ".join(pieces)
+
+    @property
+    def header_name_lines(self) -> list[str]:
+        if self.key == "ano":
+            return [line.strip() for line in self.brand_line.splitlines() if line.strip()]
+        if self.key == "ip":
+            return [self.brand_line, "ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ ЩАВЕЛЕВА Е.Н."]
+        return [line.strip() for line in self.brand_line.splitlines() if line.strip()]
+
+    @property
+    def header_requisites(self) -> list[str]:
+        lines: list[str] = []
+        if self.legal_line:
+            lines.append(self.legal_line)
+        if self.addr_legal:
+            lines.append(f"Юридический адрес: {self.addr_legal}")
+        if self.key == "ooo" and self.addr_postal:
+            lines.append(f"Почтовый адрес: {self.addr_postal}")
+        if self.contacts_line:
+            lines.append(self.contacts_line)
+        if self.site:
+            lines.append(f"Сайт: {self.site}")
+        return lines
+
+    @property
+    def signature_lines(self) -> list[str]:
+        if self.kp_signature_lines:
+            return list(self.kp_signature_lines)
+        return [self.signatory_title_header, self.signatory_name_short]
+
+    @property
+    def has_bank(self) -> bool:
+        return bool(self.rs and self.rs != "TODO" and self.bank_name != "TODO")
+
+    @property
+    def signatory_title_genitive(self) -> str:
+        title = self.signatory_title
+        if title.startswith("Генеральный директор"):
+            return title.replace("Генеральный директор", "Генерального директора", 1)
+        if title.startswith("Директор"):
+            return title.replace("Директор", "Директора", 1)
+        if title == "ИП":
+            return "Индивидуального предпринимателя"
+        return title
+
+    @property
+    def basis_genitive(self) -> str:
+        """«Устав» -> «Устава», «свидетельство …» -> «свидетельства …»."""
+        basis = (self.signatory_basis or "Устав").strip()
+        if basis.lower().startswith("устав"):
+            return "Устава"
+        if basis.lower().startswith("свидетельство"):
+            return "свидетельства" + basis[len("свидетельство"):]
+        return basis
+
+    @property
+    def facsimile_person(self) -> str:
+        if self.key == "ip":
+            return f"Индивидуального предпринимателя {self.signatory_name_genitive}"
+        title = self.signatory_title_genitive
+        # «Директор АНО» + «АНО «…»» не должно давать «Директора АНО АНО …»
+        if title.endswith(" АНО") and self.short_name.startswith("АНО"):
+            title = title[:-4]
+        return f"{title} {self.short_name}, {self.signatory_name_genitive}"
+
+    @property
+    def signatory_acts_female(self) -> bool:
+        return self.signatory_gender == "f"
+
+    @classmethod
+    def from_dict(cls, key: str, raw: dict) -> "Firm":
+        legal = raw.get("legal") or {}
+        addresses = raw.get("addresses") or {}
+        contacts = raw.get("contacts") or {}
+        bank = raw.get("bank") or {}
+        signatory = raw.get("signatory") or {}
+        signature = raw.get("kp_signature_block") or {}
+        tax = raw.get("tax") or {}
+        sro = raw.get("sro") or {}
+        branding = raw.get("branding") or {}
+        templates = raw.get("templates") or {}
+        logo_width = {"ooo": 2.5, "ano": 2.7, "ip": 2.8}.get(key, 2.6)
+        return cls(
+            key=key,
+            label=raw.get("label") or key.upper(),
+            kind=raw.get("kind") or key.upper(),
+            full_name=raw.get("full_name") or "",
+            short_name=raw.get("short_name") or "",
+            name_in_sentence=raw.get("name_in_sentence") or raw.get("short_name") or "",
+            brand_line=raw.get("brand_line") or "",
+            brand_line_caps=bool(raw.get("brand_line_caps")),
+            inn=legal.get("inn") or "",
+            kpp=legal.get("kpp") or "",
+            ogrn=legal.get("ogrn") or "",
+            ogrnip=legal.get("ogrnip") or "",
+            okpo=legal.get("okpo") or "",
+            addr_legal=addresses.get("legal") or "",
+            addr_postal=addresses.get("postal") or "",
+            addr_factual=addresses.get("factual") or "",
+            phone=contacts.get("phone") or "",
+            phone2=contacts.get("phone2") or "",
+            email=contacts.get("email") or "",
+            email_alt=contacts.get("email_alt") or "",
+            site=contacts.get("site") or "",
+            rs=bank.get("rs") or "",
+            bank_name=bank.get("bank_name") or "",
+            bik=bank.get("bik") or "",
+            ks=bank.get("ks") or "",
+            signatory_title=signatory.get("title") or "",
+            signatory_title_header=signatory.get("title_in_header") or "",
+            signatory_name_short=signatory.get("name_short") or "",
+            signatory_name_full=signatory.get("name_full") or "",
+            signatory_name_genitive=signatory.get("name_genitive") or "",
+            signatory_name_instrumental=signatory.get("name_instrumental") or "",
+            signatory_basis=signatory.get("basis") or "Устава",
+            signatory_gender=signatory.get("gender") or "f",
+            kp_signature_lines=tuple(signature.get("lines") or ()),
+            kp_signature_prefix=raw.get("signature_kp_prefix") or "",
+            vat=tax.get("vat") or "НДС не облагается",
+            vat_reason=tax.get("vat_reason") or "",
+            usn=bool(tax.get("usn")),
+            sro_is_member=bool(sro.get("is_member")),
+            sro_text=sro.get("text") or "",
+            sro_registry=sro.get("registry_number") or "",
+            logo_path=_logo_path(branding.get("logo")),
+            logo_width_cm=logo_width,
+            kp_template_pages=int(templates.get("kp_pages") or 1),
+            dogovor_subject=templates.get("dogovor_subject") or "на проведение работ/ услуг по экспертизе",
+            todo=tuple(raw.get("todo") or ()),
+        )
+
+
+@lru_cache(maxsize=1)
+def load_firms() -> dict[str, Firm]:
+    """Загрузить и закэшировать три организации из firms.json."""
+    raw = _read_json("firms.json").get("firms") or {}
+    order = ("ooo", "ano", "ip")
+    result: dict[str, Firm] = {}
+    for key in order:
+        if key in raw:
+            result[key] = Firm.from_dict(key, raw[key])
+    for key, value in raw.items():
+        if key not in result:
+            result[key] = Firm.from_dict(key, value)
+    return result
+
+
+def firms() -> list[Firm]:
+    """Список организаций в порядке ООО / АНО / ИП."""
+    return list(load_firms().values())
+
+
+def get_firm(key: str) -> Firm:
+    """Найти организацию по ooo/ano/ip или по подписи ООО/АНО/ИП."""
+    if isinstance(key, Firm):
+        return key
+    text = str(key or "").strip().lower()
+    mapping = {"ооо": "ooo", "ooo": "ooo", "ано": "ano", "ano": "ano", "ип": "ip", "ip": "ip"}
+    code = mapping.get(text, text)
+    cached = load_firms()
+    if code in cached:
+        return cached[code]
+    for firm in cached.values():
+        if text in (firm.label.lower(), firm.short_name.lower(), firm.key):
+            return firm
+    raise KeyError(f"неизвестная организация: {key}")
+
+
+# ------------------------------------------------------------------ эксперты
+@dataclass(frozen=True)
+class ExpertDoc:
+    """Диплом, сертификат, СРО или полис конкретного эксперта."""
+
+    file: str
+    title: str
+    kind: str
+    doc_form: str
+    direction_code: str
+    cert_number: str
+    cert_valid_until: str
+    cert_system: str
+    area_code: str
+    pages: int | None
+    preview_path: Path | None
+
+    @property
+    def has_preview(self) -> bool:
+        return self.preview_path is not None
+
+    @property
+    def label(self) -> str:
+        """Подпись плитки: «Сертификат · Стройтех»."""
+        kind = (self.kind or "документ").capitalize()
+        return f"{kind} · {self.title}"
+
+    @property
+    def detail(self) -> str:
+        """Строка с номером сертификата и направлением, если они известны."""
+        pieces = []
+        if self.cert_number:
+            pieces.append(f"№ {self.cert_number}")
+        if self.direction_code:
+            pieces.append(f"направление {self.direction_code}")
+        if self.cert_valid_until:
+            pieces.append(f"до {self.cert_valid_until}")
+        return " · ".join(pieces)
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "ExpertDoc":
+        return cls(
+            file=raw.get("file") or "",
+            title=raw.get("title") or "",
+            kind=raw.get("kind") or "",
+            doc_form=raw.get("doc_form") or "",
+            direction_code=raw.get("direction_code") or "",
+            cert_number=raw.get("cert_number") or "",
+            cert_valid_until=raw.get("cert_valid_until") or "",
+            cert_system=raw.get("cert_system") or "",
+            area_code=raw.get("area_code") or "",
+            pages=raw.get("pages"),
+            preview_path=_preview_path(raw.get("preview")),
+        )
+
+
+def _patronymic_is_female(name: str) -> bool:
+    parts = (name or "").split()
+    if len(parts) >= 3:
+        patronymic = parts[2].lower()
+        return patronymic.endswith(("вна", "чна", "ична"))
+    surname = parts[0].lower() if parts else ""
+    return surname.endswith(("ова", "ева", "ина", "ая", "яя"))
+
+
+@dataclass(frozen=True)
+class Expert:
+    """Карточка эксперта с документами и готовыми формулировками."""
+
+    key: str
+    folder: str
+    name: str
+    name_instrumental: str
+    name_source: str
+    direction_codes: tuple[str, ...]
+    documents: tuple[ExpertDoc, ...]
+    kp_credential_quotes: tuple[str, ...]
+
+    @property
+    def is_female(self) -> bool:
+        return _patronymic_is_female(self.name)
+
+    @property
+    def has_documents(self) -> bool:
+        return bool(self.documents)
+
+    @property
+    def previews_count(self) -> int:
+        return sum(1 for doc in self.documents if doc.has_preview)
+
+    def doc_matches_area(self, doc: ExpertDoc, area: str) -> bool:
+        if not area:
+            return True
+        code = resolve_area(area)
+        return code in (doc.direction_code, doc.area_code) or code in self.direction_codes
+
+    def docs_for_area(self, area: str = "") -> list[ExpertDoc]:
+        """Документы, относящиеся к виду экспертизы (дипломы — всегда)."""
+        if not area:
+            return list(self.documents)
+        code = resolve_area(area)
+        result = [
+            doc for doc in self.documents
+            if doc.kind == "диплом"
+            or code in (doc.direction_code, doc.area_code)
+            or not doc.direction_code and not doc.area_code
+        ]
+        return result or list(self.documents)
+
+    def credential_text(self, area: str = "") -> str:
+        """Абзац «- ФИО - имеющим(ей) …» для блока экспертов КП."""
+        name = self.name_instrumental or self.name
+        code = resolve_area(area) if area else ""
+        fallback = ""
+        for quote in self.kp_credential_quotes:
+            text = (quote or "").strip()
+            if not text.startswith(f"- {name}"):
+                continue
+            if not code or code in text:
+                return text.rstrip(".") + "."
+            if code in self.direction_codes and not fallback:
+                fallback = text
+        if fallback:
+            return fallback.rstrip(".") + "."
+        return self._build_credential(code)
+
+    def _build_credential(self, area: str) -> str:
+        female = self.is_female
+        having = "имеющей" if female else "имеющим"
+        bits: list[str] = [f"- {self.name_instrumental or self.name} - {having} высшее образование"]
+
+        diplomas = [doc for doc in self.documents if doc.kind == "диплом"]
+        diploma_bits = []
+        for doc in diplomas[:2]:
+            form = (doc.doc_form or "").strip()
+            form = re.sub(r"\s*\(\d{4}\)\s*$", "", form)
+            if not form or form.lower() in ("диплом", "диплом о профессиональной переподготовке"):
+                form = f"диплом «{doc.title}»"
+            if "№" not in form:
+                form = re.sub(r"(\d[\d\s\-]*)", r"№ \1", form, count=1)
+            diploma_bits.append(form)
+        if diploma_bits:
+            bits.append(", " + "; ".join(diploma_bits))
+
+        certs = [
+            doc for doc in self.documents
+            if doc.kind == "сертификат"
+            and (not area or area in (doc.direction_code, doc.area_code))
+        ]
+        cert_bits = []
+        for doc in certs[:3]:
+            if doc.cert_number:
+                text = f"Сертификат соответствия № {doc.cert_number}"
+                if doc.direction_code:
+                    text += f" по направлению {doc.direction_code}"
+                cert_bits.append(text)
+            else:
+                cert_bits.append(f"Сертификат «{doc.title}»")
+        if cert_bits:
+            bits.append("; " + "; ".join(cert_bits))
+        return "".join(bits) + "."
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.key,
+            "name": self.name,
+            "name_instrumental": self.name_instrumental,
+            "direction_codes": list(self.direction_codes),
+            "documents_count": len(self.documents),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Expert":
+        return cls(
+            key=raw.get("id") or raw.get("folder") or "",
+            folder=raw.get("folder") or "",
+            name=raw.get("name") or "",
+            name_instrumental=raw.get("name_instrumental") or raw.get("name") or "",
+            name_source=raw.get("name_source") or "",
+            direction_codes=tuple(raw.get("direction_codes") or ()),
+            documents=tuple(ExpertDoc.from_dict(d) for d in raw.get("documents") or ()),
+            kp_credential_quotes=tuple(
+                (q.get("text") if isinstance(q, dict) else str(q))
+                for q in raw.get("kp_credential_quotes") or ()
+            ),
+        )
+
+
+@lru_cache(maxsize=1)
+def load_experts() -> tuple[Expert, ...]:
+    """Все эксперты из experts.json (13 карточек)."""
+    raw = _read_json("experts.json").get("experts") or []
+    return tuple(Expert.from_dict(item) for item in raw)
+
+
+def experts() -> list[Expert]:
+    return list(load_experts())
+
+
+def get_expert(key: str) -> Expert:
+    """Эксперт по id/folder/ФИО; KeyError с понятным текстом."""
+    if isinstance(key, Expert):
+        return key
+    text = str(key or "").strip().lower()
+    for expert in load_experts():
+        if text in (expert.key.lower(), expert.folder.lower(), expert.name.lower()):
+            return expert
+    raise KeyError(f"неизвестный эксперт: {key}")
+
+
+def docs_for_expert(key: str) -> list[ExpertDoc]:
+    """Документы эксперта для правой панели (с превью и без)."""
+    return list(get_expert(key).documents)
+
+
+# ------------------------------------------------------------------ направления
+@lru_cache(maxsize=1)
+def _areas_raw() -> dict:
+    return _read_json("experts.json").get("areas") or {}
+
+
+def areas() -> list[tuple[str, str, str]]:
+    """Справочник: [(код, короткое имя, формулировка КП), …]."""
+    return [
+        (code, info.get("short") or code, info.get("kp") or info.get("name") or code)
+        for code, info in _areas_raw().items()
+    ]
+
+
+@lru_cache(maxsize=64)
+def resolve_area(value: str) -> str:
+    """Привести код/короткое имя/формулировку КП к коду направления."""
+    text = (value or "").strip().lower()
+    if not text:
+        return ""
+    raw = _areas_raw()
+    if text in raw:
+        return text
+    for code, info in raw.items():
+        choices = {
+            code.lower(),
+            (info.get("short") or "").lower(),
+            (info.get("kp") or "").lower(),
+            (info.get("name") or "").lower(),
+        }
+        if text in choices:
+            return code
+    # «строительно-техническая (стоимость)» и прочие свободные подписи
+    for code, info in raw.items():
+        short = (info.get("short") or "").lower()
+        if short and (short in text or text in short):
+            return code
+    return ""
+
+
+def area_info(value: str) -> dict:
+    """Словарь направления: name / short / kp; пустой dict, если не найдено."""
+    code = resolve_area(value)
+    return dict(_areas_raw().get(code) or {})
+
+
+def experts_for_area(area: str) -> list[Expert]:
+    """Эксперты, у которых есть документы по данному направлению.
+
+    Сортировка: сначала те, у кого больше документов с этим кодом, затем
+    по числу документов всего и по ФИО.
+    """
+    code = resolve_area(area)
+    scored = []
+    for expert in load_experts():
+        own = 0
+        if code and code in expert.direction_codes:
+            own += 2
+        own += sum(
+            1 for doc in expert.documents
+            if code and code in (doc.direction_code, doc.area_code)
+        )
+        if not code or own:
+            scored.append((own, len(expert.documents), expert))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2].name))
+    return [item[2] for item in scored]
+
+
+# ------------------------------------------------------------------ КП
+def _as_str_list(value) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [line.strip() for line in value.splitlines() if line.strip()]
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+# Морфология ограничена справочником направлений: для «судебная
+# строительно-техническая экспертиза» нужно «судебной … экспертизы» /
+# «судебную … экспертизу». Склонять ФИО и адресатов нельзя — только эти
+# шаблонные формулировки.
+_WORD_FORMS = {
+    "экспертиза": ("экспертизы", "экспертизу"),
+    "исследование": ("исследования", "исследование"),
+    "услуга": ("услуги", "услугу"),
+    "оценка": ("оценки", "оценку"),
+    "деятельность": ("деятельности", "деятельность"),
+    "документов": ("документов", "документов"),
+}
+
+
+def _inflect_word(word: str, case: str) -> str:
+    low = word.lower()
+    if low in _WORD_FORMS:
+        return _WORD_FORMS[low][0 if case == "gen" else 1]
+    if low.endswith("ая"):
+        return word[:-2] + ("ой" if case == "gen" else "ую")
+    if low.endswith("яя"):
+        return word[:-2] + ("ей" if case == "gen" else "юю")
+    if low.endswith("ое"):
+        return word[:-2] + ("ого" if case == "gen" else "ое")
+    if low.endswith("ее"):
+        return word[:-2] + ("его" if case == "gen" else "ее")
+    if low.endswith("ий"):
+        return word[:-2] + ("его" if case == "gen" else "ий")
+    if low.endswith("ия"):
+        return word[:-1] + ("и" if case == "gen" else "ю")
+    return word
+
+
+def inflect_phrase(text: str, case: str = "gen") -> str:
+    """Склонить шаблонную формулировку вида экспертизы (gen/acc)."""
+    words = (text or "").split()
+    if not words:
+        return text
+    return " ".join(_inflect_word(word, case) for word in words)
+
+
+@dataclass
+class Proposal:
+    """Коммерческое предложение: все поля из SPEC §6.2."""
+
+    firm: Firm
+    kp_title: str = ""
+    out_no: str = ""
+    out_date: date = field(default_factory=date.today)
+    addressee_lines: list[str] = field(default_factory=list)
+    exam_area: str = "16.1"
+    exam_kind: str = ""
+    exam_kind_full: str = ""
+    exam_is_repeat: bool = False
+    work_type: str = "экспертиза"
+    intro_mode: str = "request"
+    intro_text: str = ""
+    request_date: date | None = None
+    request_number: str = ""
+    case_number: str = ""
+    court: str = ""
+    judge: str = ""
+    object_name: str = ""
+    questions: list[str] = field(default_factory=list)
+    questions_numbering: str = "1."
+    question_blocks: list[dict] = field(default_factory=list)
+    price: float = 0
+    price_words: str = ""
+    price_currency_word: str = "рублей"
+    vat_note: str = ""
+    term_phrase: str = TERM_PHRASES[0]
+    term_range: str = ""
+    term_condition: str = ""
+    experts: list[Expert] = field(default_factory=list)
+    expert_credentials: list[str] = field(default_factory=list)
+    sro_clause: bool | None = None
+    attachments_header: str = ""
+    attachments: list[str] = field(default_factory=list)
+    signature_prefix: str = ""
+    city: str = "г. Калининград"
+    price_table_rows: list[dict] = field(default_factory=list)
+    price_valid_until: str = ""
+    doc_type: str = "kp"
+
+    def __post_init__(self):
+        if isinstance(self.firm, str):
+            self.firm = get_firm(self.firm)
+        self.out_date = parse_date(self.out_date, date.today())
+        self.request_date = parse_date(self.request_date)
+        self.exam_area = resolve_area(self.exam_area) or self.exam_area
+        self.addressee_lines = _as_str_list(self.addressee_lines)
+        self.questions = _as_str_list(self.questions)
+        self.attachments = _as_str_list(self.attachments)
+        self.expert_credentials = _as_str_list(self.expert_credentials)
+        if not self.exam_kind:
+            self.exam_kind = area_info(self.exam_area).get("short") or self.exam_area
+        if not self.exam_kind_full:
+            self.exam_kind_full = area_info(self.exam_area).get("kp") or (
+                f"судебная {self.exam_kind} экспертиза"
+            )
+
+    # ---- вычисляемые значения
+    @property
+    def effective_title(self) -> str:
+        if self.kp_title:
+            return self.kp_title
+        return "Коммерческое предложение" if self.firm.key == "ano" else "КОММЕРЧЕСКОЕ ПРЕДЛОЖЕНИЕ"
+
+    @property
+    def effective_price_words(self) -> str:
+        return self.price_words.strip() or money.amount_words(self.price)
+
+    @property
+    def price_parts(self) -> tuple[str, str, str]:
+        """(обычный префикс, полужирная часть, обычный хвост) для DOCX."""
+        digits = money.format_digits(self.price)
+        words = self.effective_price_words
+        strong = f"{digits} ({words}) {self.price_currency_word or 'рублей'}"
+        suffix = "."
+        if self.vat_note:
+            suffix += f" {self.vat_note}."
+        return "Стоимость работ составит – ", strong, suffix
+
+    @property
+    def price_line(self) -> str:
+        prefix, strong, suffix = self.price_parts
+        return prefix + strong + suffix
+
+    @property
+    def term_parts(self) -> tuple[str, str]:
+        phrase = (self.term_phrase or TERM_PHRASES[0]).rstrip()
+        if not phrase.endswith("–"):
+            phrase += " –"
+        strong = f"{self.term_range} рабочих дней".strip()
+        condition = (self.term_condition or "").strip()
+        if condition:
+            strong += f" {condition}"
+        return phrase + " ", strong + "."
+
+    @property
+    def term_line(self) -> str:
+        prefix, strong = self.term_parts
+        return prefix + strong
+
+    @property
+    def experts_header(self) -> str:
+        if len(self.experts) == 1:
+            return "Экспертиза может быть проведена следующим специалистом:"
+        return "Экспертиза может быть проведена следующими специалистами:"
+
+    @property
+    def effective_credentials(self) -> list[str]:
+        if self.expert_credentials:
+            return list(self.expert_credentials)
+        return [expert.credential_text(self.exam_area) for expert in self.experts]
+
+    @property
+    def effective_attachments_header(self) -> str:
+        if self.attachments_header:
+            return self.attachments_header
+        return "Приложение:" if self.firm.key == "ip" else "Приложения:"
+
+    @property
+    def effective_attachments(self) -> list[str]:
+        if self.attachments:
+            return list(self.attachments)
+        if not self.experts:
+            return []
+        if self.firm.key == "ip":
+            return ["1. Документы об образовании"]
+        return ["Документы экспертов."]
+
+    @property
+    def effective_signature_prefix(self) -> str:
+        return self.signature_prefix or self.firm.kp_signature_prefix
+
+    @property
+    def sro_enabled(self) -> bool:
+        if self.sro_clause is not None:
+            return bool(self.sro_clause)
+        return bool(self.firm.sro_is_member and self.firm.sro_text and self.firm.sro_text != "TODO")
+
+    @property
+    def sro_line(self) -> str:
+        if not self.sro_enabled:
+            return ""
+        # в образце была опечатка «оценки»» — чистим двойную кавычку
+        return re.sub(r"»»", "»", self.firm.sro_text).strip()
+
+    # ---- вступление
+    def _kind_with_repeat(self) -> str:
+        kind = self.exam_kind_full or f"судебная {self.exam_kind} экспертиза"
+        return f"повторная {kind}" if self.exam_is_repeat else kind
+
+    def compose_intro(self) -> str:
+        """Абзац вступления по одной из формул SPEC §7.5."""
+        if self.intro_text.strip():
+            return self.intro_text.strip()
+        kind_base = self._kind_with_repeat()
+        firm_name = self.firm.name_in_sentence
+        where = firm_name if self.firm.key == "ip" else f"в {firm_name}"
+        verb = "провести" if self.firm.key == "ooo" else "проведение"
+        if self.work_type == "рецензия":
+            kind = "рецензию" if verb == "провести" else "рецензии"
+        else:
+            kind = inflect_phrase(kind_base, "acc" if verb == "провести" else "gen")
+        obj = f" в отношении {self.object_name.strip()}" if self.object_name.strip() else ""
+        one = len(self.questions) == 1
+        tail = (
+            "согласно поставленного Вами вопроса:"
+            if one else "согласно поставленных Вами вопросов:"
+        )
+        mode = self.intro_mode
+
+        if mode == "request_date":
+            date_text = format_date_dot(self.request_date)
+            date_part = f" от {date_text} года" if date_text else ""
+            return (
+                f"На Ваш запрос{date_part} сообщаем, что {where} возможно {verb} "
+                f"{kind}{obj} в целях разрешения следующего вопроса:"
+            )
+        if mode in ("case", "case_framed"):
+            if mode == "case":
+                case_part = f" по гражданскому делу № {self.case_number}" if self.case_number else ""
+            else:
+                case_part = f" в рамках дела № {self.case_number}" if self.case_number else ""
+            court_part = f", в производстве {self.court}" if self.court else ""
+            judge_part = f" (судья {self.judge})" if self.judge else ""
+            return (
+                f"На Ваш запрос сообщаем, что {where} возможно {verb} "
+                f"{kind}{case_part}{court_part}{judge_part}, {tail}"
+            )
+        if mode == "appraisal":
+            obj_text = self.object_name.strip() or "объекта оценки"
+            return (
+                f"На Ваш запрос сообщаем, что {where} возможно {verb} услуг "
+                f"по определению рыночной стоимости {obj_text}:"
+            )
+        if mode == "price_offer":
+            addressee = self.addressee_lines[0] if self.addressee_lines else "заказчика"
+            date_text = format_date_dot(self.request_date)
+            date_part = f" от {date_text} года" if date_text else ""
+            number_part = f" № {self.request_number}" if self.request_number else ""
+            return (
+                f"В соответствии с запросом {addressee}{date_part}{number_part} направляем "
+                f"ценовое предложение для организации закупки услуг по проведению "
+                f"{inflect_phrase(self.exam_kind, 'gen')} экспертизы на условиях, указанных в запросе:"
+            )
+        return f"На Ваш запрос сообщаем, что {where} возможно {verb} {kind}{obj}, {tail}"
+
+    # ---- вопросы
+    def numbered_questions(self) -> list[str]:
+        """Готовые строки вопросов с выбранной нумерацией."""
+        result = []
+        for index, question in enumerate(self.questions, 1):
+            question = question.strip()
+            if not question:
+                continue
+            if self.questions_numbering == "1)":
+                result.append(f"{index}) {question}")
+            elif self.questions_numbering == "1":
+                result.append(f"{index} {question}")
+            elif self.questions_numbering == "-":
+                result.append(f"- {question}")
+            else:
+                result.append(f"{index}. {question}")
+        return result
+
+    # ---- служебное
+    def validate(self) -> list[str]:
+        errors = []
+        if not str(self.out_no).strip():
+            errors.append("не заполнен исходящий номер")
+        if not self.out_date:
+            errors.append("не заполнена дата")
+        if not self.addressee_lines:
+            errors.append("не заполнен адресат")
+        if not self.exam_area and not self.exam_kind:
+            errors.append("не выбран вид экспертизы")
+        try:
+            if float(self.price) <= 0:
+                errors.append("стоимость должна быть больше нуля")
+        except (TypeError, ValueError):
+            errors.append("стоимость должна быть числом")
+        if not self.term_range:
+            errors.append("не заполнен срок")
+        return errors
+
+    def default_filename(self) -> str:
+        label = self.firm.label
+        number = str(self.out_no or "без номера").strip()
+        date_text = format_date_dot(self.out_date)
+        return _safe_filename(f"КП {label} {number} от {date_text}.docx")
+
+    def to_dict(self) -> dict:
+        return {
+            "firm": self.firm.key,
+            "out_no": self.out_no,
+            "out_date": format_date_dot(self.out_date),
+            "addressee_lines": list(self.addressee_lines),
+            "exam_area": self.exam_area,
+            "work_type": self.work_type,
+            "price": self.price,
+            "questions": list(self.questions),
+            "experts": [expert.key for expert in self.experts],
+        }
+
+
+# ------------------------------------------------------------------ договор
+@dataclass
+class Customer:
+    """Заказчик договора: физлицо, организация или орган."""
+
+    kind: str = "физлицо"          # физлицо / организация / орган
+    name: str = ""                 # организация или ФИО одной строкой
+    fio: str = ""
+    passport: str = ""
+    address: str = ""
+    inn: str = ""
+    ogrn: str = ""
+    representative: str = ""
+    phone: str = ""
+
+    def __post_init__(self):
+        if not self.fio and self.kind != "организация":
+            self.fio = self.name
+        if not self.name:
+            self.name = self.fio
+
+    @property
+    def is_org(self) -> bool:
+        return self.kind in ("организация", "орган")
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.fio
+
+    @property
+    def short_name(self) -> str:
+        text = self.display_name
+        return text[:40].strip()
+
+    @property
+    def signature_name(self) -> str:
+        """Короткая подпись: «Головкин А.С.» или название организации."""
+        if self.is_org:
+            return self.display_name
+        parts = (self.fio or self.name).replace(".", " ").split()
+        if len(parts) >= 3:
+            return f"{parts[0]} {parts[1][0]}.{parts[2][0]}."
+        if len(parts) == 2:
+            return f"{parts[0]} {parts[1][0]}."
+        return self.fio or self.name
+
+    @property
+    def is_female(self) -> bool:
+        if self.is_org:
+            return False
+        return _patronymic_is_female(self.fio or self.name)
+
+    @property
+    def pronoun(self) -> str:
+        return "именуемая" if self.is_female else "именуемый"
+
+    @classmethod
+    def from_lines(cls, lines, inn: str = "") -> "Customer":
+        """Собрать заказчика из строки формы: ФИО или «ООО «…»»."""
+        values = _as_str_list(lines)
+        text = ", ".join(values)
+        org = any(token in text.upper() for token in ("ООО", "АНО", "ИП", "КООПЕРАТИВ", "ПРЕДПРИЯТИЕ"))
+        return cls(kind="организация" if org else "физлицо", name=text, inn=inn)
+
+
+@dataclass
+class Contract:
+    """Договор: поля из SPEC §6.3 и текстовые блоки разделов 1–7."""
+
+    firm: Firm
+    contract_no: str = ""
+    contract_date: date = field(default_factory=date.today)
+    city: str = "г. Калининград"
+    subject: str = ""
+    work_type: str = "экспертиза"
+    customers: list[Customer] = field(default_factory=list)
+    customer_form: str = ""
+    price: float = 0
+    price_words: str = ""
+    payment_mode: str = "100"
+    term_work: str = ""
+    vat_note: str = ""
+    facsimile: bool = True
+    object_name: str = ""
+
+    def __post_init__(self):
+        if isinstance(self.firm, str):
+            self.firm = get_firm(self.firm)
+        self.contract_date = parse_date(self.contract_date, date.today())
+        self.customers = [
+            item if isinstance(item, Customer) else Customer.from_lines(item)
+            for item in (self.customers or [])
+        ]
+        if not self.subject:
+            self.subject = self.default_subject
+
+    @property
+    def default_subject(self) -> str:
+        if self.work_type == "рецензия":
+            return "на проведение услуги по проведению рецензии"
+        return "на проведение работ/ услуг по экспертизе"
+
+    @property
+    def work_type_genitive(self) -> str:
+        return {"экспертиза": "экспертизы", "рецензия": "рецензии", "исследование": "исследования"}.get(
+            self.work_type, "экспертизы"
+        )
+
+    @property
+    def work_type_accusative(self) -> str:
+        return {"экспертиза": "экспертизу", "рецензия": "рецензию", "исследование": "исследование"}.get(
+            self.work_type, "экспертизу"
+        )
+
+    @property
+    def date_long(self) -> str:
+        return format_date_long(self.contract_date)
+
+    @property
+    def effective_price_words(self) -> str:
+        return self.price_words.strip() or money.amount_words(self.price)
+
+    @property
+    def price_parts(self) -> tuple[str, str, str]:
+        """(префикс, сумма полужирным, оговорка про НДС)."""
+        amount = money.format_amount(self.price)
+        strong = f"{amount} ({self.effective_price_words}) руб."
+        if self.price_words:
+            strong = f"{amount} ({self.effective_price_words}) руб."
+        suffix = ""
+        vat = self.vat_note or (
+            f"без НДС {self.firm.vat_reason}" if self.firm.vat_reason else "без НДС"
+        )
+        if vat:
+            suffix = f" {vat}."
+        return "2.1. Фиксированная плата за услуги Исполнителя по настоящему Договору составляет ", strong, suffix
+
+    @property
+    def price_clause(self) -> str:
+        prefix, strong, suffix = self.price_parts
+        return prefix + strong + suffix
+
+    @property
+    def payment_clause(self) -> str:
+        start = "2.2. Оплата услуг по проведению экспертизы осуществляется "
+        if self.payment_mode == "50/50":
+            return start + (
+                "двумя платежами: предоплата 50% в момент заключения настоящего договора, "
+                "50% до окончания срока действия настоящего договора."
+            )
+        return start + "в полном объеме 100% в момент заключения договора."
+
+    @property
+    def executor_clause(self) -> str:
+        firm = self.firm
+        acts = "действующей" if firm.signatory_acts_female else "действующего"
+        basis = firm.basis_genitive or "Устава"
+        if firm.key == "ip":
+            return (
+                f"Индивидуальный предприниматель {firm.signatory_name_full}, "
+                f"именуемая в дальнейшем «Исполнитель, Эксперт», в лице "
+                f"{firm.signatory_name_genitive}, {acts} на основании {basis}"
+            )
+        if firm.key == "ooo":
+            person = f"генерального директора {firm.signatory_name_genitive}"
+        else:
+            person = f"директора {firm.signatory_name_genitive}"
+        return (
+            f"{firm.full_name}, именуемое в дальнейшем «Исполнитель, Эксперт», "
+            f"в лице {person}, {acts} на основании {basis}"
+        )
+
+    def customer_clause(self, customer: Customer, index: int, total: int) -> str:
+        role = "Заказчик" if total == 1 else f"Заказчик {index + 1}"
+        if customer.is_org:
+            text = f"{customer.display_name}, именуемое в дальнейшем «{role}»"
+            if customer.representative:
+                text += f", в лице {customer.representative}, действующего на основании Устава"
+            return text
+        return f"{customer.display_name}, {customer.pronoun} в дальнейшем «{role}»"
+
+    @property
+    def customers_clause(self) -> str:
+        if not self.customers:
+            return "Заказчик, именуемый в дальнейшем «Заказчик»"
+        total = len(self.customers)
+        parts = [self.customer_clause(c, i, total) for i, c in enumerate(self.customers)]
+        if total == 1:
+            return parts[0]
+        return ", а также ".join(parts)
+
+    @property
+    def preamble(self) -> str:
+        return (
+            f"{self.executor_clause}, с одной стороны, и {self.customers_clause}, "
+            "а, совместно именуемые «Стороны», заключили настоящий Договор о нижеследующем."
+        )
+
+    @property
+    def facsimile_person(self) -> str:
+        return self.firm.facsimile_person
+
+    @property
+    def executor_requisites(self) -> list[str]:
+        firm = self.firm
+        lines = ["Исполнитель:", firm.full_name, firm.legal_line]
+        if firm.addr_legal:
+            lines.append(f"Юридический адрес: {firm.addr_legal}")
+        if firm.has_bank:
+            lines.extend([
+                f"Расчётный счёт: {firm.rs}",
+                firm.bank_name,
+                f"БИК: {firm.bik}",
+                f"к/с: {firm.ks}",
+            ])
+        else:
+            lines.append("Банковские реквизиты: уточняются.")
+        if firm.email and firm.email != "TODO":
+            lines.append(f"Email: {firm.email}")
+        lines.extend([firm.signatory_title_header, f"_____________________ {firm.signatory_name_short}"])
+        return lines
+
+    def customer_requisites(self, customer: Customer, index: int, total: int) -> list[str]:
+        role = "Заказчик" if total == 1 else f"Заказчик {index + 1}"
+        lines = [f"{role}:", customer.display_name]
+        if customer.passport:
+            lines.append(f"Паспорт: {customer.passport}")
+        if customer.address:
+            lines.append(f"Адрес: {customer.address}")
+        if customer.inn:
+            lines.append(f"ИНН: {customer.inn}")
+        if customer.ogrn:
+            lines.append(f"ОГРН: {customer.ogrn}")
+        if customer.phone:
+            lines.append(f"Телефон: {customer.phone}")
+        lines.append(f"_____________________ / {customer.signature_name}")
+        return lines
+
+    @property
+    def customer_requisites_blocks(self) -> list[list[str]]:
+        total = len(self.customers)
+        return [self.customer_requisites(c, i, total) for i, c in enumerate(self.customers)]
+
+    def validate(self) -> list[str]:
+        errors = []
+        if not str(self.contract_no).strip():
+            errors.append("не заполнен номер договора")
+        if not self.contract_date:
+            errors.append("не заполнена дата договора")
+        if not self.customers or not self.customers[0].display_name.strip():
+            errors.append("не заполнен заказчик")
+        try:
+            if float(self.price) <= 0:
+                errors.append("стоимость должна быть больше нуля")
+        except (TypeError, ValueError):
+            errors.append("стоимость должна быть числом")
+        return errors
+
+    def default_filename(self) -> str:
+        customer = self.customers[0].short_name if self.customers else "Заказчик"
+        return _safe_filename(f"Договор {self.contract_no or 'без номера'} {customer}.docx")
+
+
+def _safe_filename(text: str) -> str:
+    text = re.sub(r'[\\/:*?"<>|]+', " ", str(text))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:180]

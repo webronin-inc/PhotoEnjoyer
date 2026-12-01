@@ -2,35 +2,169 @@
 
 HubScreen.run() возвращает: "photo" — запускать приложение «Фото»,
 "logout" — пользователь вышел из аккаунта, None — окно закрыли.
-Модуль Word работает прямо в этом окне и возвращает в меню."""
+Модуль Word работает прямо в этом окне и возвращает в меню.
+
+Вёрстка карточек не использует жёсткие смещения: каждый следующий блок
+(иконка → заголовок → подзаголовок → кнопка) ставится по фактическому
+``Canvas.bbox`` предыдущего. Поэтому подзаголовок любой длины раздвигает
+карточку, а не наезжает на соседние элементы. Размер окна, карточек, шрифтов
+и радиусов считается от фактического DPI (``winfo_fpixels('1i') / 96``), а
+карточки раскладываются сеткой в один или два ряда.
+"""
+import sys
 import tkinter as tk
 
 from PIL import ImageTk
 
 from .. import anim, branding, icons
 from ..account import gate
-from ..theme import DARK, apply_theme
+from ..theme import DARK, apply_theme, system_font_family
 from ..ui_widgets import _blend_hex, rounded_rect
+from ..window_chrome import schedule_dark_titlebar, ui_scale
 from .backdrop import NeonBackdrop
 from .registry import MODULES
 from .word_panel import WordPanel
 
-W, H = 960, 620
+# Опорные размеры при 96 dpi (100 %). Фактические — HubScreen.W / HubScreen.H.
+BASE_W, BASE_H = 960, 620
+W, H = BASE_W, BASE_H            # совместимость со старым кодом
+
+HEADER_BOTTOM = 184              # нижняя граница шапки «Что запустим?»
+FOOTER_H = 40                    # место под строку версии
+CARD_MAX_W = 340
+CARD_GAP = 28
+SIDE_MARGIN = 56
+
+
+def _grid_shape(n):
+    """(ряды, колонки) для n карточек: 1–2 — один ряд, 3–6 — два ряда."""
+    n = max(1, int(n))
+    if n <= 2:
+        return 1, n
+    return 2, (n + 1) // 2
+
+
+class _CardMetrics:
+    """Размеры, отступы и шрифты карточки при текущем масштабе интерфейса."""
+
+    def __init__(self, scale):
+        s = self.s = float(scale)
+
+        def px(value):
+            return int(round(value * s))
+
+        self.pad_x = px(20)
+        self.pad_top = px(26)
+        self.pad_bottom = px(18)
+        self.gap_icon = px(10)
+        self.gap_title = px(4)
+        self.gap_button = px(12)
+        self.icon = px(54)
+        self.icon_box = self.icon + 2 * icons.neon_pad(self.icon)
+        self.title_px = max(11, px(26))
+        self.sub_px = max(8, px(12))
+        self.button_px = max(8, px(12))
+        self.button_w = px(124)
+        self.button_h = px(30)
+        self.radius = px(22)
+        self.family = system_font_family()
+
+    def title_font(self):
+        return (self.family, -self.title_px, "bold")
+
+    def sub_font(self):
+        return (self.family, -self.sub_px)
+
+    def button_font(self):
+        return (self.family, -self.button_px, "bold")
+
+
+def _draw_content(cv, metrics, module, cx, top, width, *, tag, title_fill,
+                  subtitle_fill, icon_color, glow):
+    """Рисует иконку, заголовок и подзаголовок строго сверху вниз.
+
+    Возвращает y, с которого начинается блок кнопки. Позиция каждого
+    следующего блока считается от ``cv.bbox`` уже созданного элемента, поэтому
+    текст в 1–4 строки не пересекается с соседями.
+    """
+    inner = max(40, int(width) - 2 * metrics.pad_x)
+    y = top + metrics.pad_top
+
+    item = icons.draw_neon(cv, module.icon, cx, y + metrics.icon_box // 2,
+                           size=metrics.icon, color=icon_color, glow=glow,
+                           tags=tag)
+    box = cv.bbox(item)
+    y = (box[3] if box else y + metrics.icon_box) + metrics.gap_icon
+
+    item = cv.create_text(cx, y, text=module.title, width=inner,
+                          fill=title_fill, font=metrics.title_font(),
+                          justify="center", anchor="n", tags=tag)
+    box = cv.bbox(item)
+    y = (box[3] if box else y + metrics.title_px) + metrics.gap_title
+
+    if module.subtitle:
+        item = cv.create_text(cx, y, text=module.subtitle, width=inner,
+                              fill=subtitle_fill, font=metrics.sub_font(),
+                              justify="center", anchor="n", tags=tag)
+        box = cv.bbox(item)
+        y = (box[3] if box else y + metrics.sub_px) + metrics.gap_button
+    else:
+        y += metrics.gap_button
+    return y
+
+
+def _measure_content(cv, metrics, module, width):
+    """Высота содержимого карточки (без фона) по фактическим bbox элементов."""
+    tag = f"_measure_{module.id}"
+    try:
+        cv.delete(tag)
+        button_top = _draw_content(cv, metrics, module, int(width) // 2, 0,
+                                   width, tag=tag, title_fill="#ffffff",
+                                   subtitle_fill="#ffffff",
+                                   icon_color="#ffffff", glow=0.8)
+        return button_top + metrics.button_h + metrics.pad_bottom
+    finally:
+        cv.delete(tag)
+
+
+def _log_panel_error(title, exc):
+    """Печатает ошибку панели в stderr, не прерывая работу меню."""
+    import traceback
+    print(f"[hub] панель «{title}» не открылась: {exc!r}", file=sys.stderr)
+    traceback.print_exc()
+
+
+def _module_missing(root, title, exc):
+    """Сообщает, что модуль ещё не собран (например, собран не полностью)."""
+    _log_panel_error(title, exc)
+    try:
+        from tkinter import messagebox
+        messagebox.showinfo(title,
+                            "Раздел пока недоступен в этой сборке.\n\n"
+                            f"Подробности: {exc}", parent=root)
+    except Exception:
+        pass
 
 
 class _ModuleCard:
     """Карточка модуля. Рисуется прямо на общем холсте меню (а не отдельным
     виджетом), поэтому вокруг неё видно неоновый фон, а не прямоугольник."""
-    CW, CH = 340, 290
+    CW, CH = CARD_MAX_W, 290        # опорные размеры при 100 %
 
-    def __init__(self, cv, p, module, cx, cy, on_click, index=0):
+    def __init__(self, cv, p, module, metrics, width, height, cx, cy,
+                 on_click, index=0):
         self.cv, self.p, self.module, self.on_click = cv, p, module, on_click
-        self.x0, self.y0 = cx - self.CW // 2, cy - self.CH // 2
+        self.metrics = metrics
+        self.CW, self.CH = int(width), int(height)
+        self.x0 = int(cx - self.CW / 2)
+        self.y0 = int(cy - self.CH / 2)
         self.tag = f"card_{module.id}"
         self.cursor = "hand2" if module.available else "arrow"
         self.hue = icons.NEON[module.hue]
         self._hv, self._rv, self._fl = 0.0, 0.0, 1.0
         self._closed = False
+        self._hidden = False          # карточка спрятана за открытой панелью
+        self.content_h = _measure_content(cv, metrics, module, self.CW)
         cv.tag_bind(self.tag, "<Enter>", self._enter)
         cv.tag_bind(self.tag, "<Leave>", self._leave)
         cv.tag_bind(self.tag, "<Button-1>", self._click)
@@ -81,40 +215,53 @@ class _ModuleCard:
             a.cancel((id(self), k))
 
     def _redraw(self):
-        if self._closed:
+        if self._closed or self._hidden:
             return
         cv, tag = self.cv, self.tag
         try:
             cv.delete(tag)
         except tk.TclError:
             return
-        p, m = self.p, self.module
+        p, m, mt = self.p, self.module, self.metrics
         hv, rv = self._hv, self._rv
         ok = m.available
         ox, oy = self.x0, self.y0
-        dy = oy + (1 - rv) * 22 - 6 * hv * (1 if ok else 0)
+        dy = oy + (1 - rv) * 22 * mt.s - 6 * hv * mt.s * (1 if ok else 0)
+        cx = ox + self.CW // 2
         fade = lambda c: _blend_hex(c, p["bg"], rv)
-        edge = _blend_hex(self.hue, p["border"], 0.65 * hv if ok else 0)
-        rounded_rect(cv, ox + 4, dy + 10, ox + self.CW - 4, dy + self.CH - 4, radius=22,
-                     fill=fade(_blend_hex(p["surface_hi"], p["surface"], hv * 0.7)),
-                     outline=fade(edge), width=1 + int(hv * 1.2), tags=tag)
         glow = round(min(1.4, (0.45 + 0.7 * hv) * self._fl * (1 if ok else 0.25)) * 4) / 4.0
-        icons.draw_neon(cv, m.icon, ox + self.CW // 2, dy + 98, size=62,
-                        color=self.hue if ok else p["text_faint"], glow=glow, tags=tag)
-        cv.create_text(ox + self.CW // 2, dy + 178, text=m.title,
-                       fill=fade(p["text"] if ok else p["text_dim"]), font=("Segoe UI", 22, "bold"),
-                       tags=tag)
-        cv.create_text(ox + self.CW // 2, dy + 218, text=m.subtitle, width=self.CW - 60,
-                       fill=fade(p["text_dim"]), font=("Segoe UI", 10), justify="center", tags=tag)
+
+        # содержимое центрируем по вертикали внутри общей высоты карточки
+        top = dy + max(0, (self.CH - self.content_h) // 2)
+        button_top = _draw_content(
+            cv, mt, m, cx, top, self.CW, tag=tag,
+            title_fill=fade(p["text"] if ok else p["text_dim"]),
+            subtitle_fill=fade(p["text_dim"]),
+            icon_color=self.hue if ok else p["text_faint"], glow=glow)
+
         if ok:
             col = _blend_hex(self.hue, p["surface"], 0.20 + 0.20 * hv)
-            rounded_rect(cv, ox + self.CW // 2 - 62, dy + 244, ox + self.CW // 2 + 62, dy + 274,
-                         radius=15, fill=fade(col), outline="", tags=tag)
-            cv.create_text(ox + self.CW // 2, dy + 259, text="Открыть  →", fill=fade(self.hue),
-                           font=("Segoe UI", 10, "bold"), tags=tag)
+            rounded_rect(cv, cx - mt.button_w // 2, button_top,
+                         cx + mt.button_w // 2, button_top + mt.button_h,
+                         radius=mt.button_h // 2, fill=fade(col), outline="",
+                         tags=tag)
+            cv.create_text(cx, button_top + mt.button_h // 2, text="Открыть  →",
+                           fill=fade(self.hue), font=mt.button_font(), tags=tag)
         else:
-            cv.create_text(ox + self.CW // 2, dy + 259, text="Только в Windows",
-                           fill=fade(icons.NEON["orange"]), font=("Segoe UI", 10, "bold"), tags=tag)
+            cv.create_text(cx, button_top + mt.button_h // 2, text="Только в Windows",
+                           fill=fade(icons.NEON["orange"]), font=mt.button_font(),
+                           tags=tag)
+
+        # фон создаём последним (чтобы он не перекрыл текст) и опускаем под него
+        bg = rounded_rect(cv, ox + 4, dy + 10, ox + self.CW - 4, dy + self.CH - 4,
+                          radius=mt.radius,
+                          fill=fade(_blend_hex(p["surface_hi"], p["surface"], hv * 0.7)),
+                          outline=fade(_blend_hex(self.hue, p["border"],
+                                                  0.65 * hv if ok else 0)),
+                          width=1 + int(hv * 1.2), tags=tag)
+        items = cv.find_withtag(tag)
+        if items and items[0] != bg:
+            cv.tag_lower(bg, items[0])
 
 
 class HubScreen:
@@ -126,23 +273,85 @@ class HubScreen:
         self._done = tk.BooleanVar(value=False)
         self._closed = False
         self._panel = None
+        self.cards = []
 
         root.title(branding.APP_NAME)
         root.configure(bg=p["bg"])
         root.resizable(False, False)
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{W}x{H}+{max(0, (sw - W) // 2)}+{max(0, (sh - H) // 3)}")
         root.protocol("WM_DELETE_WINDOW", self._close)
 
         self.frame = tk.Frame(root, bg=p["bg"])
         self.frame.pack(fill=tk.BOTH, expand=True)
-        self.cv = tk.Canvas(self.frame, width=W, height=H, bg=p["bg"], highlightthickness=0)
+        self.cv = tk.Canvas(self.frame, width=BASE_W, height=BASE_H,
+                            bg=p["bg"], highlightthickness=0)
         self.cv.pack()
-        self.backdrop = NeonBackdrop(self.cv, W, H, p)
+
+        # размеры окна и карточек зависят от DPI и числа модулей
+        layout = self._fit_window()
+        self.s = layout["scale"]
+        self.mt = layout["metrics"]
+        self.W, self.H = layout["w"], layout["h"]
+        self._rows, self._cols = layout["rows"], layout["cols"]
+        self._gap, self._cw, self._ch = layout["gap"], layout["cw"], layout["ch"]
+
+        self.cv.configure(width=self.W, height=self.H)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{self.W}x{self.H}+{max(0, (sw - self.W) // 2)}"
+                      f"+{max(0, (sh - self.H) // 3)}")
+        self._cancel_titlebar = schedule_dark_titlebar(
+            root, dark=True, caption_color=p["bg"],
+            text_color=p["text"], border_color=p["border"])
+
+        self.backdrop = NeonBackdrop(self.cv, self.W, self.H, p)
         self._build()
         if anim.effects_enabled():
             self.backdrop.start()
         self._track("hub_open")
+
+    # ---------------------------------------------------------- размеры/сетка
+    def _fit_window(self):
+        """Подбирает масштаб, ширину карточек и размер окна под DPI и модули.
+
+        Все размеры заданы в «опорных» пикселях при 96 dpi и умножаются на
+        масштаб. Если окно не влезает в экран (например, 150 % на небольшом
+        мониторе), масштаб уменьшается и замер повторяется — так вёрстка не
+        вылезает за пределы W x H и не разъезжается.
+        """
+        n = max(1, len(MODULES))
+        rows, cols = _grid_shape(n)
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        max_w, max_h = screen_w * 0.94, screen_h * 0.90
+        s = max(0.6, min(3.0, ui_scale(self.root)))
+
+        def calc(scale):
+            metrics = _CardMetrics(scale)
+            width = int(round(BASE_W * scale))
+            gap = int(round(CARD_GAP * scale))
+            margin = int(round(SIDE_MARGIN * scale))
+            avail = max(120, width - 2 * margin)
+            card_w = int(min(round(CARD_MAX_W * scale),
+                             (avail - (cols - 1) * gap) / cols))
+            card_w = max(80, card_w)
+            card_h = max(_measure_content(self.cv, metrics, m, card_w)
+                         for m in MODULES)
+            card_h += int(round(8 * scale))   # запас на округление шрифта
+            top = int(round(HEADER_BOTTOM * scale))
+            footer = int(round(FOOTER_H * scale))
+            need_h = top + rows * card_h + (rows - 1) * gap + footer
+            height = max(int(round(BASE_H * scale)), need_h)
+            return {"scale": scale, "metrics": metrics, "w": width,
+                    "h": height, "rows": rows, "cols": cols, "gap": gap,
+                    "cw": card_w, "ch": card_h}
+
+        for _ in range(8):
+            layout = calc(s)
+            if layout["w"] <= max_w and layout["h"] <= max_h:
+                return layout
+            s = max(0.5, s * min(max_w / layout["w"], max_h / layout["h"]) * 0.98)
+            if s <= 0.5:
+                break
+        return calc(s)
 
     def run(self):
         self.root.wait_variable(self._done)
@@ -155,74 +364,150 @@ class HubScreen:
             except Exception:
                 pass
 
+    # ---------------------------------------------------------------- отрисовка
     def _build(self):
-        p, cv = self.p, self.cv
-        self._logo = ImageTk.PhotoImage(icons.logo_pil(36, p["accent"], "P", 1.0))
-        cv.create_image(56, 48, image=self._logo, tags="hub")
-        cv.create_text(94, 40, text=branding.APP_NAME, anchor="w", fill=p["text"],
-                       font=("Segoe UI", 16, "bold"), tags="hub")
-        cv.create_text(94, 62, text="Меню приложений", anchor="w", fill=p["text_dim"],
-                       font=("Segoe UI", 10), tags="hub")
+        p, cv, s = self.p, self.cv, self.s
+        family = system_font_family()
 
-        s = self.session
+        def font(pt, weight=None):
+            size = max(7, int(round(pt * 96 / 72 * s)))
+            return (family, -size) if weight is None else (family, -size, weight)
+
+        self._logo = ImageTk.PhotoImage(
+            icons.logo_pil(max(16, int(round(36 * s))), p["accent"], "P", 1.0))
+        cv.create_image(int(56 * s), int(48 * s), image=self._logo, tags="hub")
+        cv.create_text(int(94 * s), int(40 * s), text=branding.APP_NAME,
+                       anchor="w", fill=p["text"], font=font(16, "bold"), tags="hub")
+        cv.create_text(int(94 * s), int(62 * s), text="Меню приложений",
+                       anchor="w", fill=p["text_dim"], font=font(10), tags="hub")
+
+        s_ = self.session
         self.btn_logout = None
-        if s is not None:
-            days = s.days_left()
-            lic = ("бессрочная лицензия" if days is None and s.license_active
-                   else f"лицензия: осталось {days} дн." if s.license_active else "лицензия не активна")
-            chip = f"{s.username}  ·  {lic}" + ("  ·  без сети" if s.offline else "")
-            cv.create_text(W - 150, 50, text=chip, anchor="e", fill=p["text_dim"],
-                           font=("Segoe UI", 10), tags="hub")
-            self.btn_logout = tk.Button(self.frame, text="Выйти", command=self._logout, bd=0,
-                                        relief="flat", cursor="hand2", bg=p["surface_alt"],
-                                        fg=p["text"], activebackground=p["surface_hi"],
-                                        activeforeground=p["text"], font=("Segoe UI", 10),
-                                        padx=14, pady=6, highlightthickness=0, takefocus=0)
-            cv.create_window(W - 70, 50, window=self.btn_logout, tags="hub")
+        if s_ is not None:
+            days = s_.days_left()
+            lic = ("бессрочная лицензия" if days is None and s_.license_active
+                   else f"лицензия: осталось {days} дн." if s_.license_active else "лицензия не активна")
+            chip = f"{s_.username}  ·  {lic}" + ("  ·  без сети" if s_.offline else "")
+            cv.create_text(self.W - int(150 * s), int(50 * s), text=chip,
+                           anchor="e", fill=p["text_dim"], font=font(10), tags="hub")
+            self.btn_logout = tk.Button(
+                self.frame, text="Выйти", command=self._logout, bd=0, relief="flat",
+                cursor="hand2", bg=p["surface_alt"], fg=p["text"],
+                activebackground=p["surface_hi"], activeforeground=p["text"],
+                font=font(10), padx=int(round(14 * s)), pady=int(round(6 * s)),
+                highlightthickness=0, takefocus=0)
+            cv.create_window(self.W - int(70 * s), int(50 * s),
+                             window=self.btn_logout, tags="hub")
 
-        cv.create_text(W // 2, 142, text="Что запустим?", fill=p["text"],
-                       font=("Segoe UI", 30, "bold"), tags="hub")
-        cv.create_text(W // 2, 182, text="Выберите приложение", fill=p["text_dim"],
-                       font=("Segoe UI", 11), tags="hub")
+        cv.create_text(self.W // 2, int(142 * s), text="Что запустим?",
+                       fill=p["text"], font=font(30, "bold"), tags="hub")
+        cv.create_text(self.W // 2, int(182 * s), text="Выберите приложение",
+                       fill=p["text_dim"], font=font(11), tags="hub")
         from ..version import __version__
-        cv.create_text(W // 2, H - 22, text=f"версия {__version__}", fill=p["text_faint"],
-                       font=("Segoe UI", 9), tags="hub")
+        cv.create_text(self.W // 2, self.H - int(22 * s),
+                       text=f"версия {__version__}", fill=p["text_faint"],
+                       font=font(9), tags="hub")
 
-        self.cards = []
-        n = len(MODULES)
-        gap = 36
-        total = n * _ModuleCard.CW + (n - 1) * gap
-        x0 = (W - total) // 2 + _ModuleCard.CW // 2
-        for i, m in enumerate(MODULES):
-            self.cards.append(_ModuleCard(cv, p, m, x0 + i * (_ModuleCard.CW + gap), 400,
-                                          lambda m=m: self._open(m), index=i))
+        self._build_cards()
         self.root.bind("<Escape>", lambda e: self._escape())
 
+    def _build_cards(self):
+        """Раскладывает карточки сеткой: 1–2 в ряд, 3–6 — в два ряда."""
+        n = len(MODULES)
+        rows, cols = self._rows, self._cols
+        gap, cw, ch = self._gap, self._cw, self._ch
+        top = int(round(HEADER_BOTTOM * self.s))
+        footer = int(round(FOOTER_H * self.s))
+        block_h = rows * ch + (rows - 1) * gap
+        start_y = top + max(0, (self.H - footer - top - block_h) // 2)
+
+        for i, m in enumerate(MODULES):
+            row, col = divmod(i, cols)
+            in_row = min(cols, n - row * cols)
+            row_w = in_row * cw + (in_row - 1) * gap
+            x = (self.W - row_w) // 2 + col * (cw + gap) + cw // 2
+            y = start_y + row * (ch + gap) + ch // 2
+            self.cards.append(_ModuleCard(
+                self.cv, self.p, m, self.mt, cw, ch, x, y,
+                lambda m=m: self._open(m), index=i))
+
+    # ---------------------------------------------------------------- переходы
     def _open(self, module):
         self._track("module_open", id=module.id)
         if module.id == "word":
             self._show_word()
             return
+        if module.id == "events":
+            self._show_events()
+            return
+        if module.id in ("kp", "dogovor"):
+            self._show_documents(module.id)
+            return
         self.result = module.id
         self._finish()
 
-    def _show_word(self, flow_factory=None):
+    # ------------------------------------------------------------ внутренние окна
+    def _hide_hub(self):
         for c in self.cards:
+            c._hidden = True                   # анимация/наведение не воскресят карточку
             self.cv.itemconfigure(c.tag, state="hidden")
         self.cv.itemconfigure("hub", state="hidden")
-        self._panel = WordPanel(self.frame, self.p, self.session, self._back_from_word,
-                                flow_factory=flow_factory or getattr(self, "flow_factory", None))
-        self.cv.create_window(W // 2, H // 2 + 8, window=self._panel, tags="panel")
-        self._panel.start()
+
+    def _show_hub(self):
+        for c in self.cards:
+            c._hidden = False
+            self.cv.itemconfigure(c.tag, state="normal")
+            c._redraw()
+        self.cv.itemconfigure("hub", state="normal")
+
+    def _mount_panel(self, panel, title):
+        """Общая обвязка: спрятать меню, поставить панель по центру, показать."""
+        self._hide_hub()
+        self._panel = panel
+        self.cv.create_window(self.W // 2, self.H // 2 + int(8 * self.s),
+                              window=panel, tags="panel")
+        try:
+            panel.start()
+        except Exception as exc:                       # панель не должна ронять меню
+            _log_panel_error(title, exc)
+            self._back_from_word()
+
+    def _show_word(self, flow_factory=None):
+        self._mount_panel(
+            WordPanel(self.frame, self.p, self.session, self._back_from_word,
+                      flow_factory=flow_factory or getattr(self, "flow_factory", None)),
+            "Word")
+
+    def _show_events(self):
+        try:
+            from .events_panel import EventsPanel
+        except Exception as exc:                       # модуль ещё не собран
+            _module_missing(self.root, "Мероприятия", exc)
+            return
+        self._mount_panel(EventsPanel(self.frame, self.p, self._back_from_word),
+                          "Мероприятия")
+
+    def _show_documents(self, kind):
+        try:
+            from ..documents.panel import DocumentsPanel
+        except Exception as exc:                       # модуль ещё не собран
+            _module_missing(self.root, "КП и Договор", exc)
+            return
+        self._mount_panel(DocumentsPanel(self.frame, self.p, kind,
+                                         self._back_from_word, session=self.session),
+                          "Документы")
 
     def _back_from_word(self):
         if self._panel is not None:
-            self._panel.destroy()
+            try:
+                self._panel.destroy()
+            except Exception:
+                pass
             self._panel = None
             self.cv.delete("panel")
-        for c in self.cards:
-            self.cv.itemconfigure(c.tag, state="normal")
-        self.cv.itemconfigure("hub", state="normal")
+        self._show_hub()
+
+    _back_from_panel = _back_from_word
 
     def _escape(self):
         if self._panel is not None and not self._panel._running:
@@ -240,6 +525,10 @@ class HubScreen:
     def _finish(self):
         self._closed = True
         self.backdrop.stop()
+        try:
+            self._cancel_titlebar()            # снять отложенные вызовы DWM
+        except Exception:
+            pass
         for c in self.cards:
             c.close()
         try:

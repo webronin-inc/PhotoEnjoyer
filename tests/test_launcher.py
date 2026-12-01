@@ -63,8 +63,9 @@ def _open_panel(world, script, session=None):
 
 
 def test_registry_has_photo_and_word():
-    assert [m.id for m in registry.MODULES] == ["photo", "word"]
+    assert [m.id for m in registry.MODULES] == ["photo", "word", "kp", "dogovor", "events"]
     assert registry.by_id("word").windows_only and registry.by_id("photo").available
+    assert registry.by_id("kp").available and registry.by_id("events").available
 
 
 def test_hub_returns_photo_when_photo_card_clicked(world):
@@ -148,6 +149,33 @@ def test_panel_survives_crashing_flow(world):
     assert pump_until(world.root, lambda: h._panel.outcome is not None, 5)
     assert h._panel.outcome.kind == "error" and "журнал" in h._panel.msg.cget("text")
     h._close()
+
+
+def test_hub_opens_events_panel_and_back(world):
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.3)
+    h._show_events()
+    assert pump_until(world.root, lambda: h._panel is not None, 5)
+    assert type(h._panel).__name__ == "EventsPanel"
+    assert all(c._hidden for c in h.cards)
+    h._back_from_word()
+    assert h._panel is None and not any(c._hidden for c in h.cards)
+    h._close()
+
+
+def test_hub_opens_kp_and_dogovor_panels(world):
+    pytest.importorskip("docx")
+    for kind in ("kp", "dogovor"):
+        h = HubScreen(world.root, None)
+        pump(world.root, 0.3)
+        h._show_documents(kind)
+        assert pump_until(world.root, lambda: h._panel is not None, 5)
+        assert type(h._panel).__name__ == "DocumentsPanel"
+        assert getattr(h._panel, "kind", kind) == kind
+        h._back_from_word()
+        assert h._panel is None
+        assert not any(c._hidden for c in h.cards)
+        h._close()
 
 
 def test_hub_skip_rules(monkeypatch):

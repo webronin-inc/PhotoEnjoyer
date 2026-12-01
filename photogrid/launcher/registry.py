@@ -22,6 +22,12 @@ MODULES = (
            "collage", "violet"),
     Module("word", "Word", "Проверка и установка Microsoft Word 2021, затем запуск",
            "word", "blue", windows_only=True),
+    Module("kp", "КП", "Коммерческое предложение для ООО, АНО или ИП — за пару минут",
+           "text", "cyan"),
+    Module("dogovor", "Договор", "Договор на экспертизу для ООО, АНО или ИП",
+           "book", "lime"),
+    Module("events", "Мероприятия", "Новый год и другие события бюро",
+           "megaphone", "pink"),
 )
 
 

@@ -58,12 +58,20 @@ def world(tmp_path, monkeypatch):
     pem.write_bytes(security.public_pem(server.priv))
     monkeypatch.setenv("PE_SERVER_URL", f"http://127.0.0.1:{httpd.server_port}")
     monkeypatch.setenv("PE_LICENSE_PUB", str(pem))
+    dnd = True
     try:
         from tkinterdnd2 import TkinterDnD
         root = TkinterDnD.Tk()
-    except Exception:
-        httpd.shutdown()
-        pytest.skip("нет дисплея")
+    except Exception as exc:
+        # tkinterdnd2 грузит Tcl-пакет tkdnd один раз на процесс и иногда не
+        # может загрузить его повторно после destroy() предыдущего корня.
+        # Для тестов учёта drag & drop не нужен — берём обычный Tk.
+        dnd = False
+        try:
+            root = tk.Tk()
+        except Exception:
+            httpd.shutdown()
+            pytest.skip(f"нет дисплея: {exc!r}")
     errors = []
     root.report_callback_exception = lambda *a: errors.append(a)
     root.geometry("1316x872+0+0")
@@ -71,7 +79,7 @@ def world(tmp_path, monkeypatch):
     class W:
         pass
     w = W()
-    w.server, w.root, w.errors = server, root, errors
+    w.server, w.root, w.errors, w.dnd = server, root, errors, dnd
     w.admin_api = ApiClient(f"http://127.0.0.1:{httpd.server_port}", timeout=30, app_version="1.0.0.0")
     w.admin_api.token = w.admin_api.login("boss", "super-secret-1", "e" * 32, "adm")["token"]
     w.key = lambda **kw: w.admin_api.admin("POST", "/keys", {"count": 1, "days": 30, "max_devices": 1,

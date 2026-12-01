@@ -1,16 +1,11 @@
 """PhotoGrid — точка входа. Весь код живёт в пакете photogrid."""
 import sys
 
-# DPI awareness — ДО импорта tkinter
-if sys.platform == "win32":
-    try:
-        from ctypes import windll
-        windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+# DPI awareness — ДО импорта tkinter: per-monitor v2 с фолбэками.
+# Без этого Windows при 125–150 % растягивает готовое окно битмапом.
+from photogrid.window_chrome import enable_dpi_awareness
+
+enable_dpi_awareness()
 
 # UTF-8 для stdout/stderr — чтобы print с "✓"/"✗"/кириллицей
 # не падал на русской Windows (cp1251/cp866)
