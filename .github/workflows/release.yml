@@ -46,7 +46,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pillow tkinterdnd2 cryptography pywin32
+          # единый список зависимостей: без python-docx разделы КП/Договор
+          # собираются без библиотеки и падают у пользователя
+          pip install -r requirements.txt pyinstaller
 
       - name: Install Inno Setup
         run: |

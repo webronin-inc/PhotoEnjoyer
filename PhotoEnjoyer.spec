@@ -15,7 +15,15 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 dnd_datas, dnd_bins, dnd_hidden = collect_all("tkinterdnd2")
 
 # ---- python-docx (генератор КП и договоров) ----
+# Без него разделы «КП» и «Договор» падают с «No module named docx», поэтому
+# отсутствие пакета — ошибка сборки, а не тихое предупреждение.
+import importlib.util
+if importlib.util.find_spec("docx") is None:
+    raise SystemExit(
+        "[spec] ✗ python-docx не установлен: соберите окружение по requirements.txt "
+        "(pip install -r requirements.txt). Иначе КП и Договор не заработают.")
 docx_datas, docx_bins, docx_hidden = collect_all("docx")
+print(f"[spec] ✓ python-docx: {len(docx_datas)} файлов, {len(docx_hidden)} скрытых импортов")
 
 # ---- данные генератора документов (firms.json, experts.json, превью, логотипы) ----
 documents_datas = []
