@@ -1,4 +1,5 @@
 """UI для системы обновлений — окно с прогрессом."""
+import queue
 import threading
 import time
 import tkinter as tk
@@ -77,11 +78,35 @@ def open_update_dialog(app):
 #  Диалог обновления
 # =====================================================================
 class _UpdateDialog:
+    """Окно обновления.
+
+    Всё, что касается Tk (статус, прогресс, кнопки, закрытие окон), делается
+    только в главном потоке. Фоновый поток кладёт события в
+    ``self._events``, а главный забирает их по таймеру
+    ``root.after(POLL_MS, self._drain)``. Прямые вызовы ``config``/``after``
+    из воркера запрещены: в меню главный поток ждёт в ``wait_variable`` (а не
+    в ``mainloop``), и любой ``after()`` из чужого потока падает с
+    ``RuntimeError: main thread is not in main loop``. Именно из-за этого
+    «Обновить сейчас» навсегда оставляло окно с выключенной кнопкой и grab,
+    а установщик ждал закрытия приложения.
+    """
+
+    POLL_MS = 50                 # как часто главный поток разбирает очередь
+    DOWNLOAD_TIMEOUT = 300.0     # 5 минут: дольше — понятная ошибка, а не вечное ожидание
+    EXIT_DELAY_MS = 800          # 0,3–1 с: Inno успевает стартовать до выхода
+
     def __init__(self, app, info):
         self.app = app
         self.info = info
         self.p = app.palette
         self._installing = False
+        self._alive = True
+        # события воркера -> (вид, номер запуска, данные); читает только main
+        self._events = queue.Queue()
+        self._run_id = 0
+        self._deadline = 0.0
+        self._cancel = threading.Event()
+        self._drain_job = None
 
         self.top = fx.toplevel(app.root)
         self.top.title(f"Обновление — {branding.APP_NAME}")
@@ -100,6 +125,7 @@ class _UpdateDialog:
             messagebox.showerror("Ошибка",
                                  f"Не удалось построить окно обновления:\n{e}")
             self.top.destroy()
+            self._alive = False
             return
 
         # Grab — в самом конце, когда всё построено
@@ -110,6 +136,9 @@ class _UpdateDialog:
             self.top.focus_force()
         except Exception:
             pass
+
+        # очередь событий разбирает главный поток
+        self._schedule_drain()
 
     # -----------------------------------------------------------------
     #  Построение
@@ -180,7 +209,7 @@ class _UpdateDialog:
         self.install_btn.pack(side=tk.RIGHT)
 
         self.later_btn = ttk.Button(right, text="Позже",
-                                    command=self.top.destroy)
+                                    command=self._close_dialog)
         self.later_btn.pack(side=tk.RIGHT, padx=(0, 10))
 
         # Левая группа — ссылка
@@ -276,68 +305,289 @@ class _UpdateDialog:
                  ).pack(fill=tk.X, pady=(0, 6))
 
     # -----------------------------------------------------------------
+    #  Очередь событий «воркер → главный поток»
+    # -----------------------------------------------------------------
+    def _post(self, run_id, kind, payload=None):
+        """Единственный потокобезопасный канал из фонового потока в UI.
+
+        Здесь нельзя трогать Tk (даже ``after``): очередь потокобезопасна,
+        а разбирает её главный поток в ``_drain``.
+        """
+        self._events.put((kind, run_id, payload))
+
+    def _schedule_drain(self):
+        try:
+            self._drain_job = self.app.root.after(self.POLL_MS, self._drain)
+        except (tk.TclError, RuntimeError):
+            self._drain_job = None
+            self._alive = False
+
+    def _drain(self):
+        """Главный поток: выполняет накопленные события и следит за таймаутом."""
+        self._drain_job = None
+        if not self._alive:
+            return
+        try:
+            if not self.top.winfo_exists():
+                self._alive = False
+                return
+        except tk.TclError:
+            self._alive = False
+            return
+        try:
+            while True:
+                kind, run_id, payload = self._events.get_nowait()
+                # события «отменённого» запуска (таймаут/повторное нажатие)
+                # уже не должны менять окно
+                if run_id is not None and run_id != self._run_id:
+                    continue
+                self._handle(kind, payload)
+                if not self._alive:
+                    return
+        except queue.Empty:
+            pass
+        self._check_timeout()
+        if self._alive:
+            self._schedule_drain()
+
+    def _handle(self, kind, payload):
+        try:
+            if kind == "status":
+                self._set_status(str(payload))
+            elif kind == "progress":
+                pct, text = payload
+                self._set_progress(pct, text)
+            elif kind == "error":
+                self._fail(payload)
+            elif kind == "launched":
+                self._on_installer_launched()
+            elif kind == "manual":
+                self._on_manual_update()
+        except tk.TclError:
+            self._alive = False
+
+    def _set_status(self, text):
+        """Статус. Только главный поток."""
+        self.status.config(text=str(text))
+
+    def _set_progress(self, pct, text=None):
+        """Прогресс (0–100) и, если задан, текст статуса. Только главный поток."""
+        try:
+            self.progress["value"] = max(0, min(100, int(pct or 0)))
+        except (tk.TclError, ValueError):
+            pass
+        if text is not None:
+            self._set_status(text)
+
+    # -----------------------------------------------------------------
+    #  Ошибки и завершение
+    # -----------------------------------------------------------------
+    def _fail(self, message):
+        """Понятная ошибка в статусе + кнопки снова активны."""
+        self._installing = False
+        self._deadline = 0.0
+        self._cancel.set()                 # опоздавший воркер не запустит установщик
+        self._set_status(f"Ошибка: {message}")
+        try:
+            self.install_btn.config(state="normal")
+            self.later_btn.config(state="normal")
+        except tk.TclError:
+            pass
+
+    def _check_timeout(self):
+        """Страховка от вечного ожидания: загрузка/установка дольше 5 минут."""
+        if not self._installing or not self._deadline:
+            return
+        if time.monotonic() < self._deadline:
+            return
+        # номер запуска меняем до _fail: события старого потока уже не применяем
+        self._run_id += 1
+        self._fail("превышено время ожидания (5 минут). "
+                   "Проверьте соединение и попробуйте снова")
+
+    def _on_installer_launched(self):
+        """Установщик стартовал: закрываем приложение из главного потока."""
+        self._deadline = 0.0
+        self._set_progress(100)
+        self._set_status("Установщик запущен. Приложение закроется автоматически…")
+        try:
+            self.app.root.after(self.EXIT_DELAY_MS, self._request_app_exit)
+        except tk.TclError:
+            self._request_app_exit()
+
+    def _on_manual_update(self):
+        """Сборка из исходников: установщик не запускаем, окно закрываем само."""
+        self._deadline = 0.0
+        self._set_progress(100)
+        self._set_status("Готово. Перезапустите приложение вручную.")
+        try:
+            self.top.after(1500, self._close_dialog)
+        except tk.TclError:
+            self._close_dialog()
+
+    def _request_app_exit(self):
+        """Главный поток: снять grab, закрыть диалог, попросить приложение выйти.
+
+        Выход — через ``request_exit_for_update()``: у App он снимает grab,
+        останавливает mainloop и уничтожает корень; у лёгкого хоста меню —
+        будит ``HubScreen.run()``, а корень закрывает app.py. ``app.on_close``
+        напрямую не зовём — у хоста меню его может не быть (именно так раньше
+        и терялся выход).
+        """
+        self._close_dialog()
+        request = getattr(self.app, "request_exit_for_update", None)
+        if callable(request):
+            try:
+                request()
+                return
+            except Exception as exc:       # noqa: BLE001 — диалог уже закрыт
+                print(f"[update] не удалось закрыть приложение: {exc!r}")
+        # запасной путь для старого хоста без request_exit_for_update
+        root = getattr(self.app, "root", None)
+        if root is None:
+            return
+        try:
+            holder = root.grab_current()
+            if holder is not None:
+                holder.grab_release()
+        except tk.TclError:
+            pass
+        on_close = getattr(self.app, "on_close", None)
+        if callable(on_close):
+            try:
+                on_close()
+                return
+            except tk.TclError:
+                pass
+        try:
+            root.quit()
+        except tk.TclError:
+            pass
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def _close_dialog(self):
+        """Закрывает окно и снимает с него grab (идемпотентно)."""
+        self._alive = False
+        if self._drain_job is not None:
+            try:
+                self.app.root.after_cancel(self._drain_job)
+            except (tk.TclError, ValueError, AttributeError):
+                pass
+            self._drain_job = None
+        try:
+            holder = self.app.root.grab_current()
+            if holder is not None:
+                holder.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
     def _on_close_request(self):
         if self._installing:
             return
-        self.top.destroy()
+        self._close_dialog()
 
-    # ---------- Установка ----------
+    # -----------------------------------------------------------------
+    #  Установка
+    # -----------------------------------------------------------------
     def _install(self):
+        """«Обновить сейчас»: блокируем кнопки и уходим в фоновый поток."""
+        if self._installing or not self._alive:
+            return
         self._installing = True
-        self.install_btn.config(state="disabled")
-        self.later_btn.config(state="disabled")
-        threading.Thread(target=self._run, daemon=True).start()
+        self._cancel.clear()
+        self._run_id += 1
+        self._deadline = time.monotonic() + self.DOWNLOAD_TIMEOUT
+        try:
+            self.install_btn.config(state="disabled")
+            self.later_btn.config(state="disabled")
+        except tk.TclError:
+            pass
+        self._set_progress(0, "Подготовка…")
+        threading.Thread(target=self._run, args=(self._run_id,),
+                         name="update-install", daemon=True).start()
 
-    def _run(self):
+    def _run(self, run_id):
+        """Фоновый поток: сеть, sha256, запуск установщика. Tk не трогает."""
         info = self.info
         try:
-            if info["plugins"] and self.app.config.data["updates"].get("auto_install_plugins"):
-                self._status("Обновление плагинов…")
+            if run_id != self._run_id:
+                return
+            plugins = info.get("plugins") or []
+            try:
+                auto_plugins = bool(
+                    self.app.config.data.get("updates", {}).get(
+                        "auto_install_plugins", True))
+            except Exception:
+                auto_plugins = False
+            if plugins and auto_plugins:
+                self._post(run_id, "status", "Обновление плагинов…")
                 reports = updater.apply_plugin_updates(
-                    info["plugins"], progress_cb=self._progress_cb)
+                    plugins,
+                    progress_cb=lambda got, total: self._post_progress(
+                        run_id, got, total))
                 ok = sum(1 for r in reports if r["ok"])
-                self._status(f"Плагины обновлены: {ok}/{len(reports)}")
+                self._post(run_id, "status",
+                           f"Плагины обновлены: {ok}/{len(reports)}")
 
-            if updater.is_frozen() and info["download_url"]:
+            if updater.is_frozen() and info.get("download_url"):
                 import tempfile
                 from pathlib import Path
 
                 tmp_dir = Path(tempfile.gettempdir())
-                setup_name = f"{branding.APP_NAME}-Setup-{info['remote']}.exe"
+                # имя своё у каждого запуска: после таймаута старый поток
+                # может ещё дописывать файл, а пользователь уже нажал снова
+                setup_name = (f"{branding.APP_NAME}-Setup-"
+                              f"{info['remote']}-{run_id}.exe")
                 tmp_setup = tmp_dir / setup_name
 
-                self._status("Подключение к серверу…")
-                self._download_with_ui(info["download_url"], tmp_setup)
+                self._post(run_id, "status", "Подключение к серверу…")
+                self._download_with_ui(run_id, info["download_url"], tmp_setup)
+                if self._cancelled(run_id):
+                    return
 
                 if info.get("sha256"):
-                    self._status("Проверка целостности…")
+                    self._post(run_id, "status", "Проверка целостности…")
                     if not updater.verify_sha256(tmp_setup, info["sha256"]):
                         raise ValueError("sha256 не совпадает — файл повреждён")
+                if self._cancelled(run_id):
+                    return
 
-                self._status("Запуск установщика…")
-                time.sleep(0.5)
-                updater.run_installer_and_exit(tmp_setup, self.app)
+                self._post(run_id, "status", "Запуск установщика…")
+                time.sleep(0.3)        # окно успевает перерисовать статус
+                if self._cancelled(run_id):
+                    return
+                # отдельный процесс: не блокирует поток и переживёт наш выход
+                updater.launch_installer(tmp_setup)
+                self._post(run_id, "launched", None)
                 return
-            else:
-                self._status("Готово. Перезапустите приложение вручную.")
-                self.app.root.after(1500, self.top.destroy)
-                return
 
-        except Exception as e:
-            self._status(f"Ошибка: {e}")
-            self.install_btn.config(state="normal")
-            self.later_btn.config(state="normal")
-            self._installing = False
+            # не frozen (или нет download_url): установщик не запускаем
+            self._post(run_id, "manual", None)
+        except Exception as e:         # noqa: BLE001 — ошибка видна в статусе
+            self._post(run_id, "error", str(e) or e.__class__.__name__)
 
-    def _download_with_ui(self, url, dest):
+    def _cancelled(self, run_id):
+        """Отменён ли запуск (таймаут или повторное нажатие «Обновить»)."""
+        return self._cancel.is_set() or run_id != self._run_id
+
+    def _download_with_ui(self, run_id, url, dest):
+        """Скачивание с прогрессом; сам прогресс уходит только в очередь."""
         from pathlib import Path
+        dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        start = time.time()
+        start = time.monotonic()
         last_update = [0.0]
 
         def progress(got, total):
-            now = time.time()
+            now = time.monotonic()
             if now - last_update[0] < 0.1:
                 return
             last_update[0] = now
@@ -347,35 +597,23 @@ class _UpdateDialog:
 
             if total:
                 pct = int(got / total * 100)
-                text = (f"{pct}%  ·  {got/1048576:.1f} МБ / "
-                        f"{total/1048576:.1f} МБ  ·  {speed/1048576:.1f} МБ/с")
+                text = (f"{pct}%  ·  {got / 1048576:.1f} МБ / "
+                        f"{total / 1048576:.1f} МБ  ·  {speed / 1048576:.1f} МБ/с")
             else:
-                text = f"{got/1048576:.1f} МБ  ·  {speed/1048576:.1f} МБ/с"
+                pct = 0
+                text = f"{got / 1048576:.1f} МБ  ·  {speed / 1048576:.1f} МБ/с"
 
-            self.top.after(0, lambda: self._apply_progress(
-                pct if total else 0, text))
+            self._post(run_id, "progress", (pct, text))
 
         updater.download_file(url, dest, progress_cb=progress)
-        self.top.after(0, lambda: self._apply_progress(100, "Готово"))
+        self._post(run_id, "progress", (100, "Загрузка завершена"))
 
-    def _apply_progress(self, pct, text):
-        try:
-            self.progress["value"] = pct
-            self.status.config(text=text)
-        except tk.TclError:
-            pass
-
-    def _progress_cb(self, got, total):
+    def _post_progress(self, run_id, got, total):
+        """Прогресс обновления плагинов (вызывается из фонового потока)."""
         if not total:
             return
         pct = int(got / total * 100)
-        self.top.after(0, lambda: self.progress.config(value=pct))
-
-    def _status(self, text):
-        try:
-            self.top.after(0, lambda: self.status.config(text=text))
-        except tk.TclError:
-            pass
+        self._post(run_id, "progress", (pct, None))
 
 
 def _open_url(url):

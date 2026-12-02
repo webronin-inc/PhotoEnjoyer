@@ -4,7 +4,7 @@ import webbrowser
 from pathlib import Path
 
 from .. import branding, fx, icons
-from ..ui_widgets import GradientButton, LogoMark, _blend_hex
+from ..ui_widgets import LogoMark, _blend_hex
 
 # (группа, [(сочетание, описание)])
 HOTKEYS = (
@@ -131,18 +131,18 @@ def show_about(app):
 
     bar = tk.Frame(wrap, bg=p["surface"])
     bar.pack(fill=tk.X, padx=26, pady=(22, 14))
-    GradientButton(bar, p, text="Проверить обновления", icon="refresh",
-                   height=40, command=lambda: (top.destroy(),
-                                               app._on_update_click())
-                   ).pack(side=tk.LEFT)
-    for text, cmd in (("Горячие клавиши", lambda: (top.destroy(), show_hotkeys(app))),
-                      ("GitHub", lambda: webbrowser.open(branding.APP_HOMEPAGE))):
+    # Кнопки проверки обновлений здесь больше нет: обновление живёт в хабе
+    # (иконка с точкой) и в меню «Справка». Первая кнопка встаёт вплотную к
+    # краю, чтобы на её месте не оставалось пустого отступа.
+    for i, (text, cmd) in enumerate((
+            ("Горячие клавиши", lambda: (top.destroy(), show_hotkeys(app))),
+            ("GitHub", lambda: webbrowser.open(branding.APP_HOMEPAGE)))):
         b = tk.Button(bar, text=text, command=cmd, bg=p["surface_alt"],
                       fg=p["text"], activebackground=p["surface_hi"],
                       activeforeground=p["text"], bd=0, relief="flat",
                       cursor="hand2", font=("Segoe UI", 9), padx=14, pady=10,
                       highlightthickness=0, takefocus=0)
-        b.pack(side=tk.LEFT, padx=(8, 0))
+        b.pack(side=tk.LEFT, padx=(0 if i == 0 else 8, 0))
     tk.Label(wrap, text=f"© {branding.APP_PUBLISHER}", bg=p["surface"],
              fg=p["text_faint"], font=("Segoe UI", 8)).pack(pady=(0, 12))
     _fit(top, app, 560)

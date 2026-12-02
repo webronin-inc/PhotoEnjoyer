@@ -36,6 +36,24 @@ for _s in (sys.stdout, sys.stderr):
             pass
 
 
+def _release_grabs(root):
+    """Снимает текущий модальный grab приложения (в Tk он один).
+
+    Нужно перед выходом по обновлению: установщик уже запущен, а окно
+    обновления держит grab — без снятия destroy() оставляет «замороженное»
+    окно, которое ничего не принимает.
+    """
+    try:
+        holder = root.grab_current()
+    except tk.TclError:
+        return
+    if holder is not None:
+        try:
+            holder.grab_release()
+        except tk.TclError:
+            pass
+
+
 class App:
     def __init__(self, root, session=None, on_back_to_hub=None):
         self.root = root
@@ -45,6 +63,7 @@ class App:
         self._on_back_to_hub = on_back_to_hub
         self.returned_to_hub = False
         self._torn_down = False
+        self._exit_for_update = False   # выход уже запрошен установщиком обновления
         self.config = Config()
         self.palette = DARK if self.config["theme"] == "dark" else LIGHT
 
@@ -2180,6 +2199,46 @@ class App:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
         self.root.destroy()
 
+    def request_exit_for_update(self, delay_ms: int = 0):
+        """Корректно закрыть редактор после запуска установщика обновления.
+
+        Вызывать только из главного потока Tk (диалог обновления присылает
+        событие через свою очередь). Снимает модальный grab, останавливает
+        mainloop (quit + destroy) и сохраняет состояние — без вопроса
+        «действительно выйти?» и без перезапуска процесса. Повторный вызов
+        ничего не делает, поэтому Inno может закрыть нас в любой момент.
+        """
+        if self._torn_down or self._exit_for_update:
+            return
+        self._exit_for_update = True
+
+        def _finish():
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            _release_grabs(self.root)
+            try:
+                self.root.quit()
+            except tk.TclError:
+                pass
+            try:
+                self.on_close()
+            except Exception as exc:       # noqa: BLE001 — выход важнее уборки
+                print(f"[update] сбой при закрытии редактора: {exc!r}")
+                try:
+                    self.root.destroy()
+                except tk.TclError:
+                    pass
+
+        try:
+            self.root.after(max(0, int(delay_ms)), _finish)
+        except (tk.TclError, RuntimeError):
+            # сюда можно попасть только из чужого потока — тихо не глотаем
+            self._exit_for_update = False
+            raise
+
 
 def _skip_hub():
     """Меню пропускается для ярлыка «Проверить обновления», флага --photo и в тестах."""
@@ -2197,9 +2256,13 @@ class _HubServiceHost:
     не переписываются — app.py вызывает те же функции, что и редактор.
     """
 
-    def __init__(self, root, session):
+    def __init__(self, root, session, on_exit=None):
         self.root = root
         self.session = session
+        # как закрыть приложение после установки обновления (мост к HubScreen):
+        # у меню нет App.on_close, а destroy() внутри wait_variable вешает
+        # главный поток — поэтому выход делает владелец окна
+        self._on_exit = on_exit
         self.config = Config()
         self.palette = DARK if self.config["theme"] == "dark" else LIGHT
         self.plugin_flags = {}
@@ -2208,6 +2271,8 @@ class _HubServiceHost:
         self._task_queue = queue.Queue()
         self._tasks_running = 0
         self._task_poll = None
+        self._closed = False            # конфиг уже сохранён штатным close()
+        self._exit_for_update = False   # выход запрошен установщиком обновления
         apply_theme(root, self.config["theme"])
         root.configure(bg=self.palette["bg"])
         # диалоги, созданные из меню, тоже получают тёмный титул
@@ -2292,18 +2357,61 @@ class _HubServiceHost:
         return "Коллаж собирается в редакторе: откройте «Фото» и скопируйте его там."
 
     def close(self):
+        """Сохраняет настройки; повторный вызов безопасен."""
+        if self._closed:
+            return
+        self._closed = True
         try:
             self.config.save()
         except Exception:
             pass
 
-    def on_close(self):
-        """Закрытие приложения из установщика обновления (как App.on_close)."""
-        self.close()
+    def request_exit_for_update(self, delay_ms: int = 0):
+        """Закрыть приложение из установщика обновления (главный поток Tk).
+
+        У меню нет полноценного App.on_close: раньше updater звал
+        ``app.root.after(delay_ms, app.on_close)`` из фонового потока, получал
+        RuntimeError и ничего не закрывал — установщик ждал, окно «висело».
+
+        Здесь снимается grab и закрывается диалог, а дальнейший выход делает
+        владелец окна (``on_exit`` → HubScreen.request_exit_for_update):
+        app.py уничтожит корень уже после возврата из hub.run(). Destroy
+        прямо внутри wait_variable блокирует главный поток навсегда.
+        """
+        if self._exit_for_update:
+            return
+        self._exit_for_update = True
+
+        def _finish():
+            _release_grabs(self.root)
+            if callable(self._on_exit):
+                try:
+                    self._on_exit()
+                    return
+                except Exception as exc:   # noqa: BLE001 — закрыться надо в любом случае
+                    print(f"[update] меню не удалось закрыть штатно: {exc!r}")
+            # хост без владельца (тесты/скрипты) или сбой владельца: закрываем
+            # корень сами (это безопасно вне wait_variable)
+            self.close()
+            try:
+                self.root.quit()
+            except tk.TclError:
+                pass
+            try:
+                self.root.destroy()
+            except tk.TclError:
+                pass
+
         try:
-            self.root.destroy()
-        except tk.TclError:
-            pass
+            self.root.after(max(0, int(delay_ms)), _finish)
+        except (tk.TclError, RuntimeError):
+            # сюда можно попасть только из чужого потока — тихо не глотаем
+            self._exit_for_update = False
+            raise
+
+    def on_close(self):
+        """Совместимость со старым updater: он звал именно on_close."""
+        self.request_exit_for_update()
 
     # ---- окна, которые раньше открывались из рельса редактора
     def show_settings(self):
@@ -2413,13 +2521,18 @@ def _wait_for_window(root, top):
         pass
 
 
-def _run_hub_action(name, root, session):
+def _run_hub_action(name, root, session, hub=None):
     """Выполняет служебное действие из HubScreen и ждёт закрытия его окна.
 
     «Обновление» не ждём: проверка идёт в фоне, а диалог/сообщение сами
     модальны — меню спокойно возвращается на экран.
+
+    ``hub`` нужен, чтобы установщик обновления мог корректно завершить меню:
+    корень уничтожает app.py после возврата из hub.run(), а не диалог —
+    destroy() прямо внутри wait_variable блокирует главный поток навсегда.
     """
-    host = _HubServiceHost(root, session)
+    on_exit = getattr(hub, "request_exit_for_update", None) if hub else None
+    host = _HubServiceHost(root, session, on_exit=on_exit)
     try:
         if name == "settings":
             host.show_settings()
@@ -2520,7 +2633,7 @@ def run():
             # меню вернуло служебное действие — выполняем его и возвращаемся
             if isinstance(choice, tuple) and choice and choice[0] == "action":
                 try:
-                    _run_hub_action(choice[1], root, session)
+                    _run_hub_action(choice[1], root, session, hub=hub)
                 except Exception as exc:         # сбой окна не должен ломать меню
                     print(f"[hub] действие «{choice[1]}» не выполнено: {exc!r}")
                 # меню не пересоздаём: то же окно, та же позиция и анимации

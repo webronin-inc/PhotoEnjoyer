@@ -351,13 +351,14 @@ def is_installed_via_inno() -> bool:
 # =====================================================================
 #  УСТАНОВКА ОБНОВЛЕНИЯ (установщик в тихом режиме)
 # =====================================================================
-def run_installer_and_exit(installer_path, app, delay_ms: int = 5000):
-    """Запускает установщик через os.startfile (ShellExecute).
+def launch_installer(installer_path):
+    """Запускает установщик отдельным процессом и сразу возвращает управление.
 
-    Это единственный способ на Windows гарантированно отвязать
-    установщик от нашей программы. ShellExecute запускает процесс
-    через explorer — он становится независимым, как будто пользователь
-    кликнул по ярлыку. Установщик НЕ погибнет вместе с нами.
+    Через os.startfile (ShellExecute): на Windows процесс запускается
+    через explorer, становится независимым и переживает нашу смерть, как
+    будто пользователь кликнул по ярлыку. Ничего не делает с Tk, поэтому
+    вызывать можно и из фонового потока. Закрытие приложения — отдельный
+    шаг в главном потоке (``App.request_exit_for_update``).
     """
     from pathlib import Path
     from datetime import datetime
@@ -421,12 +422,37 @@ def run_installer_and_exit(installer_path, app, delay_ms: int = 5000):
     else:
         subprocess.Popen([str(local_setup), "/SILENT"], start_new_session=True)
 
-    log(f"Программа закроется через {delay_ms} мс")
-    # Даём установщику 5 секунд, чтобы он стартовал и нашёл наш AppMutex.
-    # Inno сам закроет наш процесс, когда будет готов.
-    app.root.after(delay_ms, app.on_close)
-    
-    # ---------- подпись Ed25519 ----------
+
+def run_installer_and_exit(installer_path, app=None, delay_ms: int = 800):
+    """Запускает установщик и просит приложение корректно закрыться.
+
+    ВАЖНО: вызывать только из главного потока Tk. Раньше эта функция сама
+    делала ``app.root.after(delay_ms, app.on_close)``; из фонового потока
+    (так её звал диалог обновления) в меню это падало с
+    ``RuntimeError: main thread is not in main loop`` — главный поток ждёт в
+    ``wait_variable``, а не в ``mainloop``. Установщик при этом уже стартовал
+    и ждал закрытия приложения, которое не закрывалось: пользователь видел
+    «зависание». Поэтому диалог обновления зовёт ``launch_installer()`` в
+    фоне, а выход — ``request_exit_for_update()`` в главном потоке.
+
+    Если у хоста нет ``request_exit_for_update`` (старый код), используется
+    ``on_close`` — но только когда он действительно есть.
+    """
+    launch_installer(installer_path)
+    if app is None:
+        return
+    request = getattr(app, "request_exit_for_update", None)
+    if callable(request):
+        request(delay_ms=delay_ms)
+        return
+    # совместимость: у произвольного хоста может не быть ни метода, ни root
+    root = getattr(app, "root", None)
+    on_close = getattr(app, "on_close", None)
+    if root is not None and callable(on_close):
+        root.after(int(delay_ms), on_close)
+
+
+# ---------- подпись Ed25519 ----------
 def _load_public_key():
     """Публичный ключ, вшитый в приложение."""
     from pathlib import Path

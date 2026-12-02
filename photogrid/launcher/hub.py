@@ -389,6 +389,7 @@ class HubScreen:
         self._busy = False             # окно действия уже открыто — меню не кликается
         self._done = tk.BooleanVar(value=False)
         self._finished = False         # меню окончательно закрыто
+        self._exit_requested = False   # выход после установки обновления
         self._closed = False
         self._hub_withdrawn = False    # меню спрятано, пока открыт модуль
         self._panel = None             # последняя открытая панель (совместимость)
@@ -492,6 +493,8 @@ class HubScreen:
         """
         if self._finished:
             return self.result
+        if self._exit_requested:
+            return None
         self.root.wait_variable(self._done)
         return self.result
 
@@ -538,6 +541,10 @@ class HubScreen:
             if not self.frame.winfo_exists():
                 return False
         except tk.TclError:
+            return False
+
+        if self._exit_requested:
+            # установщик обновления уже стартовал: меню больше не показываем
             return False
 
         self._busy = False
@@ -1101,6 +1108,21 @@ class HubScreen:
     def _close(self):
         self.result = None
         self._finish()
+
+    def request_exit_for_update(self):
+        """Выход из меню после запуска установщика обновления.
+
+        Вызывается из главного потока, пока ``run()`` ждёт в
+        ``wait_variable``. Будим ожидание с результатом None — app.py
+        уничтожит корень сразу после возврата из ``run()``. Destroy прямо
+        здесь, внутри ``wait_variable``, блокирует главный поток навсегда
+        (проверено), поэтому окно и виджеты отсюда не трогаем.
+        """
+        if self._finished or self._exit_requested:
+            return
+        self._exit_requested = True
+        self.result = None
+        self._done.set(True)
 
     def _finish(self):
         if getattr(self, "_finished", False):

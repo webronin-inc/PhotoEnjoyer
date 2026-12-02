@@ -1,6 +1,8 @@
 """Регрессионные тесты на исправленные баги. Запуск: pytest -q"""
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,6 +253,361 @@ def test_updater_unsubscribe():
     updater.unsubscribe(fn)
     updater.set_pending(None)
     assert len(calls) == n
+
+
+# ------------------------------------------------- обновление: диалог и выход
+UPDATE_INFO = {
+    "available": True, "current": "1.0.0.0", "remote": "9.9.9.9",
+    "release_date": "2026-12-02", "notes": "тест", "plugins": [],
+    "download_url": "https://example.invalid/setup.exe", "sha256": "0" * 64,
+    "homepage": "",
+}
+
+
+def _pump(root, sec=0.2):
+    end = time.time() + sec
+    while time.time() < end:
+        try:
+            root.update()
+        except Exception:
+            return
+        time.sleep(0.005)
+
+
+def _pump_until(root, cond, timeout=6.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            root.update()
+        except Exception:
+            return cond()
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def _state(widget):
+    """Состояние ttk-кнопки строкой (cget отдаёт Tcl-объект index)."""
+    return str(widget.cget("state"))
+
+
+@pytest.fixture
+def tk_root():
+    """Настоящий Tk-корень; ошибки колбэков копятся в root._errors."""
+    tk = pytest.importorskip("tkinter")
+    root, last = None, None
+    # после уничтожения предыдущего корня Tk на Windows изредка не отдаёт
+    # новый с первого раза — короткая повторная попытка убирает флейк
+    for _ in range(3):
+        try:
+            root = tk.Tk()
+            break
+        except tk.TclError as exc:
+            last = exc
+            time.sleep(0.05)
+    if root is None:
+        pytest.skip(f"нет дисплея для Tk: {last!r}")
+    root.geometry("300x200+20+20")
+    root._errors = []
+    root.report_callback_exception = lambda *a: root._errors.append(a)
+    yield root
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+
+
+class _StubHost:
+    """Минимальный хост, как _HubServiceHost для диалога обновления."""
+
+    def __init__(self, root):
+        from photogrid.theme import DARK
+        self.root = root
+        self.palette = DARK
+        self.config = SimpleNamespace(data={"updates": {}})
+        self.exit_calls = []
+
+    def request_exit_for_update(self, delay_ms=0):
+        self.exit_calls.append(delay_ms)
+
+
+def _write_with_progress(dest, progress_cb=None):
+    """Фейковая «загрузка»: 1 КБ файла и два шага прогресса."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = b"x" * 1024
+    with open(dest, "wb") as f:
+        f.write(data[:512])
+        if progress_cb:
+            progress_cb(512, 1024)
+        f.write(data[512:])
+        if progress_cb:
+            progress_cb(1024, 1024)
+    return dest
+
+
+def _patch_update_network(monkeypatch, launched, download=None):
+    """Подменяет сеть/установщик так, как будто мы собранный EXE."""
+    from photogrid import updater
+
+    monkeypatch.setattr(updater, "is_frozen", lambda: True)
+    monkeypatch.setattr(updater, "verify_sha256", lambda path, expected: True)
+    monkeypatch.setattr(updater, "launch_installer",
+                        lambda path: launched.append(str(path)))
+    if download is None:
+        download = lambda url, dest, progress_cb=None, chunk=0: _write_with_progress(
+            dest, progress_cb)
+    monkeypatch.setattr(updater, "download_file", download)
+
+
+def test_update_dialog_reaches_installer_and_requests_exit(tk_root, monkeypatch):
+    """(а) «Обновить сейчас» доходит до запуска установщика и просит выход.
+
+    Раньше фоновый поток звал self.top.after(...) и app.root.after(...) —
+    в меню главный поток ждёт в wait_variable, и это падало с RuntimeError
+    «main thread is not in main loop»: кнопка оставалась выключенной, а
+    установщик ждал закрытия приложения.
+    """
+    from photogrid.plugins import updater_ui
+
+    launched = []
+    _patch_update_network(monkeypatch, launched)
+    # выход не откладываем: тест не должен ждать 0,8 с
+    monkeypatch.setattr(updater_ui._UpdateDialog, "EXIT_DELAY_MS", 0)
+
+    host = _StubHost(tk_root)
+    dialog = updater_ui._UpdateDialog(host, UPDATE_INFO)
+    statuses = []
+    orig_status = dialog._set_status
+    dialog._set_status = lambda text: (statuses.append(str(text)),
+                                       orig_status(text))
+
+    dialog._install()
+    assert dialog._installing is True
+    assert _state(dialog.install_btn) == "disabled"
+
+    assert _pump_until(tk_root, lambda: host.exit_calls, 8), statuses
+    assert any("Запуск установщика" in s for s in statuses), statuses
+    assert launched and launched[0].endswith(".exe")
+    assert not tk_root._errors
+
+
+def test_update_dialog_error_restores_buttons(tk_root, monkeypatch):
+    """(б) ошибка загрузки → кнопки снова активны, статус начинается с «Ошибка»."""
+    from photogrid.plugins import updater_ui
+
+    launched = []
+
+    def boom(url, dest, progress_cb=None, chunk=0):
+        if progress_cb:
+            progress_cb(256, 1024)
+        raise OSError("нет сети")
+
+    _patch_update_network(monkeypatch, launched, download=boom)
+    monkeypatch.setattr(updater_ui._UpdateDialog, "EXIT_DELAY_MS", 0)
+
+    host = _StubHost(tk_root)
+    dialog = updater_ui._UpdateDialog(host, UPDATE_INFO)
+    dialog._install()
+
+    assert _pump_until(
+        tk_root, lambda: dialog.status.cget("text").startswith("Ошибка"), 8)
+    assert "нет сети" in dialog.status.cget("text")
+    assert dialog._installing is False
+    assert _state(dialog.install_btn) == "normal"
+    assert _state(dialog.later_btn) == "normal"
+    assert launched == []                    # установщик не запускали
+    assert host.exit_calls == []             # приложение не закрываем
+    dialog._close_dialog()
+
+
+def test_update_dialog_timeout_restores_buttons(tk_root, monkeypatch):
+    """Страховка: дольше 5 минут — ошибка и активные кнопки, а не вечное ожидание."""
+    from photogrid.plugins import updater_ui
+
+    launched = []
+
+    def slow(url, dest, progress_cb=None, chunk=0):
+        time.sleep(0.4)
+        return _write_with_progress(dest, progress_cb)
+
+    _patch_update_network(monkeypatch, launched, download=slow)
+    monkeypatch.setattr(updater_ui._UpdateDialog, "EXIT_DELAY_MS", 0)
+
+    host = _StubHost(tk_root)
+    dialog = updater_ui._UpdateDialog(host, UPDATE_INFO)
+    dialog._install()
+    # как будто прошло больше DOWNLOAD_TIMEOUT
+    dialog._deadline = time.monotonic() - 1
+
+    assert _pump_until(
+        tk_root,
+        lambda: "время ожидания" in dialog.status.cget("text"), 5)
+    assert _state(dialog.install_btn) == "normal"
+    assert _state(dialog.later_btn) == "normal"
+    assert dialog._installing is False
+    time.sleep(0.5)                 # опоздавший воркер не должен запустить EXE
+    _pump(tk_root, 0.2)
+    assert launched == []
+    dialog._close_dialog()
+    assert not tk_root._errors
+
+
+def test_update_dialog_manual_restart_when_not_frozen(tk_root, monkeypatch):
+    """(4) из исходников установщик не запускаем: «Перезапустите вручную»."""
+    from photogrid import updater
+    from photogrid.plugins import updater_ui
+
+    launched = []
+    _patch_update_network(monkeypatch, launched)
+    monkeypatch.setattr(updater, "is_frozen", lambda: False)
+
+    host = _StubHost(tk_root)
+    dialog = updater_ui._UpdateDialog(host, UPDATE_INFO)
+    dialog._install()
+    assert _pump_until(
+        tk_root, lambda: "Перезапустите" in dialog.status.cget("text"), 5)
+    assert launched == []
+    assert host.exit_calls == []
+    dialog._close_dialog()
+
+
+def test_run_installer_and_exit_uses_request_exit(monkeypatch):
+    """Запуск установщика не зовёт on_close напрямую — только request_exit."""
+    from photogrid import updater
+
+    launched = []
+    monkeypatch.setattr(updater, "launch_installer",
+                        lambda path: launched.append(str(path)))
+
+    class Host:
+        def __init__(self):
+            self.root = object()          # Tk не нужен: request_exit есть
+            self.calls = []
+
+        def request_exit_for_update(self, delay_ms=0):
+            self.calls.append(delay_ms)
+
+    host = Host()
+    updater.run_installer_and_exit("setup.exe", host, delay_ms=700)
+    assert launched == ["setup.exe"]
+    assert host.calls == [700]
+
+
+def test_run_installer_and_exit_without_on_close_does_not_raise(monkeypatch):
+    """У лёгкого хоста нет on_close/root — старый код падал в фоновом потоке."""
+    from photogrid import updater
+
+    monkeypatch.setattr(updater, "launch_installer", lambda path: None)
+
+    class OldHost:
+        pass
+
+    updater.run_installer_and_exit("setup.exe", OldHost())   # не должно упасть
+    updater.run_installer_and_exit("setup.exe", None)
+
+
+def test_hub_host_requests_exit_without_destroying_menu_root(tk_root, monkeypatch,
+                                                             tmp_path):
+    """Выход из меню: хост зовёт владельца, а корень закрывает app.py."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    from photogrid.app import _HubServiceHost
+
+    host = _HubServiceHost(tk_root, None)
+    called = []
+    host._on_exit = lambda: called.append(1)
+    host.request_exit_for_update()
+    assert _pump_until(tk_root, lambda: called, 3)
+    assert called == [1]
+    assert tk_root.winfo_exists()            # destroy здесь вешает vwait
+
+
+def test_hub_host_exit_without_owner_closes_root(monkeypatch, tmp_path):
+    """Хост без владельца (тесты/скрипты) закрывает корень сам."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("нет дисплея для Tk")
+    from photogrid.app import _HubServiceHost
+
+    host = _HubServiceHost(root, None)
+    host.request_exit_for_update()
+    end = time.time() + 3
+    alive = True
+    while time.time() < end:
+        try:
+            root.update()
+            alive = bool(root.winfo_exists())
+        except tk.TclError:
+            alive = False
+        if not alive:
+            break
+        time.sleep(0.01)
+    assert not alive
+
+
+def _walk(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from _walk(child)
+
+
+def _padx(widget):
+    value = widget.pack_info().get("padx", 0)
+    if isinstance(value, (tuple, list)):
+        return int(value[0])
+    if isinstance(value, str):
+        parts = value.split()
+        return int(parts[0]) if parts else 0
+    return int(value)
+
+
+def test_about_has_no_check_updates_button(tk_root):
+    """(в) В «О программе» нет кнопки проверки обновлений и её пустого места."""
+    from photogrid.screens import about
+    from photogrid.theme import DARK
+
+    class _App:
+        palette = DARK
+        plugin_flags = {}
+        root = None
+
+        def __init__(self, root):
+            self.root = root
+
+        def _on_update_click(self):        # кнопка не должна его звать
+            raise AssertionError("Кнопка «Проверить обновления» вернулась")
+
+    app = _App(tk_root)
+    top = about.show_about(app)
+    _pump(tk_root, 0.4)
+
+    widgets = list(_walk(top))
+    texts = []
+    for widget in widgets:
+        try:
+            if "text" in widget.keys():
+                texts.append(str(widget.cget("text")))
+        except Exception:
+            pass
+    assert "Проверить обновления" not in texts
+    assert "Горячие клавиши" in texts and "GitHub" in texts
+
+    # первый кнопочный ряд начинается без пустого левого отступа
+    buttons = [w for w in widgets if w.winfo_class() == "Button"]
+    hotkeys = next(b for b in buttons if b.cget("text") == "Горячие клавиши")
+    github = next(b for b in buttons if b.cget("text") == "GitHub")
+    assert hotkeys.master is github.master
+    assert hotkeys.master.pack_slaves()[0] is hotkeys
+    assert _padx(hotkeys) == 0
+    assert _padx(github) == 8
+
+    source = Path(about.__file__).read_text(encoding="utf-8")
+    assert "Проверить обновления" not in source
+    top.destroy()
 
 
 # -------------------------------------------------- UI-зависимые (нужен tkinter)
