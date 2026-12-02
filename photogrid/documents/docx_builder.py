@@ -52,6 +52,12 @@ KP_STAMP_WIDTH_MM = 31
 SIGNATURE_LINE_MM = 42.0
 # Доля росчерка, остающаяся справа от печати (хвост подписи).
 SIGNATURE_TAIL = 0.30
+# Сдвиг подписи к середине линии: доля её длины, на которую отступает левый
+# край росчерка. 0,22 — «чуть отцентровать»: не у края, но и не по центру.
+SIGNATURE_START_RATIO = 0.22
+# Минимальный зазор (мм) от правого края подписи до ФИО. В договоре росчерк
+# почти во всю линию, поэтому сдвиг упирается в этот зазор, а не в 20–25 %.
+SIGNATURE_NAME_CLEARANCE_MM = 2.0
 # Высота блока подписи: строка у нижнего края, над ней подпись и печать.
 KP_SIGNATURE_BLOCK_MM = 28
 CONTRACT_SIGNATURE_BLOCK_MM = 34
@@ -433,8 +439,9 @@ def _add_signature_cell(line_cell, name_cell, firm, size, line_text, *,
     считаются от него и не зависят от ширины ФИО.
 
     Подпись — плавающая картинка (``wp:anchor``, ``wrapNone``): её низ лежит на
-    линии, начало — у левого края линии. Печать — тоже плавающая, по центру
-    росчерка; её правый край остаётся до ФИО, чтобы имя было читаемым.
+    линии, начало — ближе к середине линии, а не у её края. Печать — тоже
+    плавающая, по центру росчерка; её правый край остаётся до ФИО, чтобы имя
+    было читаемым.
 
     Если картинок ещё нет (их готовит другой модуль), печатается только
     текстовая строка — документ собирается без ошибок.
@@ -467,10 +474,20 @@ def _add_signature_cell(line_cell, name_cell, firm, size, line_text, *,
     # пункт кегля (замерено по PDF Word). Прибавляем 1 мм: подпись заходит на
     # линию, а не висит над ней.
     line_mm = 0.38 * size + 1.0
+    # Левый край росчерка — не у начала «____________», а ближе к её середине:
+    # 20–25 % длины линии. В договоре подпись шире линии, поэтому сдвиг
+    # ограничиваем зазором до ФИО, иначе росчерк почти коснётся имени.
+    signature_x_mm = 0.5
+    if with_line and line_cell_mm > SIGNATURE_NAME_GAP_MM:
+        line_length_mm = line_cell_mm - SIGNATURE_NAME_GAP_MM
+        signature_x_mm = min(
+            line_length_mm * SIGNATURE_START_RATIO,
+            line_cell_mm - SIGNATURE_NAME_CLEARANCE_MM - signature_width_mm)
+        signature_x_mm = max(0.5, signature_x_mm)
     try:
         signature_anchor = _add_floating_picture(
             line_paragraph, signature, signature_width_mm,
-            x_mm=0.5, y_mm=line_mm, align="bottom", in_textbox=True)
+            x_mm=signature_x_mm, y_mm=line_mm, align="bottom", in_textbox=True)
         signature_height_mm = int(
             signature_anchor.find(qn("wp:extent")).get("cy")) / 36000.0
     except Exception:
@@ -481,11 +498,12 @@ def _add_signature_cell(line_cell, name_cell, firm, size, line_text, *,
         return 0.0
     try:
         # правый край печати — над средней частью росчерка: справа остаётся
-        # читаемый хвост подписи, а левый край уходит за линию в пустое поле.
-        # Страховка: правый край не заходит в ячейку ФИО.
+        # читаемый хвост подписи, а левый край уходит за начало линии в пустое
+        # поле. Страховка: правый край не заходит в ячейку ФИО.
         stamp_y_mm = line_mm - signature_height_mm / 2.0
         stamp_x_mm = min(
-            0.5 + signature_width_mm * (1.0 - SIGNATURE_TAIL) - stamp_width_mm,
+            signature_x_mm + signature_width_mm * (1.0 - SIGNATURE_TAIL)
+            - stamp_width_mm,
             line_cell_mm - 1.5 - stamp_width_mm)
         stamp_anchor = _add_floating_picture(
             line_paragraph, stamp, stamp_width_mm,

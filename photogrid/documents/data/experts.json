@@ -2,13 +2,14 @@
  "generated_at": "2026-11-30T19:53:48",
  "source_archive": "Пример.zip",
  "source_note": "13 папок экспертов + 1 корневой документ организации; файлы «Пример ООО/АНО/ИП.docx» вынесены в media/templates",
- "preview_policy": "PDF/JPG — первая страница, ширина 500 px, PNG, палитра 4 цвета; DOCX — preview=null",
- "preview_total_bytes": 2193726,
+ "preview_policy": "PDF/JPG — первая страница, ширина 1100 px (JPG — до 1240 px), JPEG q78, белый фон; DOCX — preview=null; для печати используется appendix — тот же JPEG высокого разрешения",
+ "preview_total_bytes": 18067285,
  "counts": {
   "experts": 13,
   "documents": 68,
   "previews": 66,
-  "docx_without_preview": 2
+  "docx_without_preview": 2,
+  "appendices": 66
  },
  "areas": {
   "1.1": {
@@ -149,10 +150,12 @@
      "cert_number_verified": false,
      "area_code": "психо",
      "pages": 1,
-     "preview": "media/previews/Букреев_Гештальт.png",
+     "preview": "media/previews/Букреев_Гештальт.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 51825
+     "preview_size": 314882,
+     "appendix": "media/previews/Букреев_Гештальт.jpg",
+     "appendix_size": 314882
     },
     {
      "file": "Детская психология.pdf",
@@ -169,10 +172,12 @@
      "cert_number_verified": false,
      "area_code": "психо",
      "pages": 1,
-     "preview": "media/previews/Букреев_Детская психология.png",
+     "preview": "media/previews/Букреев_Детская психология.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 58479
+     "preview_size": 378561,
+     "appendix": "media/previews/Букреев_Детская психология.jpg",
+     "appendix_size": 378561
     },
     {
      "file": "Клиническая психология.pdf",
@@ -189,10 +194,12 @@
      "cert_number_verified": false,
      "area_code": "психо",
      "pages": 1,
-     "preview": "media/previews/Букреев_Клиническая психология.png",
+     "preview": "media/previews/Букреев_Клиническая психология.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 18114
+     "preview_size": 154812,
+     "appendix": "media/previews/Букреев_Клиническая психология.jpg",
+     "appendix_size": 154812
     },
     {
      "file": "Полиграф.jpg",
@@ -209,10 +216,12 @@
      "cert_number_verified": false,
      "area_code": "психо",
      "pages": null,
-     "preview": "media/previews/Букреев_Полиграф.png",
+     "preview": "media/previews/Букреев_Полиграф.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "medium",
-     "preview_size": 51318
+     "preview_size": 205667,
+     "appendix": "media/previews/Букреев_Полиграф.jpg",
+     "appendix_size": 205667
     },
     {
      "file": "Посттравматический рост.pdf",
@@ -229,10 +238,12 @@
      "cert_number_verified": false,
      "area_code": "психо",
      "pages": 1,
-     "preview": "media/previews/Букреев_Посттравматический рост.png",
+     "preview": "media/previews/Букреев_Посттравматический рост.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 52355
+     "preview_size": 532438,
+     "appendix": "media/previews/Букреев_Посттравматический рост.jpg",
+     "appendix_size": 532438
     },
     {
      "file": "Психология.docx",
@@ -251,7 +262,8 @@
      "pages": null,
      "preview": null,
      "kind_source": "визуально (превью/контактный лист)",
-     "confidence": "high"
+     "confidence": "high",
+     "appendix": null
     }
    ],
    "kp_credential_quotes": [
@@ -287,10 +299,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Бутучел_Бухгалтерский учёт.png",
+     "preview": "media/previews/Бутучел_Бухгалтерский учёт.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 34168
+     "preview_size": 391294,
+     "appendix": "media/previews/Бутучел_Бухгалтерский учёт.jpg",
+     "appendix_size": 391294
     }
    ],
    "kp_credential_quotes": []
@@ -322,10 +336,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": 2,
-     "preview": "media/previews/Жуков_Мосты и транспортные тоннели (приложение).png",
+     "preview": "media/previews/Жуков_Мосты и транспортные тоннели (приложение).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 55923
+     "preview_size": 347402,
+     "appendix": "media/previews/Жуков_Мосты и транспортные тоннели (приложение).jpg",
+     "appendix_size": 347402
     },
     {
      "file": "Мосты и транспортные тоннели.pdf",
@@ -342,10 +358,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Жуков_Мосты и транспортные тоннели.png",
+     "preview": "media/previews/Жуков_Мосты и транспортные тоннели.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 18278
+     "preview_size": 123993,
+     "appendix": "media/previews/Жуков_Мосты и транспортные тоннели.jpg",
+     "appendix_size": 123993
     },
     {
      "file": "Реестр экспертов.pdf",
@@ -362,10 +380,12 @@
      "cert_number_verified": false,
      "area_code": "орг",
      "pages": 1,
-     "preview": "media/previews/Жуков_Реестр экспертов.png",
+     "preview": "media/previews/Жуков_Реестр экспертов.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 12219
+     "preview_size": 187476,
+     "appendix": "media/previews/Жуков_Реестр экспертов.jpg",
+     "appendix_size": 187476
     },
     {
      "file": "Стройтех.jpg",
@@ -382,10 +402,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": null,
-     "preview": "media/previews/Жуков_Стройтех.png",
+     "preview": "media/previews/Жуков_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 60476
+     "preview_size": 428178,
+     "appendix": "media/previews/Жуков_Стройтех.jpg",
+     "appendix_size": 428178
     }
    ],
    "kp_credential_quotes": []
@@ -418,10 +440,12 @@
      "cert_number_verified": true,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Кожухов_Автотех (2).png",
+     "preview": "media/previews/Кожухов_Автотех (2).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43059
+     "preview_size": 401260,
+     "appendix": "media/previews/Кожухов_Автотех (2).jpg",
+     "appendix_size": 401260
     },
     {
      "file": "Автотех.pdf",
@@ -438,10 +462,12 @@
      "cert_number_verified": false,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Кожухов_Автотех.png",
+     "preview": "media/previews/Кожухов_Автотех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 13194
+     "preview_size": 116901,
+     "appendix": "media/previews/Кожухов_Автотех.jpg",
+     "appendix_size": 116901
     },
     {
      "file": "Реестр экспертов.pdf",
@@ -458,10 +484,12 @@
      "cert_number_verified": false,
      "area_code": "орг",
      "pages": 1,
-     "preview": "media/previews/Кожухов_Реестр экспертов.png",
+     "preview": "media/previews/Кожухов_Реестр экспертов.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 12033
+     "preview_size": 106996,
+     "appendix": "media/previews/Кожухов_Реестр экспертов.jpg",
+     "appendix_size": 106996
     },
     {
      "file": "Юриспруденция.pdf",
@@ -478,10 +506,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Кожухов_Юриспруденция.png",
+     "preview": "media/previews/Кожухов_Юриспруденция.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 20019
+     "preview_size": 143069,
+     "appendix": "media/previews/Кожухов_Юриспруденция.jpg",
+     "appendix_size": 143069
     }
    ],
    "kp_credential_quotes": []
@@ -516,10 +546,12 @@
      "cert_number_verified": true,
      "area_code": "27.1",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Землеустройство (2).png",
+     "preview": "media/previews/Кулагина_Землеустройство (2).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 45473
+     "preview_size": 439171,
+     "appendix": "media/previews/Кулагина_Землеустройство (2).jpg",
+     "appendix_size": 439171
     },
     {
      "file": "Землеустройство (соответствие).pdf",
@@ -536,10 +568,12 @@
      "cert_number_verified": true,
      "area_code": "27.1",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Землеустройство (соответствие).png",
+     "preview": "media/previews/Кулагина_Землеустройство (соответствие).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 25873
+     "preview_size": 319001,
+     "appendix": "media/previews/Кулагина_Землеустройство (соответствие).jpg",
+     "appendix_size": 319001
     },
     {
      "file": "Землеустройство (стоимость).pdf",
@@ -556,10 +590,12 @@
      "cert_number_verified": true,
      "area_code": "27.2",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Землеустройство (стоимость).png",
+     "preview": "media/previews/Кулагина_Землеустройство (стоимость).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43512
+     "preview_size": 435666,
+     "appendix": "media/previews/Кулагина_Землеустройство (стоимость).jpg",
+     "appendix_size": 435666
     },
     {
      "file": "Землеустройство.pdf",
@@ -576,10 +612,12 @@
      "cert_number_verified": false,
      "area_code": "27.1",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Землеустройство.png",
+     "preview": "media/previews/Кулагина_Землеустройство.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 20569
+     "preview_size": 159649,
+     "appendix": "media/previews/Кулагина_Землеустройство.jpg",
+     "appendix_size": 159649
     },
     {
      "file": "Растительное происхождение.pdf",
@@ -596,10 +634,12 @@
      "cert_number_verified": true,
      "area_code": "12.1",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Растительное происхождение.png",
+     "preview": "media/previews/Кулагина_Растительное происхождение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 47301
+     "preview_size": 438563,
+     "appendix": "media/previews/Кулагина_Растительное происхождение.jpg",
+     "appendix_size": 438563
     },
     {
      "file": "Трасология.pdf",
@@ -616,10 +656,12 @@
      "cert_number_verified": false,
      "area_code": "10.1",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Трасология.png",
+     "preview": "media/previews/Кулагина_Трасология.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 36418
+     "preview_size": 238201,
+     "appendix": "media/previews/Кулагина_Трасология.jpg",
+     "appendix_size": 238201
     },
     {
      "file": "Физика.pdf",
@@ -636,10 +678,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Кулагина_Физика.png",
+     "preview": "media/previews/Кулагина_Физика.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 22211
+     "preview_size": 172985,
+     "appendix": "media/previews/Кулагина_Физика.jpg",
+     "appendix_size": 172985
     }
    ],
    "kp_credential_quotes": []
@@ -672,7 +716,8 @@
      "pages": null,
      "preview": null,
      "kind_source": "визуально (превью/контактный лист)",
-     "confidence": "high"
+     "confidence": "high",
+     "appendix": null
     },
     {
      "file": "Строительство.pdf",
@@ -689,10 +734,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Мабенджиева_Строительство.png",
+     "preview": "media/previews/Мабенджиева_Строительство.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 19026
+     "preview_size": 168441,
+     "appendix": "media/previews/Мабенджиева_Строительство.jpg",
+     "appendix_size": 168441
     }
    ],
    "kp_credential_quotes": []
@@ -726,10 +773,12 @@
      "cert_number_verified": false,
      "area_code": "1.1",
      "pages": 1,
-     "preview": "media/previews/Матросова_Почерковедение.png",
+     "preview": "media/previews/Матросова_Почерковедение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 52100
+     "preview_size": 308628,
+     "appendix": "media/previews/Матросова_Почерковедение.jpg",
+     "appendix_size": 308628
     },
     {
      "file": "Стройтех.pdf",
@@ -746,10 +795,12 @@
      "cert_number_verified": true,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Матросова_Стройтех.png",
+     "preview": "media/previews/Матросова_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43927
+     "preview_size": 247211,
+     "appendix": "media/previews/Матросова_Стройтех.jpg",
+     "appendix_size": 247211
     },
     {
      "file": "Юриспруденция.pdf",
@@ -766,10 +817,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Матросова_Юриспруденция.png",
+     "preview": "media/previews/Матросова_Юриспруденция.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 52864
+     "preview_size": 474444,
+     "appendix": "media/previews/Матросова_Юриспруденция.jpg",
+     "appendix_size": 474444
     }
    ],
    "kp_credential_quotes": []
@@ -804,10 +857,12 @@
      "cert_number_verified": true,
      "area_code": "13.1",
      "pages": 1,
-     "preview": "media/previews/Мунько_Охрана труда.png",
+     "preview": "media/previews/Мунько_Охрана труда.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 44091
+     "preview_size": 441550,
+     "appendix": "media/previews/Мунько_Охрана труда.jpg",
+     "appendix_size": 441550
     },
     {
      "file": "Оценка.pdf",
@@ -824,10 +879,12 @@
      "cert_number_verified": false,
      "area_code": "34.1",
      "pages": 1,
-     "preview": "media/previews/Мунько_Оценка.png",
+     "preview": "media/previews/Мунько_Оценка.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 14072
+     "preview_size": 134192,
+     "appendix": "media/previews/Мунько_Оценка.jpg",
+     "appendix_size": 134192
     },
     {
      "file": "Стройтех.pdf",
@@ -844,10 +901,12 @@
      "cert_number_verified": true,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Мунько_Стройтех.png",
+     "preview": "media/previews/Мунько_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43550
+     "preview_size": 478069,
+     "appendix": "media/previews/Мунько_Стройтех.jpg",
+     "appendix_size": 478069
     },
     {
      "file": "Экономика.pdf",
@@ -864,10 +923,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Мунько_Экономика.png",
+     "preview": "media/previews/Мунько_Экономика.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 14380
+     "preview_size": 123767,
+     "appendix": "media/previews/Мунько_Экономика.jpg",
+     "appendix_size": 123767
     }
    ],
    "kp_credential_quotes": [
@@ -914,10 +975,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Сергеева_Биология.png",
+     "preview": "media/previews/Сергеева_Биология.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 12656
+     "preview_size": 130641,
+     "appendix": "media/previews/Сергеева_Биология.jpg",
+     "appendix_size": 130641
     },
     {
      "file": "Животное происхождение.pdf",
@@ -934,10 +997,12 @@
      "cert_number_verified": false,
      "area_code": "12.2",
      "pages": 1,
-     "preview": "media/previews/Сергеева_Животное происхождение.png",
+     "preview": "media/previews/Сергеева_Животное происхождение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 31209
+     "preview_size": 257433,
+     "appendix": "media/previews/Сергеева_Животное происхождение.jpg",
+     "appendix_size": 257433
     },
     {
      "file": "Растительное происхождение.pdf",
@@ -954,10 +1019,12 @@
      "cert_number_verified": false,
      "area_code": "12.1",
      "pages": 1,
-     "preview": "media/previews/Сергеева_Растительное происхождение.png",
+     "preview": "media/previews/Сергеева_Растительное происхождение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43097
+     "preview_size": 237183,
+     "appendix": "media/previews/Сергеева_Растительное происхождение.jpg",
+     "appendix_size": 237183
     },
     {
      "file": "Стройтех.pdf",
@@ -974,10 +1041,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Сергеева_Стройтех.png",
+     "preview": "media/previews/Сергеева_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43647
+     "preview_size": 243049,
+     "appendix": "media/previews/Сергеева_Стройтех.jpg",
+     "appendix_size": 243049
     }
    ],
    "kp_credential_quotes": [
@@ -1015,10 +1084,12 @@
      "cert_number_verified": false,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Стасюк_Организация и управление на транспорте.png",
+     "preview": "media/previews/Стасюк_Организация и управление на транспорте.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 18795
+     "preview_size": 172570,
+     "appendix": "media/previews/Стасюк_Организация и управление на транспорте.jpg",
+     "appendix_size": 172570
     },
     {
      "file": "Оценка (движимое имущество).pdf",
@@ -1035,10 +1106,12 @@
      "cert_number_verified": false,
      "area_code": "34.1",
      "pages": 2,
-     "preview": "media/previews/Стасюк_Оценка (движимое имущество).png",
+     "preview": "media/previews/Стасюк_Оценка (движимое имущество).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 58089
+     "preview_size": 475111,
+     "appendix": "media/previews/Стасюк_Оценка (движимое имущество).jpg",
+     "appendix_size": 475111
     },
     {
      "file": "Оценка.pdf",
@@ -1055,10 +1128,12 @@
      "cert_number_verified": false,
      "area_code": "34.1",
      "pages": 1,
-     "preview": "media/previews/Стасюк_Оценка.png",
+     "preview": "media/previews/Стасюк_Оценка.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 20146
+     "preview_size": 172180,
+     "appendix": "media/previews/Стасюк_Оценка.jpg",
+     "appendix_size": 172180
     },
     {
      "file": "СРО.pdf",
@@ -1075,10 +1150,12 @@
      "cert_number_verified": false,
      "area_code": "орг",
      "pages": 1,
-     "preview": "media/previews/Стасюк_СРО.png",
+     "preview": "media/previews/Стасюк_СРО.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 44710
+     "preview_size": 330319,
+     "appendix": "media/previews/Стасюк_СРО.jpg",
+     "appendix_size": 330319
     },
     {
      "file": "Страховой полис.pdf",
@@ -1095,10 +1172,12 @@
      "cert_number_verified": false,
      "area_code": "орг",
      "pages": 1,
-     "preview": "media/previews/Стасюк_Страховой полис.png",
+     "preview": "media/previews/Стасюк_Страховой полис.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 18266
+     "preview_size": 253299,
+     "appendix": "media/previews/Стасюк_Страховой полис.jpg",
+     "appendix_size": 253299
     }
    ],
    "kp_credential_quotes": []
@@ -1130,10 +1209,12 @@
      "cert_number_verified": false,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Шикалович_Автотех.png",
+     "preview": "media/previews/Шикалович_Автотех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43865
+     "preview_size": 242376,
+     "appendix": "media/previews/Шикалович_Автотех.jpg",
+     "appendix_size": 242376
     },
     {
      "file": "Программирование.pdf",
@@ -1150,10 +1231,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Шикалович_Программирование.png",
+     "preview": "media/previews/Шикалович_Программирование.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 24347
+     "preview_size": 177337,
+     "appendix": "media/previews/Шикалович_Программирование.jpg",
+     "appendix_size": 177337
     }
    ],
    "kp_credential_quotes": [
@@ -1194,10 +1277,12 @@
      "cert_number_verified": false,
      "area_code": "7.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Звуковая среда.png",
+     "preview": "media/previews/Щавелев_Звуковая среда.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43738
+     "preview_size": 471697,
+     "appendix": "media/previews/Щавелев_Звуковая среда.jpg",
+     "appendix_size": 471697
     },
     {
      "file": "ПГС.pdf",
@@ -1214,10 +1299,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_ПГС.png",
+     "preview": "media/previews/Щавелев_ПГС.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 23685
+     "preview_size": 111777,
+     "appendix": "media/previews/Щавелев_ПГС.jpg",
+     "appendix_size": 111777
     },
     {
      "file": "Пожар (2).pdf",
@@ -1234,10 +1321,12 @@
      "cert_number_verified": false,
      "area_code": "14.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Пожар (2).png",
+     "preview": "media/previews/Щавелев_Пожар (2).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 27801
+     "preview_size": 245456,
+     "appendix": "media/previews/Щавелев_Пожар (2).jpg",
+     "appendix_size": 245456
     },
     {
      "file": "Пожар.pdf",
@@ -1254,10 +1343,12 @@
      "cert_number_verified": true,
      "area_code": "14.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Пожар.png",
+     "preview": "media/previews/Щавелев_Пожар.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 39971
+     "preview_size": 418336,
+     "appendix": "media/previews/Щавелев_Пожар.jpg",
+     "appendix_size": 418336
     },
     {
      "file": "Почерковедение (2).pdf",
@@ -1274,10 +1365,12 @@
      "cert_number_verified": false,
      "area_code": "1.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Почерковедение (2).png",
+     "preview": "media/previews/Щавелев_Почерковедение (2).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "medium",
-     "preview_size": 18655
+     "preview_size": 140184,
+     "appendix": "media/previews/Щавелев_Почерковедение (2).jpg",
+     "appendix_size": 140184
     },
     {
      "file": "Почерковедение.pdf",
@@ -1294,10 +1387,12 @@
      "cert_number_verified": false,
      "area_code": "1.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Почерковедение.png",
+     "preview": "media/previews/Щавелев_Почерковедение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 38413
+     "preview_size": 403139,
+     "appendix": "media/previews/Щавелев_Почерковедение.jpg",
+     "appendix_size": 403139
     },
     {
      "file": "Реквизиты документов.pdf",
@@ -1314,10 +1409,12 @@
      "cert_number_verified": true,
      "area_code": "3.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Реквизиты документов.png",
+     "preview": "media/previews/Щавелев_Реквизиты документов.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 43090
+     "preview_size": 343520,
+     "appendix": "media/previews/Щавелев_Реквизиты документов.jpg",
+     "appendix_size": 343520
     },
     {
      "file": "Стройтех.pdf",
@@ -1334,10 +1431,12 @@
      "cert_number_verified": true,
      "area_code": "16.1",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Стройтех.png",
+     "preview": "media/previews/Щавелев_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 45189
+     "preview_size": 361611,
+     "appendix": "media/previews/Щавелев_Стройтех.jpg",
+     "appendix_size": 361611
     },
     {
      "file": "Юриспруденция.pdf",
@@ -1354,10 +1453,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Щавелев_Юриспруденция.png",
+     "preview": "media/previews/Щавелев_Юриспруденция.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 17959
+     "preview_size": 140307,
+     "appendix": "media/previews/Щавелев_Юриспруденция.jpg",
+     "appendix_size": 140307
     }
    ],
    "kp_credential_quotes": [
@@ -1451,10 +1552,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Бухгалтерский учёт.png",
+     "preview": "media/previews/Щавелева_Бухгалтерский учёт.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 9688
+     "preview_size": 88341,
+     "appendix": "media/previews/Щавелева_Бухгалтерский учёт.jpg",
+     "appendix_size": 88341
     },
     {
      "file": "Интеллектуальная собственность.pdf",
@@ -1471,10 +1574,12 @@
      "cert_number_verified": false,
      "area_code": "29.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Интеллектуальная собственность.png",
+     "preview": "media/previews/Щавелева_Интеллектуальная собственность.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 54288
+     "preview_size": 333905,
+     "appendix": "media/previews/Щавелева_Интеллектуальная собственность.jpg",
+     "appendix_size": 333905
     },
     {
      "file": "Лингвистика.pdf",
@@ -1491,10 +1596,12 @@
      "cert_number_verified": false,
      "area_code": "26.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Лингвистика.png",
+     "preview": "media/previews/Щавелева_Лингвистика.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 30897
+     "preview_size": 395305,
+     "appendix": "media/previews/Щавелева_Лингвистика.jpg",
+     "appendix_size": 395305
     },
     {
      "file": "Оценка машин и ТС.pdf",
@@ -1511,10 +1618,12 @@
      "cert_number_verified": false,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Оценка машин и ТС.png",
+     "preview": "media/previews/Щавелева_Оценка машин и ТС.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "medium",
-     "preview_size": 23359
+     "preview_size": 140211,
+     "appendix": "media/previews/Щавелева_Оценка машин и ТС.jpg",
+     "appendix_size": 140211
     },
     {
      "file": "Оценка.pdf",
@@ -1531,10 +1640,12 @@
      "cert_number_verified": false,
      "area_code": "34.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Оценка.png",
+     "preview": "media/previews/Щавелева_Оценка.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 23532
+     "preview_size": 160402,
+     "appendix": "media/previews/Щавелева_Оценка.jpg",
+     "appendix_size": 160402
     },
     {
      "file": "Педагогика.pdf",
@@ -1551,10 +1662,12 @@
      "cert_number_verified": false,
      "area_code": "образование",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Педагогика.png",
+     "preview": "media/previews/Щавелева_Педагогика.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 20078
+     "preview_size": 177323,
+     "appendix": "media/previews/Щавелева_Педагогика.jpg",
+     "appendix_size": 177323
     },
     {
      "file": "Продтовары.pdf",
@@ -1571,10 +1684,12 @@
      "cert_number_verified": false,
      "area_code": "19.2",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Продтовары.png",
+     "preview": "media/previews/Щавелева_Продтовары.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 44526
+     "preview_size": 389131,
+     "appendix": "media/previews/Щавелева_Продтовары.jpg",
+     "appendix_size": 389131
     },
     {
      "file": "Промтовары.pdf",
@@ -1591,10 +1706,12 @@
      "cert_number_verified": false,
      "area_code": "19.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Промтовары.png",
+     "preview": "media/previews/Щавелева_Промтовары.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 21871
+     "preview_size": 184771,
+     "appendix": "media/previews/Щавелева_Промтовары.jpg",
+     "appendix_size": 184771
     },
     {
      "file": "Страховой полис.pdf",
@@ -1611,10 +1728,12 @@
      "cert_number_verified": false,
      "area_code": "орг",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Страховой полис.png",
+     "preview": "media/previews/Щавелева_Страховой полис.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 31593
+     "preview_size": 315269,
+     "appendix": "media/previews/Щавелева_Страховой полис.jpg",
+     "appendix_size": 315269
     },
     {
      "file": "Стройтех.jpg",
@@ -1631,10 +1750,12 @@
      "cert_number_verified": false,
      "area_code": "16.1",
      "pages": null,
-     "preview": "media/previews/Щавелева_Стройтех.png",
+     "preview": "media/previews/Щавелева_Стройтех.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 39353
+     "preview_size": 576465,
+     "appendix": "media/previews/Щавелева_Стройтех.jpg",
+     "appendix_size": 576465
     },
     {
      "file": "Таможенное дело.pdf",
@@ -1651,10 +1772,12 @@
      "cert_number_verified": false,
      "area_code": "19.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Таможенное дело.png",
+     "preview": "media/previews/Щавелева_Таможенное дело.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 12462
+     "preview_size": 100710,
+     "appendix": "media/previews/Щавелева_Таможенное дело.jpg",
+     "appendix_size": 100710
     },
     {
      "file": "Товарная экспертиза.pdf",
@@ -1671,10 +1794,12 @@
      "cert_number_verified": false,
      "area_code": "19.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Товарная экспертиза.png",
+     "preview": "media/previews/Щавелева_Товарная экспертиза.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 13204
+     "preview_size": 148660,
+     "appendix": "media/previews/Щавелева_Товарная экспертиза.jpg",
+     "appendix_size": 148660
     },
     {
      "file": "Товароведение.pdf",
@@ -1691,10 +1816,12 @@
      "cert_number_verified": false,
      "area_code": "19.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Товароведение.png",
+     "preview": "media/previews/Щавелева_Товароведение.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 19548
+     "preview_size": 145532,
+     "appendix": "media/previews/Щавелева_Товароведение.jpg",
+     "appendix_size": 145532
     },
     {
      "file": "Финансы (2).pdf",
@@ -1711,10 +1838,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Финансы (2).png",
+     "preview": "media/previews/Щавелева_Финансы (2).jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 45256
+     "preview_size": 433823,
+     "appendix": "media/previews/Щавелева_Финансы (2).jpg",
+     "appendix_size": 433823
     },
     {
      "file": "Финансы.pdf",
@@ -1731,10 +1860,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Финансы.png",
+     "preview": "media/previews/Щавелева_Финансы.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 54560
+     "preview_size": 338878,
+     "appendix": "media/previews/Щавелева_Финансы.jpg",
+     "appendix_size": 338878
     },
     {
      "file": "Цифровой маркетинг.pdf",
@@ -1751,10 +1882,12 @@
      "cert_number_verified": false,
      "area_code": "17.2",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Цифровой маркетинг.png",
+     "preview": "media/previews/Щавелева_Цифровой маркетинг.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 16635
+     "preview_size": 98148,
+     "appendix": "media/previews/Щавелева_Цифровой маркетинг.jpg",
+     "appendix_size": 98148
     },
     {
      "file": "Шины.pdf",
@@ -1771,10 +1904,12 @@
      "cert_number_verified": false,
      "area_code": "18.1",
      "pages": 1,
-     "preview": "media/previews/Щавелева_Шины.png",
+     "preview": "media/previews/Щавелева_Шины.jpg",
      "kind_source": "визуально (превью/контактный лист)",
      "confidence": "high",
-     "preview_size": 48721
+     "preview_size": 300419,
+     "appendix": "media/previews/Щавелева_Шины.jpg",
+     "appendix_size": 300419
     }
    ],
    "kp_credential_quotes": []
@@ -1788,5 +1923,9 @@
    "kind": "СРО",
    "note": "выписка СРО организации (инженерные изыскания) — относится к организации, не к эксперту"
   }
- ]
+ ],
+ "appendix_total_bytes": 18067285,
+ "appendix_policy": "appendix — высокое разрешение для приложений PDF; плитки панели берут кэш 220 px из data/thumbs",
+ "thumb_total_bytes": 727415,
+ "preview_rebuilt_at": "2026-12-02T13:34:06"
 }

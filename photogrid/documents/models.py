@@ -174,11 +174,49 @@ def _read_json(name: str) -> dict:
         ) from exc
 
 
-def _preview_path(raw) -> Path | None:
-    if not raw:
+def _asset_file(raw, folders: tuple[str, ...]) -> Path | None:
+    """Найти файл данных по «виртуальному» пути из JSON.
+
+    В ``experts.json`` пути записаны в стиле исходников
+    (``media/previews/Щавелев_Стройтех.jpg``), а в пакете картинки лежат в
+    ``data/previews``. Поэтому ищем по имени файла в перечисленных папках:
+    так один и тот же JSON работает и из исходников, и из сборки.
+    """
+    text = str(raw or "").strip()
+    if not text:
         return None
-    path = data_dir() / "previews" / Path(str(raw)).name
-    return path if path.exists() else None
+    path = Path(text)
+    candidates: list[Path] = []
+    if path.is_absolute():
+        candidates.append(path)
+    else:
+        name = path.name
+        candidates.extend(data_dir() / folder / name for folder in folders)
+        candidates.append(data_dir() / name)
+        candidates.append(_project_root() / path)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _preview_path(raw) -> Path | None:
+    """Превью для плиток и окна просмотра (JPEG высокого разрешения)."""
+    return _asset_file(raw, ("previews", "scans"))
+
+
+def _appendix_path(raw) -> Path | None:
+    """Файл для приложений PDF: отдельная папка scans, иначе превью."""
+    return _asset_file(raw, ("scans", "previews"))
+
+
+@lru_cache(maxsize=256)
+def _thumb_file(preview: str) -> Path | None:
+    """Миниатюра 240 px для плиток панели (кэш рядом с превью)."""
+    if not preview:
+        return None
+    path = data_dir() / "thumbs" / f"{Path(preview).stem}.jpg"
+    return path if path.is_file() else None
 
 
 def _logo_path(raw) -> Path | None:
@@ -565,6 +603,8 @@ class ExpertDoc:
     preview_path: Path | None
     path: str = ""
     document_path: Path | None = None
+    appendix_path: Path | None = None
+    thumb_path: Path | None = None
 
     @property
     def has_preview(self) -> bool:
@@ -577,12 +617,12 @@ class ExpertDoc:
 
     @property
     def attachment_path(self) -> Path | None:
-        """Файл для приложений: исходник, а если его нет — превью-страница.
+        """Файл для приложений: высокое разрешение, затем исходник, затем превью.
 
-        Исходные PDF/DOCX лежат в ``media/experts/…`` и в сборку не входят,
-        поэтому для PDF-модуля отдаём хотя бы отрендеренную страницу-скан.
+        В собранной программе исходников ``media/experts/…`` нет, поэтому
+        главный путь — ``appendix`` из ``experts.json`` (JPEG 1100 px).
         """
-        return self.document_path or self.preview_path
+        return self.appendix_path or self.document_path or self.preview_path
 
     @property
     def label(self) -> str:
@@ -605,6 +645,8 @@ class ExpertDoc:
     @classmethod
     def from_dict(cls, raw: dict) -> "ExpertDoc":
         path = raw.get("path") or ""
+        preview = _preview_path(raw.get("preview"))
+        appendix = _appendix_path(raw.get("appendix")) or preview
         return cls(
             file=raw.get("file") or "",
             title=raw.get("title") or "",
@@ -616,9 +658,11 @@ class ExpertDoc:
             cert_system=raw.get("cert_system") or "",
             area_code=raw.get("area_code") or "",
             pages=raw.get("pages"),
-            preview_path=_preview_path(raw.get("preview")),
+            preview_path=preview,
             path=path,
             document_path=document_file_path(path),
+            appendix_path=appendix,
+            thumb_path=_thumb_file(str(preview) if preview else ""),
         )
 
 
@@ -862,8 +906,9 @@ class DocumentRef:
 
     Хранится отдельно от ``Expert``: PDF-модулю нужен готовый список файлов,
     а панели — стабильный ключ выбора. ``path`` — абсолютный путь к файлу
-    (исходник из ``media`` или его превью-страница), ``include_in_appendix``
-    позволяет упомянуть документ в тексте, но не прикладывать файл.
+    (высококачественный appendix из ``data/previews`` или ``data/scans``),
+    ``include_in_appendix`` позволяет упомянуть документ в тексте, но не
+    прикладывать файл.
     """
 
     path: Path | None = None

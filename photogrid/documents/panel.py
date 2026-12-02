@@ -2182,7 +2182,7 @@ class _DocumentsPanelMixin:
         thumb_w = max(80, self._px(136))
         tile = tk.Frame(parent, bg=p["surface_alt"], highlightthickness=1,
                         highlightbackground=p["border"], cursor="hand2")
-        photo = self._thumb(doc.preview_path)
+        photo = self._thumb(doc.thumb_path or doc.preview_path)
         if photo is not None:
             image_label = tk.Label(tile, image=photo, bg=p["surface_alt"], bd=0)
             image_label.image = photo
@@ -2217,6 +2217,7 @@ class _DocumentsPanelMixin:
         return tile
 
     def _thumb(self, path):
+        """Миниатюра плитки: сначала кэш 240 px, иначе уменьшаем превью на лету."""
         if not path:
             return None
         width = max(80, self._px(136))

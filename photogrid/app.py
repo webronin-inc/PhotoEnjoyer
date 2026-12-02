@@ -37,9 +37,14 @@ for _s in (sys.stdout, sys.stderr):
 
 
 class App:
-    def __init__(self, root, session=None):
+    def __init__(self, root, session=None, on_back_to_hub=None):
         self.root = root
         self.session = session      # вошедший пользователь (None — вход отключён)
+        # вызывается после «Назад»: app.run() возвращает управление в то же
+        # окно меню. Если App запущен автономно (ярлык/--photo), колбэка нет.
+        self._on_back_to_hub = on_back_to_hub
+        self.returned_to_hub = False
+        self._torn_down = False
         self.config = Config()
         self.palette = DARK if self.config["theme"] == "dark" else LIGHT
 
@@ -288,24 +293,22 @@ class App:
 
         tk.Frame(self.rail, bg=p["bg"]).pack(fill=tk.BOTH, expand=True)
 
-        # Внизу рельса остаётся только личный кабинет: он относится к аккаунту,
-        # а не к служебным окнам общего меню. «Тема», «Настройки», «О программе»
-        # и «Обновление» убраны из редактора — их место в хабе.
-        if self.session is not None:
-            color = hue_color("pink")
-            btn = RailButton(
-                self.rail, p, kind="user", size=42,
-                command=self.open_account,
-                tooltip=(f"Личный кабинет\n{self.session.username} · "
-                         "лицензия, устройства, пароль"),
-                hue=color)
-            # нижний отступ — часть вёрстки, а не «дырка» от удалённых кнопок
-            btn.pack(pady=(2, 10))
-            self.rail_buttons["account"] = btn
-            warm += [("user", 24, neon_color(color, p["text_dim"], g), g)
-                     for g in NEON_LEVELS]
-            self._rail_meta["account"] = ("account", "user", "pink",
-                                          "Личный кабинет", "", "view")
+        # Внизу рельса — «Назад» в меню приложений. Это не выход из аккаунта:
+        # сессия, лицензия и настройки сохраняются, меню просто снова выходит
+        # на передний план. «Личный кабинет» живёт в общем меню.
+        back_wrap = tk.Frame(self.rail, bg=p["bg"])
+        back_wrap.pack(side=tk.BOTTOM, pady=(4, 8))
+        back_hue = hue_color("cyan")
+        back_btn = RailButton(
+            back_wrap, p, kind="logout", size=42, hue=back_hue,
+            command=self.back_to_hub,
+            tooltip="Назад\nВернуться в меню приложений")
+        back_btn.pack()
+        tk.Label(back_wrap, text="Назад", bg=p["bg"], fg=p["text_dim"],
+                 font=("Segoe UI", 8)).pack(pady=(2, 0))
+        self.rail_buttons["back"] = back_btn
+        warm += [("logout", 24, neon_color(back_hue, p["text_dim"], g), g)
+                 for g in NEON_LEVELS]
 
         icons.warm_neon(warm)           # готовим неон в фоне, чтобы не тормозило
         if anim.effects_enabled():      # вывеска «включается» по очереди
@@ -800,8 +803,8 @@ class App:
     # ==================================================================
     def _build_statusbar(self):
         p = self.palette
-        tk.Frame(self.root, bg=p["border_soft"], height=1).pack(
-            fill=tk.X, side=tk.BOTTOM)
+        self._status_border = tk.Frame(self.root, bg=p["border_soft"], height=1)
+        self._status_border.pack(fill=tk.X, side=tk.BOTTOM)
 
         self.status_bar = AnimatedStatusBar(self.root, p, height=34)
         self.status_bar.pack(fill=tk.X, side=tk.BOTTOM)
@@ -2074,21 +2077,85 @@ class App:
 
         self.run_task(work, done, fail)
 
+    def _teardown_editor(self):
+        """Убирает интерфейс редактора, не трогая корневое окно и сессию.
+
+        Нужно для возврата в меню: Tk-корень и окно хаба живут дальше, поэтому
+        разрушаем только виджеты редактора и снимаем его привязки с корня.
+        """
+        if self._torn_down:
+            return
+        self._torn_down = True
+        # отложенные задачи редактора больше не должны срабатывать
+        for name in ("_preview_job", "_status_reset_job", "_task_poll"):
+            job = getattr(self, name, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, name, None)
+        try:
+            self.status_bar.stop()
+        except Exception:
+            pass
+        try:
+            self.toasts.clear()
+        except Exception:
+            pass
+        # привязки редактора к корню: иначе они сработают на экране меню
+        for seq in ("<Control-o>", "<Control-s>", "<Control-S>", "<F5>",
+                    "<Escape>", "<Delete>", "<Control-a>", "<Control-A>",
+                    "<Control-Shift-C>", "<Control-comma>", "<Control-z>",
+                    "<Control-Z>", "<Control-y>"):
+            try:
+                self.root.unbind(seq)
+            except tk.TclError:
+                pass
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", lambda: None)
+        except tk.TclError:
+            pass
+        for widget in (getattr(self, "main_frame", None),
+                       getattr(self, "status_bar", None),
+                       getattr(self, "_status_border", None)):
+            if widget is not None:
+                try:
+                    widget.destroy()
+                except tk.TclError:
+                    pass
+        # настройки (раскладка, качество, папки) сохраняем — они общие с меню
+        try:
+            self.config.save()
+        except Exception:
+            pass
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
+
     def back_to_hub(self):
-        """Вернуться в общее меню: программа перезапускается (вход сохраняется)."""
-        from .screens import dialogs
+        """«Назад» из редактора: вернуться в меню без перезапуска и выхода.
 
-        def go():
-            if self.session is not None:
-                from .account import store
-                if not store.load():             # одноразовая сессия, чтобы не вводить пароль снова
-                    store.save(self.session.token, self.session.username, remember=False)
-            _relaunch_process()
+        Сессия и лицензия остаются прежними, окно Tk не пересоздаётся:
+        app.run() просто снова показывает то же окно меню (hub.resume()).
+        """
+        if self._torn_down:
+            return
+        self.returned_to_hub = True
+        try:
+            self.track("back_to_hub")
+        except Exception:
+            pass
+        self._teardown_editor()
+        callback = self._on_back_to_hub
+        if callback is None:
+            # автономный запуск (ярлык «Фото», --photo, тесты без меню)
             self.on_close()
-
-        dialogs.confirm(self, "Вернуться в меню приложений?",
-                        "Программа перезапустится. Несохранённый коллаж будет потерян.", go,
-                        ok_text="В меню")
+            return
+        try:
+            callback()
+        except Exception as exc:
+            print(f"[hub] не удалось вернуться в меню: {exc!r}")
 
     def open_account(self):
         self._set_section("account")
@@ -2288,6 +2355,42 @@ class _HubServiceHost:
         top.protocol("WM_DELETE_WINDOW", top.destroy)
         return top
 
+    def show_account(self):
+        """Личный кабинет отдельным окном — как раньше из рельса редактора."""
+        from .screens.account import build_account_view
+        if self.session is None:
+            return None
+        p = self.palette
+        top = fx.toplevel(self.root)
+        top.title(f"Личный кабинет — {branding.APP_NAME}")
+        top.configure(bg=p["bg"])
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w = min(1060, max(880, int(sw * 0.74)))
+        h = min(840, max(620, int(sh * 0.82)))
+        try:
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+            top.geometry(f"{w}x{h}+{x}+{y}")
+        except tk.TclError:
+            top.geometry(f"{w}x{h}")
+        top.minsize(760, 560)
+        top.transient(self.root)
+
+        holder = tk.Frame(top, bg=p["bg"])
+        holder.pack(fill=tk.BOTH, expand=True)
+        view = build_account_view(holder, self)
+        view.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 0))
+
+        bar = tk.Frame(top, bg=p["bg"])
+        bar.pack(fill=tk.X, padx=12, pady=(0, 10))
+        GradientButton(bar, p, text="Назад в меню", height=36,
+                       command=top.destroy).pack(side=tk.RIGHT)
+
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.protocol("WM_DELETE_WINDOW", top.destroy)
+        return top
+
 
 def _wait_for_window(root, top):
     """Ждёт закрытия окна; ошибки разрушенного Tk не считаются сбоем."""
@@ -2325,6 +2428,8 @@ def _run_hub_action(name, root, session):
             _wait_for_window(root, host.show_about())
         elif name == "admin":
             _wait_for_window(root, host.show_admin())
+        elif name == "account":
+            _wait_for_window(root, host.show_account())
         elif name == "update":
             host.check_updates()
         else:
@@ -2376,7 +2481,32 @@ def run():
                 pass
             return
 
-    # ---- общее меню: выбор приложения («Фото» / «Word») ----
+    def _close_root():
+        """Штатное завершение: закрыть сессию и уничтожить корневое окно."""
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def _schedule_check_updates(instance):
+        """Ярлык «Проверить обновления» из меню Пуск: диалог поверх редактора."""
+        if "--check-updates" not in sys.argv:
+            return
+
+        def _check_now():
+            try:
+                from .plugins import updater_ui
+                updater_ui.open_update_dialog(instance)
+            except Exception as e:
+                print(f"[update] --check-updates: {e}")
+        root.after(1500, _check_now)
+
+    # ---- общее меню: выбор приложения («Фото» / «Word», КП, договор…) ----
     if not _skip_hub():
         from .launcher.hub import HubScreen
         # Одно окно меню на всю сессию: служебные действия выполняются поверх
@@ -2395,12 +2525,23 @@ def run():
                     print(f"[hub] действие «{choice[1]}» не выполнено: {exc!r}")
                 # меню не пересоздаём: то же окно, та же позиция и анимации
                 if not hub.resume():
-                    if session is not None:
-                        session.close()
-                    try:
-                        root.destroy()
-                    except tk.TclError:
-                        pass
+                    _close_root()
+                    return
+                continue
+            if choice == "photo":
+                # меню прячем, редактор открывается в том же Tk-окне; «Назад»
+                # в редакторе снова покажет это же меню без перезапуска
+                if not hub.suspend():
+                    _close_root()
+                    return
+                app = App(root, session=session, on_back_to_hub=root.quit)
+                _schedule_check_updates(app)
+                root.mainloop()
+                if not getattr(app, "returned_to_hub", False):
+                    # редактор закрыли крестиком: App.on_close уже всё убрал
+                    return
+                if not hub.resume():
+                    _close_root()
                     return
                 continue
             break
@@ -2412,23 +2553,12 @@ def run():
                 pass
             return
         if choice is None:                       # окно меню закрыли
-            if session is not None:
-                session.close()
-            try:
-                root.destroy()
-            except tk.TclError:
-                pass
+            _close_root()
             return
+        # неизвестный выбор — не оставляем программу без окна
+        _close_root()
+        return
+
     app = App(root, session=session)
-
-    # ярлык «Проверить обновления» из меню Пуск запускает программу с этим ключом
-    if "--check-updates" in sys.argv:
-        def _check_now():
-            try:
-                from .plugins import updater_ui
-                updater_ui.open_update_dialog(app)
-            except Exception as e:
-                print(f"[update] --check-updates: {e}")
-        root.after(1500, _check_now)
-
+    _schedule_check_updates(app)
     root.mainloop()

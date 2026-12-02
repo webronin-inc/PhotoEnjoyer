@@ -185,6 +185,9 @@ def docx_to_pdf(docx_path, pdf_path, timeout: float = 120.0) -> Path:
 _A4_POINTS = (595.28, 841.89)
 _APPENDIX_MARGIN_MM = 15.0
 _APPENDIX_DPI = 150
+# Качество JPEG внутри PDF: скан уже сжат в JPEG, повторное сжатие q75
+# добавляет «москитный» шум вокруг букв. q92 сохраняет края читаемыми.
+_APPENDIX_JPEG_QUALITY = 92
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
@@ -257,14 +260,17 @@ def _image_to_a4_pdf(source, target: Path) -> None:
         max_w = max(1, page_w - 2 * margin)
         max_h = max(1, page_h - 2 * margin)
         # Один и тот же коэффициент по обеим осям — пропорции не искажаются.
-        scale = min(max_w / width, max_h / height)
+        # Коэффициент не больше 1: маленький скан не растягиваем и не мылим,
+        # он просто останется по центру с увеличенными полями.
+        scale = min(max_w / width, max_h / height, 1.0)
         new_w = max(1, int(round(width * scale)))
         new_h = max(1, int(round(height * scale)))
         resampling = getattr(Image, "Resampling", Image)
         resized = image.resize((new_w, new_h), resampling.LANCZOS)
         canvas = Image.new("RGB", (page_w, page_h), "white")
         canvas.paste(resized, ((page_w - new_w) // 2, (page_h - new_h) // 2))
-        canvas.save(target, "PDF", resolution=float(_APPENDIX_DPI))
+        canvas.save(target, "PDF", resolution=float(_APPENDIX_DPI),
+                    quality=_APPENDIX_JPEG_QUALITY)
 
 
 def _appendix_entry(entry, index: int) -> tuple[Path, str]:

@@ -17,7 +17,7 @@ pytest.importorskip("cryptography")
 
 from server import security                              # noqa: E402
 from server.app import App as Server                      # noqa: E402
-from photogrid import anim                                 # noqa: E402
+from photogrid import anim, icons                         # noqa: E402
 from photogrid.account import gate, store                  # noqa: E402
 from photogrid.account.api import ApiClient, ApiError      # noqa: E402
 
@@ -119,6 +119,56 @@ def test_login_screen_register_flow_and_gate_steps(world):
     assert not world.errors
 
 
+def test_login_motd_banner_reads_as_announcement(world):
+    """MOTD с сервера — объявление, а не «поломка»: значок, подпись, обычный регистр."""
+    world.admin_api.admin("POST", "/settings", {"motd": "НЕ РАБОТАЕТ"})
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: "Сообщение" in ls.banner.cget("text"), 8)
+    pump(world.root, 0.2)
+    shown = ls.banner.cget("text")
+    assert "Сообщение" in shown
+    assert "Не работает" in shown
+    assert "НЕ РАБОТАЕТ" not in shown          # КАПС смягчён только на экране
+    # данные на сервере не тронуты — это отображение
+    assert world.admin_api.admin("GET", "/settings")["settings"]["motd"] == "НЕ РАБОТАЕТ"
+    # нейтральная плашка: не красная и не оранжевая, видна рамка бренда
+    assert str(ls.banner.cget("fg")) not in (icons.NEON["red"], icons.NEON["orange"])
+    assert ls.banner_card.winfo_ismapped()
+    assert str(ls.banner_card.cget("highlightbackground")) == icons.NEON["cyan"]
+    height_with_motd = ls.banner_box.winfo_height()
+    y_with_motd = ls.in_user.winfo_rooty()
+    assert height_with_motd > 0
+    # настоящая ошибка по-прежнему красная и честно подписана «Ошибка»
+    ls._shake("Введите логин и пароль")
+    assert "Ошибка" in ls.banner.cget("text")
+    assert str(ls.banner.cget("fg")) == icons.NEON["red"]
+    # возврат к форме сбрасывает плашку, но место под неё не меняется
+    ls._back()
+    pump(world.root, 0.2)
+    assert ls.banner.cget("text") == ""
+    assert ls.banner_box.winfo_height() == height_with_motd
+    assert abs(ls.in_user.winfo_rooty() - y_with_motd) <= 2   # форма не «прыгнула»
+    # и при новом входе сообщение тоже не висит над проверками
+    ls._apply_status({"motd": "НЕ РАБОТАЕТ"})
+    assert "Сообщение" in ls.banner.cget("text")
+    ls._run = lambda job: None                 # проверки не запускаем — только сброс
+    ls.in_user.var.set("someone")
+    ls.in_pass.var.set("password-1")
+    ls._submit()
+    assert ls.banner.cget("text") == ""
+    assert ls.view == "steps"
+
+
+def test_login_banner_hidden_when_motd_empty(world):
+    """Пустой MOTD — плашки не видно, место под неё сохранено (форма как раньше)."""
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.6)
+    assert ls.banner.cget("text") == ""
+    assert not ls.banner_card.winfo_ismapped()
+    assert ls.banner_box.winfo_height() > 0   # высота зарезервирована, вёрстка не дёргается
+    assert ls.in_user.winfo_ismapped() and ls.submit.winfo_ismapped()
+
+
 def test_login_screen_wrong_password_shows_error_and_recovers(world):
     key = world.key()
     gate.authenticate(ApiClient(world.admin_api.base, app_version="1"), "register",
@@ -205,7 +255,9 @@ def _session(world, user="gina", admin=False):
 def test_app_with_user_session_account_and_library(world):
     s = _session(world)
     app = _make_app(world, s)
-    assert "account" in app.rail_buttons and "admin" not in app.rail_buttons
+    # «Личный кабинет» переехал в общее меню — в рельсе редактора его кнопки
+    # больше нет; админка обычному пользователю недоступна в любом случае.
+    assert "admin" not in app.rail_buttons
     app.open_account()
     pump(world.root, 0.8)
     assert app.active_section == "account"

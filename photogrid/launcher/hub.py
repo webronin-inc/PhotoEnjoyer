@@ -1,10 +1,14 @@
-"""Общее меню: после входа пользователь выбирает «Фото» или «Word».
+"""Общее меню: после входа пользователь выбирает приложение.
 
-HubScreen.run() возвращает: "photo" — запускать приложение «Фото»,
-"logout" — пользователь вышел из аккаунта, None — окно закрыли,
-("action", имя) — служебное действие (настройки, «О программе», админка,
-обновление) нужно выполнить вызывающему коду, не открывая окна редактора.
-Модуль Word работает прямо в этом окне и возвращает в меню.
+HubScreen.run() возвращает: "photo" — запускать приложение «Фото» (меню
+на время прячется в том же окне), "logout" — пользователь вышел из аккаунта,
+None — окно закрыли, ("action", имя) — служебное действие (личный кабинет,
+настройки, «О программе», админка, обновление) нужно выполнить вызывающему
+коду, не открывая окна редактора.
+
+Модули Word, «КП», «Договор» и «Мероприятия» открываются каждый в своём
+Toplevel поверх меню; меню остаётся на экране и продолжает работать после
+закрытия окна модуля.
 
 Вёрстка карточек не использует жёсткие смещения: каждый следующий блок
 (иконка → заголовок → подзаголовок → кнопка) ставится по фактическому
@@ -386,7 +390,10 @@ class HubScreen:
         self._done = tk.BooleanVar(value=False)
         self._finished = False         # меню окончательно закрыто
         self._closed = False
-        self._panel = None
+        self._panel = None             # последняя открытая панель (совместимость)
+        self._panel_window = None      # её окно Toplevel
+        self.module_windows = {}       # id модуля -> Toplevel с панелью
+        self._saved_geometry = None    # позиция меню до запуска редактора
         self.cards = []
         self.toasts = ToastManager(root, p)
         # обновление: None — иконки нет; словарь analyze() — иконка с подсветкой
@@ -487,8 +494,38 @@ class HubScreen:
         self.root.wait_variable(self._done)
         return self.result
 
+    def suspend(self):
+        """Прячет меню, не разрушая его, пока работает редактор фото.
+
+        Окно Tk и все виджеты остаются в памяти, поэтому возврат из редактора
+        не пересоздаёт меню и не запускает анимации заново. Запоминаем позицию
+        и размер — редактор меняет их под себя, а resume() вернёт прежние.
+        """
+        if self._finished:
+            return False
+        try:
+            if not self.frame.winfo_exists():
+                return False
+        except tk.TclError:
+            return False
+        try:
+            self._saved_geometry = self.root.geometry()
+        except tk.TclError:
+            self._saved_geometry = None
+        try:
+            self.frame.pack_forget()
+        except tk.TclError:
+            return False
+        try:
+            self.root.unbind("<Escape>")
+        except tk.TclError:
+            pass
+        # следующий run() должен снова ждать, а не сразу вернуть "photo"
+        self._done.set(False)
+        return True
+
     def resume(self):
-        """Возвращает управление в то же окно меню после служебного диалога.
+        """Возвращает управление в то же окно меню после диалога или редактора.
 
         Ничего не пересобирает: позиция окна, карточки, фон и уже проигранные
         анимации остаются как были. Сбрасываются только «занято» и результат
@@ -507,7 +544,29 @@ class HubScreen:
         self.result = None
         # следующий run() должен снова ждать, а не сразу вернуть старый результат
         self._done.set(False)
+
+        # редактор мог распаковать/изменить корневое окно — возвращаем меню
         try:
+            if not self.frame.winfo_manager():
+                self.frame.pack(fill=tk.BOTH, expand=True)
+            self.cv.configure(width=self.W, height=self.H)
+            self.root.title(branding.APP_NAME)
+            self.root.configure(bg=self.p["bg"])
+            apply_theme(self.root, "dark")
+            # редактор ставил minsize 1120×720 — иначе меню 960×620 не вернётся
+            self.root.minsize(1, 1)
+            self.root.resizable(False, False)
+            if self._saved_geometry:
+                # вернулись из редактора — восстанавливаем прежний размер/позицию
+                self.root.geometry(self._saved_geometry)
+                self._saved_geometry = None
+            # после служебного диалога геометрию не трогаем: меню уже на месте
+            self.root.protocol("WM_DELETE_WINDOW", self._close)
+            self.root.bind("<Escape>", lambda e: self._escape())
+            # тёмный титул: после редактора мог остаться светлый (тема light)
+            self._cancel_titlebar = schedule_dark_titlebar(
+                self.root, dark=True, caption_color=self.p["bg"],
+                text_color=self.p["text"], border_color=self.p["border"])
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
@@ -670,6 +729,12 @@ class HubScreen:
              "О программе\nВерсия, горячие клавиши, что нового"),
         ]
         s_ = self.session
+        # Личный кабинет переехал сюда из рельса редактора. Без сессии его
+        # нет: гостю показывать лицензию, устройства и пароль нечего.
+        if s_ is not None:
+            entries.insert(0, ("account", "user", "pink",
+                               f"Личный кабинет\n{s_.username} · лицензия, "
+                               "устройства, пароль"))
         is_admin = getattr(s_, "is_admin", False) or getattr(s_, "role", "") == "admin"
         if is_admin:
             entries.insert(0, ("admin", "shield", "red",
@@ -798,76 +863,218 @@ class HubScreen:
         if module.id in ("kp", "dogovor"):
             self._show_documents(module.id)
             return
+        # «Фото» открывается в этом же окне: меню не закрываем, а прячем —
+        # после возврата из редактора оно продолжится с того же места.
         self.result = module.id
-        self._finish()
+        self._busy = True
+        self._done.set(True)
 
-    # ------------------------------------------------------------ внутренние окна
-    def _hide_hub(self):
-        for c in self.cards:
-            c._hidden = True                   # анимация/наведение не воскресят карточку
-            self.cv.itemconfigure(c.tag, state="hidden")
-        self.cv.itemconfigure("hub", state="hidden")
+    # ------------------------------------------------------------ окна модулей
+    # Опорные размеры окон при 100 %: панель не должна стать меньше, чем была,
+    # когда жила прямо в меню.
+    MODULE_SIZES = {
+        "word": (620, 420),
+        "events": (620, 420),
+        "kp": (920, 580),
+        "dogovor": (920, 580),
+    }
 
-    def _show_hub(self):
-        for c in self.cards:
-            c._hidden = False
-            self.cv.itemconfigure(c.tag, state="normal")
-            c._redraw()
-        self.cv.itemconfigure("hub", state="normal")
+    def _open_module_window(self, module_id, title, factory, min_w, min_h):
+        """Открывает панель модуля в отдельном Toplevel поверх меню.
 
-    def _mount_panel(self, panel, title):
-        """Общая обвязка: спрятать меню, поставить панель по центру, показать."""
-        self._hide_hub()
+        Меню при этом остаётся на экране: окно не модальное, его можно закрыть
+        крестиком, клавишей Esc или кнопкой «Назад» внутри панели. Повторный
+        выбор того же модуля поднимает уже открытое окно, а не плодит копии.
+        """
+        if self._closed or self._finished:
+            return None
+        existing = self.module_windows.get(module_id)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    self._focus_window(existing)
+                    return existing
+            except tk.TclError:
+                pass
+            self.module_windows.pop(module_id, None)
+
+        p = self.p
+        top = tk.Toplevel(self.root)
+        top.withdraw()                     # покажем, когда посчитаем размер
+        top.title(f"{title} — {branding.APP_NAME}")
+        top.configure(bg=p["bg"])
+        top.transient(self.root)           # поверх меню, но без модальности
+        top.protocol("WM_DELETE_WINDOW",
+                     lambda: self._close_module_window(module_id, top))
+        top.bind("<Escape>", lambda e: self._close_module_window(module_id, top))
+
+        holder = tk.Frame(top, bg=p["bg"])
+        holder.pack(fill=tk.BOTH, expand=True)
+        pad = max(6, int(round(8 * self.s)))
+        panel = factory(holder)
+        panel.pack(fill=tk.BOTH, expand=True, padx=pad, pady=pad)
+        top.update_idletasks()
+
+        # окно не меньше прежней панели и не меньше её фактического запроса —
+        # так ни один угол формы не обрезается ни на 100 %, ни на 150 %
+        def _needed_size():
+            return (max(int(round(min_w * self.s)),
+                        max(1, panel.winfo_reqwidth()) + 2 * pad),
+                    max(int(round(min_h * self.s)),
+                        max(1, panel.winfo_reqheight()) + 2 * pad))
+
+        w, h = _needed_size()
+        try:
+            rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+            rw, rh = self.root.winfo_width(), self.root.winfo_height()
+            if rw <= 1 or rh <= 1:
+                rw, rh = self.W, self.H
+            x = max(0, rx + (rw - w) // 2)
+            y = max(0, ry + (rh - h) // 2)
+        except tk.TclError:
+            x = y = 0
+        top.geometry(f"{w}x{h}+{x}+{y}")
+        top.minsize(w, h)                  # панель не должна ужиматься меньше
+        # тот же тёмный системный титул, что у меню (глобальный перехватчик
+        # мог не сработать, если меню создано без app.run())
+        try:
+            schedule_dark_titlebar(top, dark=True, caption_color=p["bg"],
+                                   text_color=p["text"], border_color=p["border"])
+        except Exception:
+            pass
+
+        self.module_windows[module_id] = top
         self._panel = panel
-        self.cv.create_window(self.W // 2, self.H // 2 + int(8 * self.s),
-                              window=panel, tags="panel")
+        self._panel_window = top
+        self._panel_module = module_id
+
+        def _forget(_event=None):
+            # <Destroy> приходит и от дочерних виджетов — реагируем только на окно
+            if _event is not None and _event.widget is not top:
+                return
+            if self.module_windows.get(module_id) is top:
+                self.module_windows.pop(module_id, None)
+            if self._panel_window is top:
+                self._panel = None
+                self._panel_window = None
+            job = getattr(top, "_grow_job", None)
+            if job is not None:
+                try:
+                    top.after_cancel(job)
+                except Exception:
+                    pass
+                top._grow_job = None
+
+        top.bind("<Destroy>", _forget, add="+")
+        top.deiconify()
         try:
             panel.start()
-        except Exception as exc:                       # панель не должна ронять меню
+        except Exception as exc:            # панель не должна ронять меню
             _log_panel_error(title, exc)
-            self._back_from_word()
+            self._close_module_window(module_id, top)
+            return None
+
+        def _grow():
+            """Панель по ходу работы показывает новые блоки (согласие Word,
+            прогресс) — окно подрастает, но не уменьшается и не прыгает."""
+            try:
+                if not top.winfo_exists():
+                    return
+                need_w, need_h = _needed_size()
+                cur_w, cur_h = top.winfo_width(), top.winfo_height()
+                if need_w > cur_w or need_h > cur_h:
+                    new_w, new_h = max(cur_w, need_w), max(cur_h, need_h)
+                    top.geometry(f"{new_w}x{new_h}")
+                    top.minsize(new_w, new_h)
+                top._grow_job = top.after(400, _grow)
+            except tk.TclError:
+                pass
+
+        top._grow_job = top.after(400, _grow)
+        return top
+
+    def _focus_window(self, top):
+        try:
+            top.deiconify()
+            top.lift()
+            top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _focus_hub(self):
+        """Возвращает фокус меню после закрытия окна модуля."""
+        try:
+            if not self._finished and self.frame.winfo_exists():
+                self.root.deiconify()
+                self.root.lift()
+                self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _close_module_window(self, module_id, top=None):
+        """Закрывает окно модуля и оставляет меню полностью рабочим."""
+        if top is None:
+            top = self.module_windows.get(module_id)
+        if self.module_windows.get(module_id) is top:
+            self.module_windows.pop(module_id, None)
+        if self._panel_window is top:
+            self._panel = None
+            self._panel_window = None
+        if top is not None:
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+        self._focus_hub()
 
     def _show_word(self, flow_factory=None):
-        self._mount_panel(
-            WordPanel(self.frame, self.p, self.session, self._back_from_word,
-                      flow_factory=flow_factory or getattr(self, "flow_factory", None)),
-            "Word")
+        factory = flow_factory or getattr(self, "flow_factory", None)
+        return self._open_module_window(
+            "word", "Microsoft Word",
+            lambda parent: WordPanel(parent, self.p, self.session,
+                                     lambda: self._close_module_window("word"),
+                                     flow_factory=factory),
+            *self.MODULE_SIZES["word"])
 
     def _show_events(self):
         try:
             from .events_panel import EventsPanel
         except Exception as exc:                       # модуль ещё не собран
             _module_missing(self.root, "Мероприятия", exc)
-            return
-        self._mount_panel(EventsPanel(self.frame, self.p, self._back_from_word),
-                          "Мероприятия")
+            return None
+        return self._open_module_window(
+            "events", "Мероприятия",
+            lambda parent: EventsPanel(parent, self.p,
+                                       lambda: self._close_module_window("events")),
+            *self.MODULE_SIZES["events"])
 
     def _show_documents(self, kind):
         try:
             from ..documents.panel import DocumentsPanel
         except Exception as exc:                       # модуль ещё не собран
             _module_missing(self.root, "КП и Договор", exc)
-            return
-        self._mount_panel(DocumentsPanel(self.frame, self.p, kind,
-                                         self._back_from_word, session=self.session),
-                          "Документы")
+            return None
+        module_id = "dogovor" if str(kind).lower().startswith("dog") else "kp"
+        title = "Договор" if module_id == "dogovor" else "Коммерческое предложение"
+        return self._open_module_window(
+            module_id, title,
+            lambda parent: DocumentsPanel(
+                parent, self.p, module_id,
+                lambda: self._close_module_window(module_id), session=self.session),
+            *self.MODULE_SIZES[module_id])
 
     def _back_from_word(self):
-        if self._panel is not None:
-            try:
-                self._panel.destroy()
-            except Exception:
-                pass
-            self._panel = None
-            self.cv.delete("panel")
-        self._show_hub()
+        """Совместимость со старым API: закрыть последнюю открытую панель."""
+        if self._panel_window is not None:
+            module_id = getattr(self, "_panel_module", None)
+            self._close_module_window(module_id, self._panel_window)
 
     _back_from_panel = _back_from_word
 
     def _escape(self):
         if self._busy:
             return
-        if self._panel is not None and not self._panel._running:
+        if self._panel_window is not None:
             self._back_from_word()
 
     def _logout(self):
@@ -901,9 +1108,15 @@ class HubScreen:
             self.root.unbind("<Escape>")
         except Exception:
             pass
-        if self._panel is not None:
-            self._panel.destroy()
-            self._panel = None
+        # окна модулей — отдельные Toplevel, их нужно закрыть вместе с меню
+        for top in list(self.module_windows.values()):
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+        self.module_windows.clear()
+        self._panel = None
+        self._panel_window = None
         self.root.resizable(True, True)
         self.frame.destroy()
         self._done.set(True)

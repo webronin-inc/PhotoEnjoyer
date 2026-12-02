@@ -497,15 +497,29 @@ class LoginScreen:
         self.tabs.place(x=0, y=0)
         self.tab_var.trace_add("write", lambda *a: self._on_tab())
 
-        # плашка сообщений: высота фиксирована (две строки), чтобы не дёргалась
+        # Плашка сообщений: высота фиксирована (две строки), чтобы блок не
+        # «прыгал» на любой вёрстке. Внутри — тонкая полоса с рамкой в цвет
+        # бренда: значок, подпись и текст. Саму полосу показываем только когда
+        # есть что сказать: пустой MOTD выглядит как раньше — пустое место.
         banner_h = tkfont.Font(font=self._fs(9)).metrics("linespace") * BANNER_LINES + 6
         self.banner_box = tk.Frame(body, bg=p["surface"], height=banner_h)
         self.banner_box.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         self.banner_box.grid_propagate(False)
-        self.banner = tk.Label(self.banner_box, text="", bg=p["surface"],
-                               fg=icons.NEON["orange"], font=self._fs(9), anchor="w",
-                               justify="left", wraplength=400)
-        self.banner.pack(fill=tk.BOTH, expand=True)
+        # Высоту держим по настроенному размеру, а не по числу строк текста:
+        # иначе короткое MOTD сжимает плашку и форма «прыгает».
+        self.banner_box.pack_propagate(False)
+        self.banner_card = tk.Frame(self.banner_box, bg=p["surface"], bd=0,
+                                    highlightthickness=1,
+                                    highlightbackground=p["surface"],
+                                    highlightcolor=p["surface"])
+        self.banner_icon = tk.Canvas(self.banner_card, width=24, height=20,
+                                     bg=p["surface"], highlightthickness=0)
+        self.banner_icon.pack(side=tk.LEFT, padx=(9, 6))
+        self.banner = tk.Label(self.banner_card, text="", bg=p["surface"],
+                               fg=p["text"], font=self._fs(9), anchor="w",
+                               justify="left")
+        self.banner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
+        self.banner_card.bind("<Configure>", self._on_banner_resize)
 
         # --- прокручиваемая середина
         self.viewport = tk.Frame(body, bg=p["surface"])
@@ -824,6 +838,76 @@ class LoginScreen:
         from .. import server_config
         return server_config.SUPPORT_HINT
 
+    # ------------------------------------------------------- плашка сообщений
+    def _on_banner_resize(self, event):
+        """Текст переносится по реальной ширине полосы, а не по 400 px."""
+        try:
+            # минус рамка, значок и внутренние отступы
+            self.banner.configure(wraplength=max(120, event.width - 52))
+        except tk.TclError:
+            pass
+
+    def _banner_style(self, tone):
+        """Цвет, значок и подпись для тона плашки.
+
+        Красный и оранжевый — только для настоящих проблем (нет связи,
+        ошибка входа). Сообщение администратора (MOTD) нейтральное: циан на
+        тёмной теме и более тёмный бирюзовый на светлой — ради контраста.
+        """
+        dark = self.p.get("bg") == DARK["bg"]
+        info = icons.NEON["cyan"] if dark else "#0b7285"
+        if tone == "error":
+            return (icons.NEON["red"] if dark else self.p["danger"], "alert", "Ошибка")
+        if tone == "success":
+            return (icons.NEON["lime"] if dark else self.p["success"], "check", "Готово")
+        if tone == "hint":
+            return (info, "info", "Подсказка")
+        return (info, "bell", "Сообщение")
+
+    @staticmethod
+    def _human_motd(text):
+        """Смягчает КАПС из админки: «НЕ РАБОТАЕТ» → «Не работает».
+
+        Данные сервера не меняем — только отображение. Строку в смешанном
+        регистре оставляем как есть.
+        """
+        text = " ".join(str(text or "").split())
+        letters = [ch for ch in text if ch.isalpha()]
+        if letters and all(ch.isupper() for ch in letters):
+            low = text.lower()
+            for i, ch in enumerate(low):
+                if ch.isalpha():
+                    return low[:i] + ch.upper() + low[i + 1:]
+        return text
+
+    def _set_banner(self, text, tone="info", caption=None):
+        """Показать плашку: значок + подпись + текст. Пустой текст — скрыть."""
+        text = " ".join(str(text or "").split())
+        if not text:
+            self._clear_banner()
+            return
+        accent, icon, default_caption = self._banner_style(tone)
+        bg = _blend_hex(accent, self.p["surface"], 0.11)
+        self.banner_card.configure(bg=bg, highlightbackground=accent,
+                                   highlightcolor=accent)
+        self.banner_icon.configure(bg=bg)
+        self.banner_icon.delete("all")
+        icons.draw(self.banner_icon, icon, 12, 10, size=15, color=accent)
+        # информация — обычным цветом текста; проблема/успех — своим цветом
+        fg = accent if tone in ("error", "success") else self.p["text"]
+        self.banner.configure(bg=bg, fg=fg,
+                              text=f"{caption or default_caption}: {text}")
+        if not self.banner_card.winfo_ismapped():
+            self.banner_card.pack(fill=tk.BOTH, expand=True)
+
+    def _clear_banner(self):
+        """Сбросить плашку: пустой MOTD, возврат к форме, успешный вход."""
+        try:
+            self.banner.configure(text="", bg=self.p["surface"], fg=self.p["text"])
+            self.banner_card.pack_forget()
+        except tk.TclError:
+            pass
+
     # ------------------------------------------------------- переключение видов
     def _show(self, which):
         # Во время техработ единственное разрешённое исключение — форма входа
@@ -964,14 +1048,14 @@ class LoginScreen:
         was_maint = self._maintenance
         if was_maint:
             self._leave_maintenance()
-        motd = str(st.get("motd") or "")
+        motd = self._human_motd(st.get("motd"))
         if was_maint:
             text = "Технические работы закончились — можно войти."
             if motd:
-                text += "\n" + motd
-            self.banner.configure(text=text, fg=icons.NEON["lime"])
+                text += " " + motd
+            self._set_banner(text, tone="success")
         else:
-            self.banner.configure(text=motd, fg=icons.NEON["orange"])
+            self._set_banner(motd, tone="info")
         sup = st.get("support_contact")
         self.foot.configure(text=f"{self._support_text()} Связь: {sup}" if sup
                             else self._support_text())
@@ -997,7 +1081,7 @@ class LoginScreen:
         if self._admin_mode:
             self._schedule_maint_poll()
             return
-        self.banner.configure(text="", fg=icons.NEON["orange"])
+        self._clear_banner()
         if not already or not self.actions.winfo_children():
             self._show("maintenance")
         self.maint_retry.configure(state="normal", text="Повторить")
@@ -1007,8 +1091,8 @@ class LoginScreen:
         self._maintenance = False
         self._admin_mode = False
         self.auth_buttons = []
-        self.banner.configure(text="Технические работы закончились — можно войти.",
-                              fg=icons.NEON["lime"])
+        self._set_banner("Технические работы закончились — можно войти.",
+                         tone="success")
         self._show(self.tab_var.get())
 
     def _retry_status(self):
@@ -1076,10 +1160,9 @@ class LoginScreen:
         self._show("login")
         self.tabs.place_forget()
         self.foot.grid_remove()
-        self.banner.configure(
-            text="Введите данные администратора. Обычные пользователи смогут войти "
-                 "после окончания работ.",
-            fg=icons.NEON["orange"])
+        self._set_banner(
+            "Введите данные администратора. Обычные пользователи смогут войти "
+            "после окончания работ.", tone="hint")
         self.in_user.entry.focus_set()
 
     def _admin_submit_enabled(self, on):
@@ -1102,7 +1185,7 @@ class LoginScreen:
         self._creds = ("login", {"username": u, "password": pw}, remember)
         self._busy = True
         self._admin_submit_enabled(False)
-        self.banner.configure(text="Проверяем данные администратора…", fg=self.p["text_dim"])
+        self._set_banner("Проверяем данные администратора…", tone="hint")
 
         def work():
             try:
@@ -1128,7 +1211,7 @@ class LoginScreen:
             store.clear()
             self._admin_login_failed(gate.GateError("forbidden", ADMIN_DENIED, "account"))
             return
-        self.banner.configure(text="")
+        self._clear_banner()
         self._on_session(session)
 
     def _admin_login_failed(self, e):
@@ -1154,13 +1237,13 @@ class LoginScreen:
             self._show("login")
             self.tabs.place_forget()
             self.foot.grid_remove()
-        self.banner.configure(text=text, fg=icons.NEON["red"])
+        self._set_banner(text, tone="error")
         self._admin_submit_enabled(True)
 
     def _shake(self, message=None):
         """Карточка «трясётся», если что-то не так."""
         if message:
-            self.banner.configure(text=message, fg=icons.NEON["red"])
+            self._set_banner(message, tone="error")
         if not anim.effects_enabled():
             return
 
@@ -1175,7 +1258,7 @@ class LoginScreen:
 
     def _start(self, mode, creds, remember):
         self._creds = (mode, creds, remember)
-        self.banner.configure(text="", fg=icons.NEON["orange"])
+        self._clear_banner()
         self._begin_checks("Входим…" if mode == "login" else "Создаём аккаунт…")
         self._run(lambda prog: gate.authenticate(self.api, mode, creds, remember, prog))
 
@@ -1252,6 +1335,7 @@ class LoginScreen:
         self._complete(session)
 
     def _complete(self, session):
+        self._clear_banner()          # после успешного входа сообщение не тянем
         self.steps_title.configure(text="Готово! Запускаем…" if not session.offline
                                    else "Запускаем без сети…")
         self.h2.configure(text="")
@@ -1313,7 +1397,7 @@ class LoginScreen:
             return
         self._busy = False
         self._show(self.tab_var.get())
-        self.banner.configure(text="")
+        self._clear_banner()
 
     def _retry(self):
         if self._maintenance:

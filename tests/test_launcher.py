@@ -17,6 +17,11 @@ from photogrid.word import flow as wflow                              # noqa: E4
 _ORIGINAL_UPDATE_FETCH = HubScreen._fetch_update_info
 
 
+class _FakeTelemetry:
+    def start(self):
+        pass
+
+
 class _FakeSession:
     """Минимальная сессия для меню: без сервера, только поля для шапки."""
 
@@ -25,11 +30,15 @@ class _FakeSession:
         self.offline = False
         self.license_active = True
         self.is_admin = admin
+        self.telemetry = _FakeTelemetry()
 
     def days_left(self):
         return None
 
     def track(self, *args, **kwargs):
+        pass
+
+    def close(self):
         pass
 
 
@@ -179,31 +188,74 @@ def test_panel_survives_crashing_flow(world):
     h._close()
 
 
-def test_hub_opens_events_panel_and_back(world):
+def test_hub_opens_events_panel_in_window_and_back(world):
     h = HubScreen(world.root, None)
     pump(world.root, 0.3)
-    h._show_events()
-    assert pump_until(world.root, lambda: h._panel is not None, 5)
+    top = h._show_events()
+    assert pump_until(world.root, lambda: "events" in h.module_windows, 5)
+    assert isinstance(top, tk.Toplevel)
     assert type(h._panel).__name__ == "EventsPanel"
-    assert all(c._hidden for c in h.cards)
+    # меню не перекрыто панелью: оно остаётся видимым на фоне
+    assert h.frame.winfo_ismapped() and h.cv.winfo_ismapped()
     h._back_from_word()
-    assert h._panel is None and not any(c._hidden for c in h.cards)
+    assert h._panel is None and "events" not in h.module_windows
+    assert h.frame.winfo_ismapped()
     h._close()
 
 
-def test_hub_opens_kp_and_dogovor_panels(world):
+def test_hub_opens_kp_and_dogovor_in_separate_windows(world):
     pytest.importorskip("docx")
     for kind in ("kp", "dogovor"):
         h = HubScreen(world.root, None)
         pump(world.root, 0.3)
-        h._show_documents(kind)
-        assert pump_until(world.root, lambda: h._panel is not None, 5)
-        assert type(h._panel).__name__ == "DocumentsPanel"
-        assert getattr(h._panel, "kind", kind) == kind
+        top = h._show_documents(kind)
+        assert pump_until(world.root, lambda: kind in h.module_windows, 5)
+        assert isinstance(top, tk.Toplevel)
+        panels = [w for w in _walk(top) if type(w).__name__ == "DocumentsPanel"]
+        assert panels and getattr(panels[0], "kind", kind) == kind
+        assert h.frame.winfo_ismapped()
         h._back_from_word()
-        assert h._panel is None
-        assert not any(c._hidden for c in h.cards)
+        assert h._panel is None and kind not in h.module_windows
         h._close()
+
+
+def test_kp_card_opens_toplevel_and_hub_stays_visible(world):
+    """(а) «КП» — отдельное окно с DocumentsPanel, меню остаётся на экране."""
+    pytest.importorskip("docx")
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.4)
+    kp = next(c for c in h.cards if c.module.id == "kp")
+    kp.on_click()
+    assert pump_until(world.root, lambda: "kp" in h.module_windows, 5)
+    top = h.module_windows["kp"]
+    assert isinstance(top, tk.Toplevel)
+    assert top is not world.root
+    assert [w for w in _walk(top) if type(w).__name__ == "DocumentsPanel"]
+    # окно не меньше прежней панели 920×580, меню видно и не спрятано
+    assert top.winfo_width() >= 920 and top.winfo_height() >= 580
+    assert h.frame.winfo_ismapped() and h.cv.winfo_ismapped()
+    assert not h._finished
+    h._close()
+
+
+def test_closing_module_window_keeps_hub_working(world):
+    """(б) Закрыли окно модуля — меню продолжает работать, run() не ломается."""
+    pytest.importorskip("docx")
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.4)
+    kp = next(c for c in h.cards if c.module.id == "kp")
+    kp.on_click()
+    assert pump_until(world.root, lambda: "kp" in h.module_windows, 5)
+    h.module_windows["kp"].destroy()
+    pump(world.root, 0.2)
+    assert "kp" not in h.module_windows
+    assert h.frame.winfo_ismapped() and not h._finished
+
+    # меню по-прежнему возвращает выбор, как будто окна модуля не было
+    world.root.after(200, lambda: h.cards[0].on_click())
+    assert h.run() == "photo"
+    assert h.frame.winfo_exists()
+    h._close()
 
 
 def test_hub_skip_rules(monkeypatch):
@@ -223,11 +275,92 @@ def test_hub_has_service_buttons_and_admin_is_hidden_for_user(world):
     h = HubScreen(world.root, _FakeSession(admin=False))
     pump(world.root, 0.4)
     # обновления нет — иконки «Обновление» нет вовсе
-    assert set(h.action_buttons) == {"theme", "settings", "about"}
+    assert set(h.action_buttons) == {"account", "theme", "settings", "about"}
     assert "admin" not in h.action_buttons
     for btn in h.action_buttons.values():
         assert btn.winfo_exists() and btn.winfo_width() > 0
     h._close()
+
+
+def test_hub_account_button_opens_action_for_session_only(world):
+    """(в) «Личный кабинет» — в хабе у сессии; гостю кнопки нет."""
+    h = HubScreen(world.root, _FakeSession(admin=False))
+    pump(world.root, 0.3)
+    assert "account" in h.action_buttons
+    world.root.after(150, lambda: h.action_buttons["account"].invoke())
+    assert h.run() == ("action", "account")
+    assert h.action == "account"
+    h._finish()
+
+    guest = HubScreen(world.root, None)
+    pump(world.root, 0.3)
+    assert "account" not in guest.action_buttons
+    guest._close()
+
+
+def test_editor_back_returns_to_hub_without_relaunch(world, monkeypatch):
+    """(г) «Назад» из редактора возвращает в меню без _relaunch_process."""
+    from photogrid import app as appmod
+    from photogrid.app import App
+
+    h = HubScreen(world.root, _FakeSession(admin=False))
+    pump(world.root, 0.5)
+    frame_id, menu_geometry = id(h.frame), world.root.geometry()
+    assert h.suspend()
+    assert not h.frame.winfo_ismapped()
+
+    calls = []
+
+    def resume():
+        calls.append("hub")
+        return h.resume()
+
+    monkeypatch.setattr(appmod, "_relaunch_process",
+                        lambda: calls.append("relaunch"))
+    app = App(world.root, session=_FakeSession(admin=False),
+              on_back_to_hub=resume)
+    pump(world.root, 0.6)
+
+    # в рельсе редактора личного кабинета больше нет, зато есть «Назад»
+    assert "account" not in app.rail_buttons
+    assert "back" in app.rail_buttons
+    assert app.rail_buttons["back"].winfo_ismapped()
+    labels = [w.cget("text") for w in _walk(app.rail) if w.winfo_class() == "Label"]
+    assert "Назад" in labels
+
+    app.back_to_hub()
+    pump(world.root, 0.3)
+    assert calls == ["hub"]                  # перезапуска процесса не было
+    assert app.returned_to_hub and world.root.winfo_exists()
+    # вернулось то же окно меню: тот же frame, прежний размер и позиция
+    assert id(h.frame) == frame_id
+    assert h.frame.winfo_ismapped() and not h._finished
+    assert world.root.geometry() == menu_geometry
+    # и оно снова работает: следующий run() ждёт и принимает закрытие
+    world.root.after(200, h._close)
+    assert h.run() is None
+
+
+def test_hub_account_action_opens_account_window(world):
+    """Нажатие «Личный кабинет» в хабе открывает тот же экран, что и раньше."""
+    from photogrid.app import _HubServiceHost
+
+    s = _session(world, "olga")
+    h = HubScreen(world.root, s)
+    pump(world.root, 0.4)
+    h.action_buttons["account"].invoke()
+    assert h.result == ("action", "account")
+    h._finish()
+
+    host = _HubServiceHost(world.root, s)
+    top = host.show_account()
+    assert isinstance(top, tk.Toplevel)
+    pump(world.root, 0.8)
+    texts = [w.cget("text") for w in _walk(top) if w.winfo_class() == "Label"]
+    assert any("Личный кабинет" in str(t) for t in texts)
+    assert top.winfo_width() >= 760 and top.winfo_height() >= 560
+    top.destroy()
+    host.close()
 
 
 def test_hub_admin_button_only_for_admin_session(world):
@@ -351,6 +484,8 @@ def test_editor_rail_has_no_service_buttons(world):
 
     service = {"theme", "settings", "about", "help", "update", "admin"}
     assert not (service & set(app.rail_buttons))
+    assert "account" not in app.rail_buttons      # кабинет переехал в хаб
+    assert "back" in app.rail_buttons             # из редактора — «Назад» в меню
     assert {"collage", "templates", "batch", "library",
             "editor", "tools", "plugins"} <= set(app.rail_buttons)
     for key, btn in app.rail_buttons.items():

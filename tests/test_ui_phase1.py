@@ -44,12 +44,14 @@ def pump(root, sec=0.2):
 
 def test_rail_has_all_sections_and_neon_hues(app):
     for key in ("collage", "templates", "batch", "library", "editor", "tools",
-                "plugins"):
+                "plugins", "back"):
         assert key in app.rail_buttons, key
     # Служебные кнопки («Тема», «Настройки», «О программе», «Обновление»,
     # «Админка») вынесены в общее меню — в редакторе их быть не должно.
     assert not ({"theme", "settings", "about", "help", "update", "admin"}
                 & set(app.rail_buttons))
+    # «Личный кабинет» теперь тоже в хабе, а не в рельсе редактора.
+    assert "account" not in app.rail_buttons
     assert app.rail_buttons["templates"].hue == icons.NEON["pink"]
 
 
