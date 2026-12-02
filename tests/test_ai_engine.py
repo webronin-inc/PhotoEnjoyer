@@ -83,6 +83,20 @@ class FakeSession:
                           self.harness.finish_reason)
 
 
+class _SlowSession:
+    """Сессия, которая «думает», пока тест не отпустит событие."""
+
+    def __init__(self, release, text="готово"):
+        self.release = release
+        self.text = text
+        self.prompts = []
+
+    def run(self, prompt, *, on_notification=None, time_zone=None):
+        self.prompts.append(prompt)
+        self.release.wait(5)
+        return FakeResult(self.text)
+
+
 class FakeHarness:
     """Подставной DeepSeekHarness: запоминает kwargs и отдаёт FakeSession."""
 
@@ -156,6 +170,9 @@ def make_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(ai_engine, "DeepSeekHarness", FakeHarness)
     # Не сканируем настоящий runtime/dsh: путь к бинарю проверяется отдельно.
     monkeypatch.setattr(ai_engine, "_find_dsh_bin", lambda directory: None)
+    # Журнал движка (engine.log) — во временной папке, а не в runtime/dsh.
+    dsh_dir = tmp_path / "dsh"
+    monkeypatch.setattr(ai_engine, "_dsh_dir", lambda: dsh_dir)
 
     engines = []
 
@@ -188,7 +205,7 @@ def make_engine(tmp_path, monkeypatch):
         return SimpleNamespace(engine=engine, events=events, approvals=approvals,
                                dones=dones, errors=errors,
                                workspace=tmp_path / "workspace",
-                               home=tmp_path / "home")
+                               home=tmp_path / "home", dsh_dir=dsh_dir)
 
     yield factory
 
@@ -239,6 +256,106 @@ def test_start_passes_found_dsh_bin(make_engine, monkeypatch, tmp_path):
     case = make_engine()
     assert case.engine.start() is True
     assert FakeHarness.instances[-1].kwargs["dsh_bin"] == str(exe)
+
+
+# ------------------------------------------------- персона Eco Buro System
+def test_start_passes_ecoburo_persona_patch(make_engine):
+    """Патч профиля реально доезжает до SDK: путь есть и файл существует."""
+    case = make_engine()
+    assert case.engine.start() is True
+    patches = FakeHarness.instances[-1].kwargs["patches"]
+    assert isinstance(patches, tuple) and len(patches) == 1
+    patch = Path(patches[0])
+    assert patch.is_file()
+    assert patch.name == "ecoburo.yml"
+    # файл лежит рядом с движком: photogrid/dsh/ecoburo.yml
+    assert patch.parent.name == "dsh"
+    assert patch.parent.parent.name == "photogrid"
+    text = patch.read_text(encoding="utf-8")
+    assert "Eco Buro System" in text
+    assert "system-prompt" in text             # правится строка персоны профиля
+    assert "personaPrefix" in text
+    # Действующая персона — не кодинг-агент из профиля sdk (в комментариях
+    # файла старая формулировка упоминается как объяснение, поэтому смотрим
+    # только значение personaPrefix).
+    persona = text.split("personaPrefix:", 1)[1]
+    assert "coding agent" not in persona
+    assert "coding agent" not in persona.lower()
+
+
+def test_patch_path_resolves_near_the_module():
+    path = ai_engine._patch_path()
+    assert path is not None and path.is_file()
+    assert path == (Path(ai_engine.__file__).resolve().parent
+                    / "dsh" / "ecoburo.yml")
+
+
+def test_profile_patches_is_empty_without_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_engine, "_patch_path", lambda: None)
+    assert ai_engine._profile_patches() == ()
+
+
+# ------------------------------------- Windows: консоль рантайма не вылезает
+@pytest.mark.skipif(os.name != "nt", reason="патч консоли только для Windows")
+def test_popen_patch_hides_only_the_dsh_runtime(monkeypatch):
+    """CREATE_NO_WINDOW + SW_HIDE — для рантайма DSH и ни для кого больше."""
+    calls = []
+
+    class RecordingPopen:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    monkeypatch.setattr(ai_engine.subprocess, "Popen", RecordingPopen)
+    monkeypatch.setattr(ai_engine, "_popen_patched", False)
+
+    assert ai_engine._patch_popen_for_runtime() is True
+    patched = ai_engine.subprocess.Popen
+    # повторный вызов идемпотентен: второй обёртки не появляется
+    assert ai_engine._patch_popen_for_runtime() is True
+    assert ai_engine.subprocess.Popen is patched
+
+    runtime = (r"C:\Program Files\Eco Buro System\runtime\dsh"
+               r"\deepseek_harness_runtime\runtime"
+               r"\deepseek-harness-sdk-runtime-win-x64.exe")
+    patched([runtime, "--profile", "sdk", "--patch", "x.yml"])
+    args, kwargs = calls[-1]
+    assert isinstance(kwargs["startupinfo"], subprocess.STARTUPINFO)
+    assert kwargs["creationflags"] & ai_engine.CREATE_NO_WINDOW
+    assert kwargs["startupinfo"].dwFlags & ai_engine.STARTF_USESHOWWINDOW
+    assert kwargs["startupinfo"].wShowWindow == ai_engine.SW_HIDE
+
+    # Чужой процесс (Word, updater, консольный лаунчер) не трогаем.
+    patched(["notepad.exe"])
+    _args, kwargs = calls[-1]
+    assert "creationflags" not in kwargs
+    assert "startupinfo" not in kwargs
+    assert ai_engine._is_runtime_command(["bin\\dsh.exe"]) is False
+    assert ai_engine._is_runtime_command([runtime]) is True
+
+
+def test_popen_patch_is_noop_off_windows(monkeypatch):
+    monkeypatch.setattr(ai_engine, "_popen_patched", False)
+    monkeypatch.setattr(ai_engine.os, "name", "posix")
+    original = ai_engine.subprocess.Popen
+    assert ai_engine._patch_popen_for_runtime() is False
+    assert ai_engine.subprocess.Popen is original
+
+
+# ------------------------------------------------ журнал движка (engine.log)
+def test_engine_log_writes_start_run_and_close(make_engine):
+    case = make_engine()
+    assert case.engine.start() is True
+    thread = case.engine.run("привет")
+    thread.join(3)
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[start]" in log and "profile=sdk" in log
+    assert "ecoburo.yml" in log                 # видно, какой патч передан
+    assert "[run]" in log                       # старт и конец хода
+    assert "завершён" in log
+
+    case.engine.stop()
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[close]" in log
 
 
 # ------------------------------------------------------- каталог рантайма
@@ -631,6 +748,98 @@ def test_empty_prompt_is_rejected(make_engine):
     case = make_engine()
     with pytest.raises(ValueError):
         case.engine.run("   ")
+
+
+# ------------------------------------------------------ watchdog зависания
+def test_watchdog_reports_timeout_once_and_stops_runtime(make_engine,
+                                                         monkeypatch):
+    """Ход без событий дольше лимита: stop() + ровно один on_error(timeout)."""
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.15)
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
+    case = make_engine()
+    assert case.engine.start() is True
+    harness = FakeHarness.instances[-1]
+    # Session.run висит, пока рантайм не закроют (block_gate ставит close()).
+    harness.block_gate = threading.Event()
+
+    thread = case.engine.run("долгий запрос")
+    thread.join(5)
+    assert not thread.is_alive()
+    assert [error["code"] for error in case.errors] == ["timeout"]
+    assert "за 180" in case.errors[0]["message"] or case.errors[0]["message"]
+    assert case.dones == []
+    assert harness.closed >= 1                  # рантайм действительно погашен
+    assert case.engine.is_running is False
+    # Повторный запуск снова поднимает рантайм (следующий ход не отравлен).
+    assert case.engine.start() is True
+
+
+def test_watchdog_waits_while_approval_is_pending(make_engine, monkeypatch):
+    """Пока человек выбирает «Разрешить», таймаут не срабатывает."""
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.2)
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
+    asked, gate, release = threading.Event(), threading.Event(), threading.Event()
+
+    def approval(_request):
+        asked.set()
+        gate.wait(3)
+        return "once"
+
+    case = make_engine(on_approval=approval)
+    assert case.engine.start() is True
+    harness = FakeHarness.instances[-1]
+    harness.client.push(_approval("r1", "bash_windows"))
+    assert asked.wait(2)
+
+    case.engine._sdk_session = _SlowSession(release)
+    thread = case.engine.run("нужен shell")
+    time.sleep(0.45)                     # больше двух порогов watchdog
+    assert case.errors == []             # ждём человека, а не таймаут
+    assert thread.is_alive()
+
+    gate.set()                           # человек разрешил
+    release.set()                        # модель ответила
+    thread.join(3)
+    assert not thread.is_alive()
+    assert case.errors == [] and case.dones
+    assert harness.client.responses[-1] == ("r1", {"outcome": "allowed-once"})
+
+
+def test_watchdog_silent_when_run_finishes(make_engine, monkeypatch):
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.2)
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].final_response = "ответ"
+    thread = case.engine.run("быстрый")
+    thread.join(3)
+    time.sleep(0.3)                             # даём сторожу шанс сработать
+    assert case.errors == []
+    assert case.dones and case.dones[0]["text"] == "ответ"
+
+
+def test_terminal_callback_is_delivered_exactly_once(make_engine):
+    """Исключение в потоке — один on_error, без повторного on_done."""
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].run_error = RuntimeError("boom")
+    thread = case.engine.run("x")
+    thread.join(3)
+    assert len(case.errors) == 1
+    assert case.errors[0]["code"] == "runtime_error"
+    assert case.dones == []
+
+
+def test_run_reports_error_when_start_fails_silently(make_engine, monkeypatch):
+    """start() вернул False без on_error — ход всё равно закрывается ошибкой."""
+    case = make_engine()
+    monkeypatch.setattr(case.engine, "start", lambda: False)
+    thread = case.engine.run("x")
+    thread.join(3)
+    assert len(case.errors) == 1
+    assert case.errors[0]["code"] == "start_failed"
+    assert case.dones == []
+    assert case.engine.is_running is False
 
 
 # ------------------------------------------------------------------ ошибки

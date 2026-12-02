@@ -747,6 +747,134 @@ def test_agent_stop_rejects_open_approval(root, tmp_path):
     panel.destroy()
 
 
+# ------------------------------------- блокировка ввода на время хода агента
+def test_agent_locks_input_and_ignores_repeated_send(root, tmp_path):
+    """Пока идёт ход, поле выключено: Enter и кнопка не шлют «Привет!» снова."""
+    gate = threading.Event()
+
+    def run(engine):
+        gate.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Привет!")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Привет!"])
+    assert panel._agent_busy
+    # поле и кнопки действительно заблокированы
+    assert panel.input.cget("state") == "disabled"
+    assert not panel.btn_send.is_enabled()
+    assert panel.btn_attach.cget("state") == "disabled"
+
+    # Enter и повторная отправка игнорируются — сообщение одно
+    assert panel._on_return() == "break"
+    panel.send()
+    panel.btn_send._invoke()            # кнопка disabled — команда не вызывается
+    pump(root, 0.15)
+    assert engine.runs == ["Привет!"]
+    assert [t for t in _bubble_texts(panel) if t == "Привет!"] == ["Привет!"]
+
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert panel.input.cget("state") == "normal"
+    assert panel.btn_send.is_enabled()
+    panel.destroy()
+
+
+def test_agent_stop_restores_input_state(root, tmp_path):
+    release = threading.Event()
+
+    def run(engine):
+        release.wait(5)
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Долгая задача")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_busy)
+    assert panel.input.cget("state") == "disabled"
+
+    panel.btn_stop.invoke()
+    pump(root, 0.2)
+    assert not panel._agent_busy
+    assert panel.input.cget("state") == "normal"
+    assert panel.btn_send.is_enabled()
+    release.set()
+    panel.destroy()
+
+
+def test_agent_timeout_error_unblocks_input(root, tmp_path):
+    def run(engine):
+        engine.on_error({"code": "timeout",
+                         "message": "Агент не ответил за 180 секунд."})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("не ответил" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.agent_status.cget("text") == "Ошибка"
+    assert not panel._agent_busy
+    assert panel.input.cget("state") == "normal"
+    assert panel.btn_send.is_enabled()
+    assert panel.btn_retry.winfo_manager() != ""
+    panel.destroy()
+
+
+def test_agent_ui_watchdog_unblocks_hung_run(root, tmp_path, monkeypatch):
+    """Движок молчит дольше лимита — окно само снимает «Думает…»."""
+    monkeypatch.setattr(ai_chat, "AGENT_UI_WATCHDOG_MS", 120)
+    release = threading.Event()
+
+    def run(engine):
+        release.wait(5)
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Зависший вопрос")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_busy)
+    assert pump_until(root, lambda: not panel._agent_busy, timeout=3)
+    assert panel.agent_status.cget("text") == "Ошибка"
+    assert panel.input.cget("state") == "normal"
+    assert panel.btn_retry.winfo_manager() != ""
+    assert pump_until(root, lambda: engine.stops >= 1)
+    release.set()
+    panel.destroy()
+
+
+def test_agent_ui_watchdog_waits_for_approval(root, tmp_path, monkeypatch):
+    """Пока открыт диалог подтверждения, страховка UI не рубит ход."""
+    monkeypatch.setattr(ai_chat, "AGENT_UI_WATCHDOG_MS", 400)
+
+    def run(engine):
+        engine.answers.append(engine.on_approval({"tool": "write_file"}))
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Сохрани отчёт")
+    panel.send()
+    assert pump_until(root, lambda: panel._approval_dialog is not None)
+    pump(root, 0.9)                         # несколько порогов страховки
+    assert panel._agent_busy                # человек ещё думает — не таймаут
+    assert panel.agent_status.cget("text") != "Ошибка"
+    assert panel.btn_stop.winfo_manager() != ""
+
+    panel._approval_dialog.choose("once")
+    assert pump_until(root, lambda: engine.answers == ["once"])
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert panel.agent_status.cget("text").startswith("Готово")
+    panel.destroy()
+
+
 def test_agent_error_shows_human_text_and_retry(root, tmp_path):
     def run(engine):
         raise RuntimeError("DeepSeek API timed out")

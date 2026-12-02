@@ -49,6 +49,24 @@
 заблокированный ``Session.run`` разблокируется ошибкой транспорта, которую
 движок при штатной остановке не показывает пользователю. Следующий
 ``start()``/``run()`` создаёт рантайм заново с тем же ``session_id``.
+
+Гарантии одного хода:
+
+* **Ровно один терминальный колбэк.** ``on_done`` или ``on_error`` вызывается
+  один раз — за это отвечает флаг ``_RunState.finished`` в ``_terminate_run``;
+  любой выход рабочего потока (включая исключение) закрывает ход.
+* **Watchdog.** ``Session.run`` ждёт ``session.status: idle`` без таймаута,
+  поэтому зависший прокси/рантайм держал бы поток вечно, а окно — статус
+  «Думает…». Если за ``RUN_WATCHDOG_SECONDS`` (180 с) не пришло ни одного
+  события, watchdog гасит рантайм и отдаёт ``on_error({"code": "timeout"})``.
+* **Никакой консоли.** Приложение оконное, поэтому Windows создаёт
+  консольному дочернему процессу новую консоль поверх всех окон. Патч
+  ``subprocess.Popen`` (``_patch_popen_for_runtime``) добавляет
+  ``CREATE_NO_WINDOW``/``SW_HIDE`` только запуску рантайма DSH.
+* **Персона.** ``photogrid/dsh/ecoburo.yml`` передаётся рантайму через
+  ``--patch``: профиль ``sdk`` иначе оставляет персону кодинг-агента.
+* **Журнал.** Запуск команды, закрытие рантайма и исключения пишутся в
+  ``runtime/dsh/engine.log`` (запасной путь — ``%TEMP%/ecoburo_dsh_engine.log``).
 """
 from __future__ import annotations
 
@@ -57,9 +75,12 @@ import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -78,6 +99,29 @@ APP_DIR = "PhotoEnjoyer"
 DSH_SUBDIR = "dsh"
 APPROVALS_NAME = "approvals.json"
 RUNTIME_DIR_ENV = "ECOBURO_DSH_DIR"
+# Патч профиля DSH с персоной ассистента (лежит рядом с модулем,
+# в сборке — в ``photogrid/dsh`` внутри ``_internal``).
+PATCH_NAME = "ecoburo.yml"
+
+# Windows: флаги, которыми скрывается консоль дочернего процесса.
+CREATE_NO_WINDOW = 0x08000000
+STARTF_USESHOWWINDOW = 0x00000001
+SW_HIDE = 0
+# Часть имени бинаря нативного рантайма DSH — по ней узнаём «свой» Popen.
+# Ни один другой запуск приложения (Word, PDF, updater) не должен попадать
+# под патч, поэтому проверка строго по этой подстроке.
+RUNTIME_EXE_MARKER = "deepseek-harness-sdk-runtime"
+
+# Watchdog одного хода. ``Session.run`` в SDK слушает уведомления рантайма без
+# таймаута: если модель/прокси/рантайм зависли, поток не вернётся никогда, и
+# UI навсегда останется в «Думает…». Поэтому ход без единого события дольше
+# этого времени считается зависшим: рантайм гасится, а UI получает
+# on_error({"code": "timeout"}).
+RUN_WATCHDOG_SECONDS = 180.0
+# Как часто watchdog просыпается (дробим ожидание, чтобы stop() был быстрым).
+RUN_WATCHDOG_POLL = 5.0
+TIMEOUT_MESSAGE = ("Агент не ответил за 180 секунд, связь с движком прервана. "
+                   "Попробуйте ещё раз.")
 
 # Органичение на текст результата инструмента: diff/вывод shell бывают
 # огромными, а Tk-виджет не должен получать мегабайты.
@@ -127,6 +171,155 @@ def default_home(login: str) -> Path:
 def _today() -> str:
     """Сегодняшняя дата в локальном часовом поясе (ключ кэша одобрений)."""
     return datetime.date.today().isoformat()
+
+
+# ------------------------------------------------- журнал движка (engine.log)
+def _log_engine(text: str, tag: str = "engine") -> Path | None:
+    """Дописать строку в ``runtime/dsh/engine.log`` (иначе — в ``%TEMP%``).
+
+    Журнал нужен для разбора «зависших» ходов на машине пользователя: в
+    оконной сборке stdout/stderr рантайма никто не видит, поэтому запуск
+    команды, закрытие канала и исключения пишем в файл рядом с рантаймом.
+    Любая ошибка записи игнорируется — журнал не должен ломать агента.
+    """
+    line = f"{datetime.datetime.now().isoformat(timespec='seconds')} [{tag}] {text}\n"
+    for path in _log_paths():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            return path
+        except Exception:  # noqa: BLE001 - журнал не критичен
+            continue
+    return None
+
+
+def _log_paths() -> list[Path]:
+    """Куда пробуем писать журнал: рядом с рантаймом, затем %TEMP%."""
+    paths: list[Path] = []
+    try:
+        paths.append(_dsh_dir() / "engine.log")
+    except Exception:  # noqa: BLE001 - путь может быть недоступен
+        pass
+    try:
+        paths.append(Path(tempfile.gettempdir()) / "ecoburo_dsh_engine.log")
+    except Exception:  # noqa: BLE001
+        pass
+    return paths
+
+
+# ------------------------------------ Windows: консоль рантайма DSH → скрыть
+_popen_patched = False
+_popen_lock = threading.Lock()
+
+
+def _is_runtime_command(command) -> bool:
+    """Это запуск нативного рантайма DSH? Проверяем только имя исполняемого.
+
+    ``command`` — то, что SDK передал в ``Popen`` (список/кортеж/строка).
+    Ни один другой Popen приложения не должен попадать под патч консоли.
+    """
+    if isinstance(command, (str, bytes, os.PathLike)):
+        parts = [command]
+    else:
+        try:
+            parts = list(command)
+        except TypeError:
+            return False
+    for part in parts:
+        try:
+            text = os.fsdecode(part) if isinstance(part, bytes) else str(part)
+        except Exception:  # noqa: BLE001
+            continue
+        if RUNTIME_EXE_MARKER in text.lower():
+            return True
+    return False
+
+
+def _patch_popen_for_runtime() -> bool:
+    """Скрыть консольное окно дочернего рантайма DSH на Windows.
+
+    Приложение — оконное (PyInstaller ``console=False``), поэтому Windows
+    создаёт консольному дочернему процессу **новую консоль**, и она вылезает
+    поверх всех окон. ``subprocess.Popen`` из SDK вызывается без
+    ``creationflags``, поэтому оборачиваем его и подставляем
+    ``CREATE_NO_WINDOW`` + ``STARTUPINFO`` с ``SW_HIDE`` — и только для
+    команды, в пути которой есть ``deepseek-harness-sdk-runtime``.
+
+    Идемпотентно (повторный вызов ничего не делает), только ``os.name == "nt"``,
+    никогда не бросает: отсутствие/странность платформы не должна мешать
+    запуску движка.
+    """
+    global _popen_patched
+    if os.name != "nt":
+        return False
+    with _popen_lock:
+        if _popen_patched:
+            return True
+        try:
+            original = subprocess.Popen
+            if getattr(original, "_ecoburo_no_window", False):
+                _popen_patched = True
+                return True
+
+            def patched_popen(*args, **kwargs):
+                """Тот же Popen, но консоль рантайма DSH спрятана."""
+                try:
+                    command = args[0] if args else kwargs.get("args")
+                    if _is_runtime_command(command):
+                        flags = int(kwargs.get("creationflags") or 0)
+                        kwargs["creationflags"] = flags | CREATE_NO_WINDOW
+                        startupinfo = kwargs.get("startupinfo")
+                        if startupinfo is None:
+                            startupinfo = subprocess.STARTUPINFO()
+                            kwargs["startupinfo"] = startupinfo
+                        startupinfo.dwFlags |= STARTF_USESHOWWINDOW
+                        startupinfo.wShowWindow = SW_HIDE
+                        _log_engine("popen: консоль рантайма DSH скрыта "
+                                    "(CREATE_NO_WINDOW | SW_HIDE)", "popen")
+                except Exception as exc:  # noqa: BLE001 - патч не должен мешать
+                    _log_engine(f"popen: не удалось скрыть консоль: {exc}", "popen")
+                return original(*args, **kwargs)
+
+            patched_popen._ecoburo_no_window = True       # type: ignore[attr-defined]
+            patched_popen._ecoburo_original = original    # type: ignore[attr-defined]
+            subprocess.Popen = patched_popen              # type: ignore[assignment]
+        except Exception as exc:  # noqa: BLE001
+            _log_engine(f"popen: патч не установлен: {exc}", "popen")
+            return False
+        _popen_patched = True
+        _log_engine("popen: патч консоли установлен", "popen")
+        return True
+
+
+def _patch_path() -> Path | None:
+    """Путь к ``photogrid/dsh/ecoburo.yml`` (рядом с модулем или в ``_MEIPASS``)."""
+    relative = Path("photogrid") / DSH_SUBDIR / PATCH_NAME
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(Path(meipass) / relative)
+        base = Path(sys.executable).resolve().parent
+        candidates.append(base / relative)
+        candidates.append(base / "_internal" / relative)
+    candidates.append(Path(__file__).resolve().parent / DSH_SUBDIR / PATCH_NAME)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _profile_patches() -> tuple[str, ...]:
+    """Патчи профиля DSH: персона Eco Buro System (пусто, если файла нет)."""
+    path = _patch_path()
+    if path is None:
+        _log_engine("patch: экобюро-персона не найдена, профиль без патча")
+        return ()
+    return (str(path),)
 
 
 def _session_id(session) -> str:
@@ -279,7 +472,8 @@ class _RunState:
     """Состояние одного хода: имя инструмента по callId, ошибка, флаги."""
 
     __slots__ = ("prompt", "tool_names", "error", "text", "final_text",
-                 "finish_reason", "last_status", "cancelled")
+                 "finish_reason", "last_status", "cancelled", "finished",
+                 "timed_out", "last_activity", "watchdog")
 
     def __init__(self, prompt: str) -> None:
         self.prompt = prompt
@@ -290,6 +484,18 @@ class _RunState:
         self.finish_reason = None
         self.last_status = None
         self.cancelled = False
+        # Ровно один терминальный колбэк на ход: кто первый — тот и отдал.
+        self.finished = False
+        # Сработал watchdog: ход считается зависшим, даже если stop() уже
+        # пометил его отменённым (пользователь должен увидеть ошибку).
+        self.timed_out = False
+        # Время последнего события рантайма (monotonic) — для watchdog.
+        self.last_activity = time.monotonic()
+        self.watchdog: threading.Thread | None = None
+
+    def touch(self) -> None:
+        """Отметить активность хода (любое уведомление рантайма)."""
+        self.last_activity = time.monotonic()
 
 
 class AgentEngine:
@@ -342,6 +548,9 @@ class AgentEngine:
         self._active_run: _RunState | None = None
         self._run_thread: threading.Thread | None = None
         self._drain_thread: threading.Thread | None = None
+        # Счётчик ошибок: рабочий поток по нему отличает «start() уже сообщил
+        # причину через on_error» от «вернул False молча».
+        self._error_seq = 0
 
         # Одобрения: висящие запросы, уже отвеченные id и кэш «на сегодня».
         self._approval_lock = threading.Lock()
@@ -379,6 +588,11 @@ class AgentEngine:
                 self._report_error(*_runtime_missing_error())
                 return False
 
+            # Консоль рантайма надо прятать ДО первого Popen: SDK запускает
+            # дочерний процесс в harness.start(), а сам Popen вызывается без
+            # creationflags. Идемпотентно и только на Windows.
+            _patch_popen_for_runtime()
+
             try:
                 self.workspace.mkdir(parents=True, exist_ok=True)
                 self.home.mkdir(parents=True, exist_ok=True)
@@ -394,6 +608,10 @@ class AgentEngine:
             # (DEEPSEEK_BASE_URL/DEEPSEEK_API_KEY), а свои токены в окружение
             # дочернего процесса мы не копируем.
             dsh_bin = _find_dsh_bin(_dsh_dir())
+            patches = _profile_patches()
+            _log_engine(
+                f"start: dsh_bin={dsh_bin} profile=sdk patches={list(patches)} "
+                f"workspace={self.workspace} home={self.home}", "start")
             try:
                 harness = harness_cls(
                     provider="deepseek-official",
@@ -402,7 +620,7 @@ class AgentEngine:
                     cwd=str(self.workspace),
                     dsh_home=str(self.home),
                     profile="sdk",
-                    patches=(),
+                    patches=patches,
                     env={},
                     dsh_bin=None if dsh_bin is None else str(dsh_bin),
                     base_url=self.base_url,
@@ -410,6 +628,8 @@ class AgentEngine:
                     approval_requests=True,
                 )
             except Exception as exc:  # noqa: BLE001 - SDK может кидать что угодно
+                _log_engine("start: HarnessClient не создан\n"
+                            + traceback.format_exc(), "start")
                 self._report_error(*_map_start_error(exc))
                 return False
 
@@ -429,6 +649,8 @@ class AgentEngine:
                 if sdk_session is None:
                     sdk_session = harness.start_session(self.session_id)
             except Exception as exc:  # noqa: BLE001
+                _log_engine(f"start: рантайм не поднялся ({self.session_id})\n"
+                            + traceback.format_exc(), "start")
                 self._close_harness(harness)
                 with self._state_lock:
                     if self._harness is harness:
@@ -486,6 +708,7 @@ class AgentEngine:
                     self._active_run = None
                 self._run_thread = None
             raise
+        self._start_watchdog(run)
         return thread
 
     def wait(self, timeout: float | None = None) -> bool:
@@ -497,52 +720,182 @@ class AgentEngine:
         thread.join(timeout)
         return not thread.is_alive()
 
+    # ----------------------------------------------------------- watchdog
+    def _start_watchdog(self, run: _RunState) -> None:
+        """Сторож хода: без событий дольше RUN_WATCHDOG_SECONDS — таймаут."""
+        thread = threading.Thread(
+            target=self._watchdog, args=(run,), name="dsh-agent-watchdog",
+            daemon=True)
+        with self._state_lock:
+            run.watchdog = thread
+        try:
+            thread.start()
+        except Exception:  # noqa: BLE001 - без сторожа ход всё равно выполнится
+            _log_engine("watchdog: не удалось запустить поток", "watchdog")
+
+    def _watchdog(self, run: _RunState) -> None:
+        """Погасить зависший ход и отдать ``on_error({"code": "timeout"})``.
+
+        ``Session.run`` в SDK ждёт ``session.status: idle`` без таймаута, поэтому
+        мёртвый/зависший рантайм или прокси держит поток вечно. Считаем ход
+        зависшим, если за ``RUN_WATCHDOG_SECONDS`` не пришло ни одного события:
+        закрываем рантайм (это разблокирует ``run``) и сообщаем об ошибке.
+        """
+        try:
+            while True:
+                if run.finished:
+                    return
+                # Пока висит запрос подтверждения, тишина — это ожидание
+                # человека, а не зависание: продлеваем активность хода.
+                if self._has_pending_approval():
+                    run.touch()
+                remaining = RUN_WATCHDOG_SECONDS - (time.monotonic()
+                                                    - run.last_activity)
+                if remaining <= 0:
+                    break
+                time.sleep(min(RUN_WATCHDOG_POLL, remaining))
+            with self._state_lock:
+                if run.finished:
+                    return
+                run.timed_out = True
+            _log_engine(
+                f"watchdog: за {RUN_WATCHDOG_SECONDS:.0f} с хода не пришло ни "
+                f"одного события — останавливаю рантайм "
+                f"(session={self.session_id})", "watchdog")
+            try:
+                self.stop()
+            except Exception:  # noqa: BLE001 - остановка не должна падать
+                _log_engine("watchdog: ошибка stop()\n"
+                            + traceback.format_exc(), "watchdog")
+            # Обычно рабочий поток успевает выйти и сам отдать timeout через
+            # finally (флаг finished не даст задвоить колбэк). Если поток
+            # завис намертво — терминальный колбэк отдаём отсюда.
+            self._terminate_run(run, error=("timeout", TIMEOUT_MESSAGE))
+        except Exception:  # noqa: BLE001 - сторож не должен ронять процесс
+            _log_engine("watchdog: непредвиденная ошибка\n"
+                        + traceback.format_exc(), "watchdog")
+
+    def _terminate_run(self, run: _RunState, payload: dict | None = None,
+                       error: tuple[str, str] | None = None) -> bool:
+        """Отдать ровно один терминальный колбэк для хода.
+
+        Первый вызов помечает ход завершённым и вызывает ``on_done``/
+        ``on_error``; все последующие (гонка потока, сторожа, ``stop()``)
+        ничего не делают. Сработавший watchdog важнее флага ``cancelled``:
+        пользователь должен увидеть ``timeout``, а не тихую остановку.
+        """
+        with self._state_lock:
+            if run.finished:
+                return False
+            run.finished = True
+        if error is None and run.timed_out:
+            error = ("timeout", TIMEOUT_MESSAGE)
+        if error is not None:
+            _log_engine(f"run: ошибка {error[0]} (session={self.session_id})",
+                        "run")
+            self._report_error(*error)
+            return True
+        if payload is not None:
+            _log_engine(
+                f"run: завершён session={self.session_id} "
+                f"finish_reason={run.finish_reason}", "run")
+            self._call_done(payload)
+            return True
+        return False
+
+    def _finish_quietly(self, run: _RunState) -> None:
+        """Закрыть ход без колбэков (штатный stop() пользователя)."""
+        with self._state_lock:
+            run.finished = True
+
     def _run_worker(self, run: _RunState) -> None:
         try:
             if run.cancelled:
+                self._finish_quietly(run)
                 return
+            errors_before = self._error_seq
             if not self.start():
+                # start() обычно уже сообщил причину через on_error; если нет —
+                # отдаём общую ошибку, чтобы UI не остался в «Думает…».
+                if run.timed_out:
+                    self._terminate_run(run)
+                elif run.cancelled or self._is_stopping():
+                    self._finish_quietly(run)
+                elif self._error_seq == errors_before:
+                    self._terminate_run(
+                        run, error=("start_failed",
+                                    "Движок AI не смог запуститься. "
+                                    "Попробуйте перезапустить приложение."))
+                else:
+                    self._finish_quietly(run)
                 return
             with self._state_lock:
                 sdk_session = self._sdk_session
             if sdk_session is None:
-                self._report_error("start_failed",
-                                   "Движок AI не смог запуститься. "
-                                   "Попробуйте перезапустить приложение.")
+                self._terminate_run(
+                    run, error=("start_failed",
+                                "Движок AI не смог запуститься. "
+                                "Попробуйте перезапустить приложение."))
                 return
 
             self._emit_status(run, "thinking")
+            _log_engine(
+                f"run: старт session={self.session_id} "
+                f"prompt_chars={len(run.prompt)}", "run")
             result = sdk_session.run(
                 run.prompt,
                 on_notification=lambda notification: self._on_notification(
                     notification, run),
             )
+            run.touch()
             run.finish_reason = getattr(result, "finish_reason", None)
             run.final_text = (getattr(result, "final_response", "") or
                               "".join(run.text))
 
+            if run.timed_out:
+                self._terminate_run(run)
+                return
             if run.cancelled or self._is_stopping():
+                self._finish_quietly(run)
                 return
             if run.error is None and run.finish_reason == "error":
                 run.error = ("upstream_error",
                              "Модель не смогла ответить. Попробуйте ещё раз.")
             if run.error is not None:
                 self._emit_status(run, "idle")
-                self._report_error(*run.error)
+                self._terminate_run(run, error=run.error)
                 return
 
             self._emit_status(run, "idle")
-            self._call_done({
+            self._terminate_run(run, payload={
                 "session": self.session_id,
                 "text": run.final_text,
                 "finish_reason": run.finish_reason,
             })
         except Exception as exc:  # noqa: BLE001 - движок не должен ронять UI
-            if run.cancelled or self._is_stopping():
-                return
-            self._emit_status(run, "idle")
-            self._report_error(*_map_run_error(exc))
+            _log_engine(
+                f"run: исключение session={self.session_id}\n"
+                + traceback.format_exc(), "run")
+            if run.timed_out:
+                self._terminate_run(run)
+            elif run.cancelled or self._is_stopping():
+                self._finish_quietly(run)
+            else:
+                self._emit_status(run, "idle")
+                self._terminate_run(run, error=_map_run_error(exc))
         finally:
+            # Страховка: любой выход из потока обязан закрыть ход, иначе UI
+            # навсегда останется в состоянии «Думает…».
+            if not run.finished:
+                if run.timed_out:
+                    self._terminate_run(run)
+                elif run.cancelled or self._is_stopping():
+                    self._finish_quietly(run)
+                else:
+                    self._terminate_run(
+                        run, error=("runtime_error",
+                                    "Не удалось выполнить запрос. "
+                                    "Попробуйте ещё раз."))
             with self._state_lock:
                 if self._active_run is run:
                     self._running = False
@@ -551,6 +904,7 @@ class AgentEngine:
     # ---------------------------------------------------------- события
     def _on_notification(self, notification, run: _RunState) -> None:
         """Нормализовать уведомление SDK в словари для UI."""
+        run.touch()             # любое событие = ход живой (см. watchdog)
         try:
             method = getattr(notification, "method", "")
             payload = _as_dict(getattr(notification, "payload", None))
@@ -674,6 +1028,7 @@ class AgentEngine:
     def _emit(self, run: _RunState, event: dict) -> None:
         if run.cancelled:
             return
+        run.touch()             # эмиссия тоже активность хода
         callback = self.on_event
         if callback is None:
             return
@@ -720,6 +1075,8 @@ class AgentEngine:
             return
 
     def _report_error(self, code: str, message: str) -> None:
+        with self._state_lock:
+            self._error_seq += 1
         callback = self.on_error
         if callback is None:
             return
@@ -868,6 +1225,11 @@ class AgentEngine:
         with self._approval_lock:
             return self._approvals.get(tool) == _today()
 
+    def _has_pending_approval(self) -> bool:
+        """Есть ли запрос подтверждения, на который ждём ответа пользователя."""
+        with self._approval_lock:
+            return bool(self._pending)
+
     def _remember_today(self, tool: str) -> None:
         with self._approval_lock:
             self._approvals[tool] = _today()
@@ -963,9 +1325,14 @@ class AgentEngine:
             return self._stopping
 
     def _close_harness(self, harness) -> None:
+        """Закрыть рантайм: SDK закрывает stdout и stdio процесса DSH."""
+        _log_engine("close: закрываю рантайм DSH (stdout/stdin процесса)",
+                    "close")
         try:
             harness.close()
         except Exception:  # noqa: BLE001 - закрытие не должно кидать в UI
+            _log_engine("close: рантайм закрылся с ошибкой\n"
+                        + traceback.format_exc(), "close")
             return
 
 
@@ -1008,21 +1375,7 @@ def _ensure_dsh_path() -> tuple[Path, bool]:
 
 def _log_sdk_failure(text: str) -> Path | None:
     """Записать трейсбек загрузки SDK рядом с рантаймом (или в %TEMP%)."""
-    candidates = []
-    try:
-        candidates.append(_dsh_dir() / "engine.log")
-    except Exception:
-        pass
-    candidates.append(Path(tempfile.gettempdir()) / "ecoburo_dsh_engine.log")
-    for path in candidates:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write("\n=== load_sdk ===\n" + text + "\n")
-            return path
-        except Exception:
-            continue
-    return None
+    return _log_engine(f"load_sdk: SDK не загрузился\n{text}", "load_sdk")
 
 
 def _load_sdk() -> bool:
@@ -1034,6 +1387,9 @@ def _load_sdk() -> bool:
     global DeepSeekHarness, JsonRpcError, TransportClosedError, _sdk_error
     if DeepSeekHarness is not None:
         return True
+    # Патч консоли ставим до первого вызова Popen внутри SDK: импорт сам по
+    # себе процесс не запускает, но так патч точно уже стоит к harness.start().
+    _patch_popen_for_runtime()
     _ensure_dsh_path()
     try:
         from deepseek_harness import DeepSeekHarness as harness_cls
@@ -1042,7 +1398,6 @@ def _load_sdk() -> bool:
             TransportClosedError as transport_closed_error,
         )
     except Exception as exc:  # noqa: BLE001 - битая нативная зависимость и пр.
-        import traceback
         _sdk_error = f"{type(exc).__name__}: {exc}"
         _log_sdk_failure(traceback.format_exc())
         return False

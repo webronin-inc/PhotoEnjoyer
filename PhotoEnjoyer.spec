@@ -57,6 +57,18 @@ else:
 # ---- дополнительные ресурсы ----
 extra_datas = []
 
+# Патч профиля DSH с персоной ассистента Eco Buro System. Движок ищет его
+# как ``photogrid/dsh/ecoburo.yml`` (в сборке — ``_internal/photogrid/dsh``)
+# и передаёт рантайму аргументом ``--patch``. Без файла агент останется
+# «кодинг-агентом» из профиля sdk, поэтому отсутствие — предупреждение
+# сборки, а движок в этом случае просто запустится без своей персоны.
+dsh_patch = HERE / "photogrid" / "dsh" / "ecoburo.yml"
+if dsh_patch.exists():
+    extra_datas.append((str(dsh_patch), "photogrid/dsh"))
+    print(f"[spec] ✓ патч персоны DSH вшит: {dsh_patch.name}")
+else:
+    print(f"[spec] ⚠ нет патча персоны DSH: {dsh_patch}")
+
 # Фирменная марка (логотип в интерфейсе) и иконка приложения: без них icons.py
 # рисует запасной вариант, поэтому вшиваем оба PNG.
 for _name in ("brand_mark.png", "brand_logo.png"):

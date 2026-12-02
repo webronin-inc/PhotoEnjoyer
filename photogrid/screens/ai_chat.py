@@ -69,6 +69,10 @@ AGENT_GREETING = ("Режим «Агент» включён. Я работаю �
 MODE_FILE_NAME = "ai_mode.json"
 DEFAULT_AGENT_MODEL = "deepseek-flash"
 AGENT_MAX_TOKENS = 8192
+# Страховка UI поверх watchdog движка (у него 180 с): если движок почему-то
+# не прислал ни on_done, ни on_error, окно само снимает «Думает…» и
+# разблокирует ввод. Берём с запасом, чтобы не перебить штатный таймаут.
+AGENT_UI_WATCHDOG_MS = 200_000
 AGENT_HOME_FOLDER = "dsh"
 DEFAULT_WORKSPACE = ("Documents", "Eco Buro System")
 
@@ -1135,6 +1139,8 @@ class AiChatPanel(tk.Frame):
         self._mode = MODE_CHAT
         self._agent_q = queue.Queue()
         self._agent_job = None
+        self._agent_ui_job = None
+        self._agent_stop_thread = None
         self._engine = None
         self._engine_ready = False
         self._engine_errors = 0
@@ -2174,6 +2180,12 @@ class AiChatPanel(tk.Frame):
         """Отправить запрос агенту (в фоне) вместе с вложениями."""
         if self._closed or self._agent_busy or self.busy or self.blocked:
             return
+        stop_thread = self._agent_stop_thread
+        if stop_thread is not None and stop_thread.is_alive():
+            # «Стоп» уже нажат, старый рантайм ещё гасится в фоне — не плодим
+            # второй экземпляр движка на той же папке home.
+            self._flash_notice("Агент останавливается, подождите секунду.")
+            return
         text = self._input_value().strip()
         attachments = list(self._pending_attachments)
         if not text and not attachments:
@@ -2270,9 +2282,61 @@ class AiChatPanel(tk.Frame):
                 self.btn_stop.pack_forget()
         except tk.TclError:
             pass
+        if self._agent_busy:
+            self._arm_agent_watchdog()
+        else:
+            self._disarm_agent_watchdog()
         self._update_send_state()
 
+    # ------------------------------------------------- страховка от зависания
+    def _arm_agent_watchdog(self):
+        """Завести таймер: если ход не закрылся, окно само снимет блокировку."""
+        self._disarm_agent_watchdog()
+        if self._closed:
+            return
+        try:
+            self._agent_ui_job = self.after(AGENT_UI_WATCHDOG_MS,
+                                            self._agent_ui_timeout)
+        except tk.TclError:
+            self._agent_ui_job = None
+
+    def _disarm_agent_watchdog(self):
+        job, self._agent_ui_job = getattr(self, "_agent_ui_job", None), None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+
+    def _agent_ui_timeout(self):
+        """Движок не отдал ни on_done, ни on_error — снимаем «Думает…» сами."""
+        self._agent_ui_job = None
+        if self._closed or not self._agent_busy:
+            return
+        if self._approval_dialog is not None or self._pending_approvals:
+            # Пользователь ещё выбирает «Разрешить/Запретить» — это не
+            # зависание, просто ждём ответа и продлеваем страховку.
+            self._arm_agent_watchdog()
+            return
+        self._agent_cancelled = True
+        self._agent_stopping = True
+        engine, self._engine = self._engine, None
+        self._engine_ready = False
+        if engine is not None:
+            threading.Thread(target=self._shutdown_engine, args=(engine,),
+                             daemon=True, name="ai-agent-timeout").start()
+        self._handle_engine_error(
+            {"code": "timeout", "message": ENGINE_MESSAGES["timeout"]},
+            from_start=False)
+
     def _update_send_state(self):
+        """Пока идёт ход, поле ввода и кнопки выключены.
+
+        Раньше блокировалась только кнопка: Enter продолжал отправлять
+        сообщения, и пользователь видел несколько «Привет!» подряд. Теперь
+        поле ввода переводится в ``disabled`` — Tk не отдаёт ему клавиши, и
+        повторно отправить сообщение нельзя до ``on_done``/``on_error``.
+        """
         busy = self.blocked or self.busy or self._agent_busy
         try:
             self.btn_send.set_enabled(not busy)
@@ -2281,6 +2345,13 @@ class AiChatPanel(tk.Frame):
         try:
             self.btn_attach.configure(state=("disabled" if busy else "normal"))
         except (AttributeError, tk.TclError):
+            pass
+        try:
+            self.input.configure(
+                state=("disabled" if busy else "normal"),
+                fg=(self.p["text_faint"] if busy else self.p["text"]),
+            )
+        except (AttributeError, tk.TclError, KeyError):
             pass
 
     def _agent_set_status(self, text, color=None):
@@ -2479,6 +2550,10 @@ class AiChatPanel(tk.Frame):
         self._agent_set_status("Ошибка", self.p["danger"])
         self._show_retry()              # «Повторить» есть у любой ошибки
         blocking = code in ("no_balance", "ai_disabled", "not_updated", "unauthorized")
+        if code in ("timeout", "runtime_stopped", "runtime_error", "upstream_error"):
+            # Рантайм мог быть погашен (watchdog/«Стоп»): следующий запрос
+            # должен поднять его заново, а не идти в мёртвый процесс.
+            self._engine_ready = False
         if from_start or code in ("engine_missing", "runtime", "start_failed",
                                   "workspace_error"):
             engine, self._engine = self._engine, None
@@ -2496,7 +2571,12 @@ class AiChatPanel(tk.Frame):
         self._schedule_feed_scroll()
 
     def stop_agent(self):
-        """Кнопка «Стоп»: прервать текущий запрос агента."""
+        """Кнопка «Стоп»: прервать текущий запрос агента.
+
+        ``engine.stop()`` закрывает рантайм и ждёт рабочий поток — это может
+        занять секунды, поэтому гасим движок в фоне: окно должно отреагировать
+        мгновенно и сразу снять блокировку с поля ввода.
+        """
         if self._closed or not self._agent_busy:
             return
         self._agent_cancelled = True
@@ -2512,13 +2592,14 @@ class AiChatPanel(tk.Frame):
         pending, self._pending_approvals = self._pending_approvals, []
         for item in pending:
             self._resolve_approval(item, "reject", "tool")
-        engine = self._engine
+        engine, self._engine = self._engine, None
         self._engine_ready = False      # следующий запрос снова поднимет рантайм
         if engine is not None:
-            try:
-                engine.stop()
-            except Exception as exc:
-                self._flash_notice(f"Не удалось остановить агента: {exc}")
+            thread = threading.Thread(
+                target=self._shutdown_engine, args=(engine,),
+                daemon=True, name="ai-agent-stop")
+            self._agent_stop_thread = thread
+            thread.start()
         self._agent_set_busy(False)
         self._agent_set_status("Остановлено", self.p["warning"])
         self._flash_notice("Агент остановлен.")
@@ -2526,6 +2607,10 @@ class AiChatPanel(tk.Frame):
     def retry_agent(self):
         """Повторить последний запрос после ошибки."""
         if self._closed or self._agent_busy or self.blocked:
+            return
+        stop_thread = self._agent_stop_thread
+        if stop_thread is not None and stop_thread.is_alive():
+            self._flash_notice("Агент останавливается, подождите секунду.")
             return
         prompt = str(self._last_prompt or "").strip()
         if not prompt:
@@ -2874,6 +2959,10 @@ class AiChatPanel(tk.Frame):
             pass
 
     def _on_return(self, _event=None):
+        # Пока идёт ход (агент или серверный чат), Enter ничего не отправляет:
+        # повторная отправка — главный источник «двойных Привет!».
+        if self._closed or self._agent_busy or self.busy or self.blocked:
+            return "break"
         self.send()
         return "break"
 
@@ -3126,7 +3215,7 @@ class AiChatPanel(tk.Frame):
             return
         self._closed = True
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
-                     "_agent_job"):
+                     "_agent_job", "_agent_ui_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
