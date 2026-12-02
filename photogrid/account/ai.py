@@ -92,7 +92,11 @@ def human_error(exc):
         key = "not_updated"
     elif code in ("token_invalid", "unauthorized", "token_expired") or status in (401, 403):
         key = "unauthorized"
-    elif code in ("bad_messages", "bad_request") or status == 400:
+    elif code == "bad_amount":
+        # У пополнения свой 400: показываем текст сервера про допустимую сумму.
+        text = str(getattr(exc, "message", "") or "").strip() or MESSAGES["bad_amount"]
+        return AiError("bad_amount", text, status=status, data=data)
+    elif code == "bad_messages" or status == 400:
         key = "bad_messages"
     else:
         # Сервер обычно присылает русский message — показываем его как есть.

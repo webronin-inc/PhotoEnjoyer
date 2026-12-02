@@ -1,4 +1,5 @@
 """Общее меню и панель модуля Word (с подставными сценариями)."""
+import gc
 import sys
 import time
 import tkinter as tk
@@ -15,6 +16,18 @@ from photogrid.launcher.hub import HubScreen                          # noqa: E4
 from photogrid.word import flow as wflow                              # noqa: E402
 
 _ORIGINAL_UPDATE_FETCH = HubScreen._fetch_update_info
+
+
+@pytest.fixture(autouse=True)
+def _collect_tk_cycles():
+    """Собираем циклы Tk-виджетов в главном потоке после каждого теста.
+
+    Иначе сборщик может освободить Tk-интерпретатор из фонового потока
+    (например, когда сценарий Word пишет ошибку) — процесс падает на
+    ``Tcl_AsyncDelete: async handler deleted by the wrong thread``.
+    """
+    yield
+    gc.collect()
 
 
 class _FakeTelemetry:

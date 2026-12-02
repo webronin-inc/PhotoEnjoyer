@@ -809,8 +809,8 @@ class AiChatPanel(tk.Frame):
             titles = {"ai_disabled": "AI-ассистент отключён",
                       "not_updated": "Сервер не обновлён",
                       "unauthorized": "Нужен вход в аккаунт"}
-            self._block(titles[exc.code], exc.message,
-                        show_topup=(exc.code == "unauthorized"))
+            # Пополнение помогает только при нехватке токенов.
+            self._block(titles[exc.code], exc.message, show_topup=False)
 
     def _track_usage(self, usage):
         if self.session is None or not hasattr(self.session, "track"):

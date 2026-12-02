@@ -3,6 +3,7 @@
 Сервер AI ещё может быть не обновлён, поэтому здесь подставной API: тесты
 проверяют контракт клиента и поведение окна без сети.
 """
+import gc
 import json
 import sys
 import time
@@ -35,9 +36,9 @@ class FakeApi:
         self.chat_data = {"reply": "Ответ модели",
                           "usage": {"in": 850, "out": 420, "charged": 2530},
                           "balance": 39470}
-        self.topup_data = {"request": {"id": 3, "amount_rub": 300,
-                                       "tokens": 2000000, "status": "pending",
-                                       "ts": time.time()}}
+        self.topup_data = {"id": 3, "amount_rub": 300, "tokens": 2000000,
+                           "status": "pending", "ts": time.time(),
+                           "note": "", "user_id": 1}
         self.error = None
         self.topup_request = None
 
@@ -136,11 +137,21 @@ def test_server_errors_become_human_messages(client, error, code, needle):
 def test_topup_creates_request_with_amount_and_note(client):
     client, api, _ = client
     result = client.topup(300, "оплатил переводом")
-    assert result["request"]["status"] == "pending"
+    # сервер возвращает саму заявку (status=pending), а не обёртку
+    assert result["status"] == "pending" and result["tokens"] == 2_000_000
     assert api.topup_request == {"amount_rub": 300, "note": "оплатил переводом"}
     with pytest.raises(ai.AiError) as err:
         client.topup(0)
     assert err.value.code == "bad_amount"
+
+
+def test_topup_server_bad_amount_keeps_server_text():
+    """400 bad_amount от сервера — про сумму, а не про сообщения чата."""
+    err = ai.human_error(ApiError(400, "bad_amount",
+                                  "Сумма пополнения — от 1 до 100000 ₽"))
+    assert err.code == "bad_amount" and "100000" in err.message
+    plain = ai.human_error(ApiError(400, "bad_request", ""))
+    assert plain.code == "bad_messages" and "длинное" in plain.message
 
 
 def test_formatting_helpers():
@@ -230,9 +241,10 @@ class FakeAiClient:
 
     def topup(self, amount_rub, note=""):
         self.topup_calls.append((amount_rub, note))
-        return {"request": {"id": 9, "amount_rub": amount_rub,
-                            "tokens": ai.tokens_for_rub(amount_rub, 150),
-                            "status": "pending", "ts": time.time()}}
+        # как настоящий сервер: ответ — сама заявка, без обёртки request
+        return {"id": 9, "amount_rub": amount_rub,
+                "tokens": ai.tokens_for_rub(amount_rub, 150),
+                "status": "pending", "ts": time.time(), "note": note}
 
     def load_history(self):
         return list(self.history)
@@ -255,6 +267,9 @@ def root():
         window.destroy()
     except tk.TclError:
         pass
+    # Собираем циклы виджетов в главном потоке: иначе сборщик может дойти до
+    # них из фонового потока и удалить Tk-интерпретатор не в том потоке.
+    gc.collect()
 
 
 def _panel(root, client, history=None):
@@ -295,6 +310,7 @@ def test_panel_zero_balance_blocks_input_and_shows_banner(root):
     assert panel.input.cget("state") == "disabled"
     assert panel.banner.winfo_manager() != ""          # баннер показан
     assert "Закончились токены" in panel.banner_title.cget("text")
+    assert panel.banner_topup.winfo_manager() != ""     # кнопка пополнения есть
     assert not panel.btn_send.is_enabled()
     panel.destroy()
 
@@ -328,6 +344,8 @@ def test_panel_503_and_404_show_human_text_and_block(root):
         assert panel.banner.winfo_manager() != ""
         assert any(needle in text for text in _bubble_texts(panel))
         assert panel.input.cget("state") == "disabled"
+        # при отключённом AI и старом сервере пополнение не предлагается
+        assert panel.banner_topup.winfo_manager() == ""
         panel.destroy()
 
 
