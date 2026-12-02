@@ -14,6 +14,8 @@ from photogrid.launcher import registry                               # noqa: E4
 from photogrid.launcher.hub import HubScreen                          # noqa: E402
 from photogrid.word import flow as wflow                              # noqa: E402
 
+_ORIGINAL_UPDATE_FETCH = HubScreen._fetch_update_info
+
 
 class _FakeSession:
     """Минимальная сессия для меню: без сервера, только поля для шапки."""
@@ -29,6 +31,15 @@ class _FakeSession:
 
     def track(self, *args, **kwargs):
         pass
+
+
+@pytest.fixture(autouse=True)
+def _offline_update_check(monkeypatch):
+    """В тестах не ходим в сеть: фоновая проверка обновлений — заглушка.
+
+    Отдельные тесты переопределяют её, если им нужен результат проверки.
+    """
+    monkeypatch.setattr(HubScreen, "_fetch_update_info", lambda self: None)
 
 
 class Script:
@@ -211,7 +222,8 @@ def test_hub_skip_rules(monkeypatch):
 def test_hub_has_service_buttons_and_admin_is_hidden_for_user(world):
     h = HubScreen(world.root, _FakeSession(admin=False))
     pump(world.root, 0.4)
-    assert set(h.action_buttons) == {"theme", "settings", "about", "update"}
+    # обновления нет — иконки «Обновление» нет вовсе
+    assert set(h.action_buttons) == {"theme", "settings", "about"}
     assert "admin" not in h.action_buttons
     for btn in h.action_buttons.values():
         assert btn.winfo_exists() and btn.winfo_width() > 0
@@ -252,6 +264,97 @@ def test_hub_theme_button_toggles_editor_theme(world):
     cfg = Config()
     cfg["theme"] = before
     cfg.save()
+
+
+def test_hub_resume_keeps_same_menu_window(world):
+    """После действия меню не пересоздаётся: run() → resume() → снова run()."""
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.4)
+    widget_id = id(h.frame)
+    window_id = id(h)
+    world.root.update_idletasks()
+    pos = (world.root.winfo_x(), world.root.winfo_y())
+
+    world.root.after(200, lambda: h.action_buttons["settings"].invoke())
+    assert h.run() == ("action", "settings")
+    assert not h._finished and h.frame.winfo_exists()
+    assert h.resume() is True
+    assert id(h) == window_id and id(h.frame) == widget_id
+    assert (world.root.winfo_x(), world.root.winfo_y()) == pos
+    assert not h._busy and h.result is None and h.action is None
+
+    # второе действие — в том же окне, без новой HubScreen
+    world.root.after(200, lambda: h.action_buttons["about"].invoke())
+    assert h.run() == ("action", "about")
+    assert id(h) == window_id and id(h.frame) == widget_id
+    assert h.resume() is True
+    assert id(h.frame) == widget_id
+    h._close()
+
+
+def test_hub_update_icon_only_when_update_available(world):
+    """Без обновления иконки нет; с обновлением — точка и версия в тултипе."""
+    from photogrid import updater
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.4)
+    assert "update" not in h.action_buttons
+
+    h._apply_update_info({"available": True, "remote": "9.9.9",
+                          "current": "1.0.0"})
+    pump(world.root, 0.2)
+    btn = h.action_buttons["update"]
+    assert btn.badge is True
+    assert "Доступно обновление 9.9.9" in btn.tooltip
+    # данные для диалога уже в шине — клик не пойдёт в сеть заново
+    assert updater.get_pending()["remote"] == "9.9.9"
+
+    h._apply_update_info(None)
+    pump(world.root, 0.2)
+    assert "update" not in h.action_buttons
+    assert updater.get_pending() is None
+    h._close()
+
+
+def test_hub_update_appears_after_background_check(world, monkeypatch):
+    """Проверка идёт в фоне и сама добавляет иконку, когда версия новее."""
+    monkeypatch.setattr(
+        HubScreen, "_fetch_update_info",
+        lambda self: {"available": True, "remote": "2.0.0", "current": "1.0.0"})
+    h = HubScreen(world.root, None)
+    assert pump_until(world.root, lambda: "update" in h.action_buttons, 3)
+    assert h.action_buttons["update"].badge is True
+    h._close()
+
+
+def test_hub_update_check_offline_is_silent(world, monkeypatch):
+    """Без сети проверка завершается по таймауту и просто не даёт иконки."""
+    from photogrid import updater
+    monkeypatch.setattr(HubScreen, "_fetch_update_info", _ORIGINAL_UPDATE_FETCH)
+
+    def no_network(url, timeout=10):
+        assert timeout <= 5                  # интерфейс не должен ждать сеть
+        raise OSError("нет сети")
+
+    monkeypatch.setattr(updater, "fetch_manifest", no_network)
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.6)
+    assert "update" not in h.action_buttons
+    assert not world.errors
+    h._close()
+
+
+def test_editor_rail_has_no_service_buttons(world):
+    """В фоторедакторе (App) служебных кнопок нет — они только в хабе."""
+    from photogrid.app import App
+    app = App(world.root, session=None)
+    pump(world.root, 0.8)
+
+    service = {"theme", "settings", "about", "help", "update", "admin"}
+    assert not (service & set(app.rail_buttons))
+    assert {"collage", "templates", "batch", "library",
+            "editor", "tools", "plugins"} <= set(app.rail_buttons)
+    for key, btn in app.rail_buttons.items():
+        assert btn.winfo_ismapped(), f"кнопка {key} потерялась"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="DWM есть только в Windows")

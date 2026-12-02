@@ -267,10 +267,9 @@ class App:
             # «белый» неон на светлой теме не виден — берём графитовый оттенок
             return "#6b6f8a" if (hue == "white" and light) else icons.NEON[hue]
 
+        # Служебные разделы (админка, настройки, «О программе», обновление)
+        # живут только в общем меню — в редакторе их кнопок быть не должно.
         sections = list(self.RAIL_SECTIONS)
-        if self.session is not None and self.session.is_admin:
-            sections.append(("admin", "shield", "red", "Админка",
-                             "Пользователи, ключи, логи, сервер", "view"))
         for entry in sections:
             if entry is None:                       # тонкий разделитель групп
                 tk.Frame(self.rail, bg=p["border_soft"], height=1,
@@ -289,33 +288,24 @@ class App:
 
         tk.Frame(self.rail, bg=p["bg"]).pack(fill=tk.BOTH, expand=True)
 
-        bottom = [
-            ("theme", "Тема", "Светлая / тёмная", self.toggle_theme, False, "orange"),
-            ("settings", "Настройки", "Тема, анимации, обновления",
-             self.show_settings, False, "violet"),
-            *([("user", "Личный кабинет",
-                f"{self.session.username} · лицензия, устройства, пароль",
-                self.open_account, False, "pink")] if self.session is not None else []),
-            ("update", "Обновление", "", self._on_update_click, True, "lime"),
-            ("help", "О программе", "Версия, горячие клавиши, что нового",
-             self.show_about, False, "cyan"),
-        ]
-        for kind, title, desc, cmd, pulse, hue in bottom:
-            color = hue_color(hue)
-            btn = RailButton(self.rail, p, kind=kind, size=42, command=cmd,
-                             tooltip=f"{title}\n{desc}" if desc else title,
-                             pulse=pulse, hue=color)
-            btn.pack(pady=2)
-            self.rail_buttons["account" if kind == "user" else kind] = btn
-            warm += [(kind, 24, neon_color(color, p["text_dim"], g), g)
+        # Внизу рельса остаётся только личный кабинет: он относится к аккаунту,
+        # а не к служебным окнам общего меню. «Тема», «Настройки», «О программе»
+        # и «Обновление» убраны из редактора — их место в хабе.
+        if self.session is not None:
+            color = hue_color("pink")
+            btn = RailButton(
+                self.rail, p, kind="user", size=42,
+                command=self.open_account,
+                tooltip=(f"Личный кабинет\n{self.session.username} · "
+                         "лицензия, устройства, пароль"),
+                hue=color)
+            # нижний отступ — часть вёрстки, а не «дырка» от удалённых кнопок
+            btn.pack(pady=(2, 10))
+            self.rail_buttons["account"] = btn
+            warm += [("user", 24, neon_color(color, p["text_dim"], g), g)
                      for g in NEON_LEVELS]
-
-        tk.Frame(self.rail, bg=p["bg"], height=10).pack()
-        self._rail_meta["account"] = ("account", "user", "pink", "Личный кабинет", "", "view")
-
-        # кнопка обновления скрыта по умолчанию
-        if "update" in self.rail_buttons:
-            self.rail_buttons["update"].pack_forget()
+            self._rail_meta["account"] = ("account", "user", "pink",
+                                          "Личный кабинет", "", "view")
 
         icons.warm_neon(warm)           # готовим неон в фоне, чтобы не тормозило
         if anim.effects_enabled():      # вывеска «включается» по очереди
@@ -447,35 +437,13 @@ class App:
             print(f"[update] не удалось открыть диалог: {e}")
 
     def set_update_badge(self, info):
-        """Показывает или прячет анимированную иконку обновления в рельсе.
+        """Значок обновления теперь живёт только в общем меню (launcher/hub.py).
 
-        info — словарь из updater.analyze() или None.
-        Вызывается из плагина auto_updater через подписку.
+        В редакторе кнопки «Обновление» больше нет — метод оставлен, потому что
+        его вызывает плагин auto_updater (и reload_ui), и он должен оставаться
+        безопасным no-op.
         """
-        btn = self.rail_buttons.get("update")
-        if btn is None:
-            return
-
-        if info is None:
-            # Нет обновления — прячем
-            btn.pack_forget()
-            btn.set_active(False)
-        else:
-            version = info.get("remote", "")
-            btn.set_tooltip(f"Доступно обновление {version}\n"
-                            f"Нажмите для установки")
-            if not btn.winfo_ismapped():
-                help_btn = self.rail_buttons.get("help")
-                try:
-                    if help_btn is not None:
-                        btn.pack(pady=3, before=help_btn)
-                    else:
-                        btn.pack(pady=3)
-                except Exception:
-                    btn.pack(pady=3)
-            # Пульсируем — активируем анимацию
-            btn.set_active(True)
-            self.set_status(f"Доступна новая версия {version}")
+        self._update_info = info
 
     # ==================================================================
     #  ХЕЛПЕРЫ ПАНЕЛЕЙ
@@ -2411,25 +2379,28 @@ def run():
     # ---- общее меню: выбор приложения («Фото» / «Word») ----
     if not _skip_hub():
         from .launcher.hub import HubScreen
+        # Одно окно меню на всю сессию: служебные действия выполняются поверх
+        # него, а resume() возвращает в то же меню без пересоздания.
+        hub = HubScreen(root, session)
         while True:
-            hub = HubScreen(root, session)
             try:
                 choice = hub.run()
             except tk.TclError:                  # окно закрыли во время действия
                 return
-            # меню вернуло служебное действие — выполняем его и снова в меню
+            # меню вернуло служебное действие — выполняем его и возвращаемся
             if isinstance(choice, tuple) and choice and choice[0] == "action":
                 try:
                     _run_hub_action(choice[1], root, session)
                 except Exception as exc:         # сбой окна не должен ломать меню
                     print(f"[hub] действие «{choice[1]}» не выполнено: {exc!r}")
-                finally:
-                    if hub.result is not None:   # меню ещё на экране
-                        try:
-                            hub._finish()
-                        except Exception:
-                            pass
-                if hub.result is None:           # окно закрыли во время диалога
+                # меню не пересоздаём: то же окно, та же позиция и анимации
+                if not hub.resume():
+                    if session is not None:
+                        session.close()
+                    try:
+                        root.destroy()
+                    except tk.TclError:
+                        pass
                     return
                 continue
             break

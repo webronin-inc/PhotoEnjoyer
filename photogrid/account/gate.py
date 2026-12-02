@@ -118,7 +118,7 @@ def _finish(api, resp, remember, pub, hwid, progress):
     session = Session(api, token, resp)
     lic_ok = session.license_active
     progress("license", "ok" if lic_ok else "fail",
-             "" if lic_ok else "лицензия не активна")
+             "" if lic_ok else "нужен новый ключ")
     progress("device", "ok")
     skew = abs(resp.get("server_time", now) - now)
     if skew > CLOCK_BLOCK:

@@ -19,7 +19,7 @@ from server import security                              # noqa: E402
 from server.app import App as Server                      # noqa: E402
 from photogrid import anim                                 # noqa: E402
 from photogrid.account import gate, store                  # noqa: E402
-from photogrid.account.api import ApiClient               # noqa: E402
+from photogrid.account.api import ApiClient, ApiError      # noqa: E402
 
 
 class _Quiet(WSGIRequestHandler):
@@ -250,7 +250,8 @@ def test_admin_panel_all_tabs_and_actions(world):
     sess_user.track("app_start"); sess_user.telemetry.flush()
     s = _session(world, admin=True)
     app = _make_app(world, s)
-    assert "admin" in app.rail_buttons
+    # Вход в админку перенесён в общее меню, а сам раздел остаётся тем же:
+    # открываем его напрямую, не завязываясь на кнопку в рельсе редактора.
     app._set_section("admin")
     pump(world.root, 0.6)
     view = app.views["admin"]
@@ -409,6 +410,103 @@ def test_login_maintenance_blocks_auth_and_shows_server_text(world):
     assert pump_until(world.root, lambda: not ls._maintenance and ls.view == "login", 8)
     pump(world.root, 0.2)
     assert ls.submit.winfo_ismapped() and ls.tabs.winfo_ismapped()
+
+
+def _set_maintenance(world, text="Обновляем сервер. Вернёмся через 20 минут."):
+    """Включить техработы через подставной сервер (как это делает админка)."""
+    world.admin_api.admin("POST", "/settings", {
+        "maintenance": True, "maintenance_text": text,
+        "support_contact": "help@eco-buro.ru"})
+
+
+def _open_admin_login(ls, root):
+    ls.admin_link.event_generate("<Button-1>")
+    pump(root, 0.3)
+
+
+def test_login_maintenance_has_admin_link_and_locked_buttons(world):
+    """(а) При техработах обычные кнопки заблокированы, есть ссылка админа."""
+    text = "Обновляем сервер. Вернёмся через 20 минут."
+    _set_maintenance(world, text)
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: ls.view == "maintenance", 8)
+    pump(world.root, 0.2)
+    # ссылка внизу блока есть и подписана по-человечески
+    assert ls.admin_link.winfo_ismapped()
+    assert "администратор" in str(ls.admin_link.cget("text")).lower()
+    assert str(ls.admin_link.cget("fg")) != str(ls.p["accent_hi"])
+    # обычные вход и регистрация недоступны и это видно прямо на кнопках
+    assert len(ls.auth_buttons) == 2
+    assert "Войти (недоступно)" == str(ls.login_locked.cget("text"))
+    assert "Зарегистрироваться по ключу (недоступно)" == str(
+        ls.register_locked.cget("text"))
+    for b in ls.auth_buttons:
+        assert str(b.cget("state")) == "disabled"
+    assert str(ls.submit.cget("state")) == "disabled"
+    assert "технические работы" in ls.maint_title.cget("text").lower()
+
+
+def test_login_maintenance_admin_link_opens_allowed_form(world):
+    """(б) По клику открывается форма, отправка разрешена."""
+    _set_maintenance(world)
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: ls.view == "maintenance", 8)
+    pump(world.root, 0.2)
+    _open_admin_login(ls, world.root)
+    assert ls._admin_mode and ls.view == "login"
+    assert ls.in_user.winfo_ismapped() and ls.in_pass.winfo_ismapped()
+    assert not ls.tabs.winfo_ismapped()
+    assert "Режим администратора" in ls.h2.cget("text")
+    assert ls.submit.is_enabled()
+    assert ls.submit.winfo_ismapped()
+    assert not ls.foot.winfo_ismapped()
+
+
+def test_login_maintenance_admin_success_creates_session(world):
+    """(в) Администратор входит во время техработ и получает обычную сессию."""
+    _set_maintenance(world)
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: ls.view == "maintenance", 8)
+    pump(world.root, 0.2)
+    _open_admin_login(ls, world.root)
+    ls.in_user.var.set("boss")
+    ls.in_pass.var.set("super-secret-1")
+    ls._submit()
+    assert ls._busy
+    assert pump_until(world.root, lambda: ls._done.get(), 8), "админ не вошёл"
+    assert ls.result is not None
+    assert ls.result.is_admin and ls.result.username == "boss"
+    assert not world.errors, world.errors
+
+
+def test_login_maintenance_non_admin_denied_with_form_kept(world):
+    """(г) Обычный пользователь не проходит, форма остаётся с понятным текстом."""
+    gate.authenticate(ApiClient(world.admin_api.base, app_version="1"), "register",
+                      {"key": world.key(), "username": "olga", "password": "password-1",
+                       "consent": True}, False)
+    text = "Обновляем сервер до новой версии. Вернёмся через 20 минут."
+    _set_maintenance(world, text)
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: ls.view == "maintenance", 8)
+    pump(world.root, 0.2)
+    _open_admin_login(ls, world.root)
+    ls.in_user.var.set("olga")
+    ls.in_pass.var.set("password-1")
+    ls._submit()
+    assert pump_until(world.root, lambda: "Только администратор" in
+                      ls.banner.cget("text"), 8)
+    assert ls.view == "login" and ls._admin_mode
+    assert ls.in_user.winfo_ismapped() and ls.submit.is_enabled()
+    # серверная часть: обычному пользователю — 503 с текстом техработ,
+    # администратору — обычный вход
+    api = ApiClient(world.admin_api.base, timeout=5, app_version="1")
+    with pytest.raises(ApiError) as ei:
+        api.login("olga", "password-1", "f" * 32, "PC")
+    err = ei.value
+    assert err.status == 503 and err.code == "maintenance"
+    assert err.message == text
+    admin = ApiClient(world.admin_api.base, timeout=5, app_version="1")
+    assert admin.login("boss", "super-secret-1", "e" * 32, "PC")["token"]
 
 
 def test_login_fields_support_cyrillic_ctrl_shortcuts(world):

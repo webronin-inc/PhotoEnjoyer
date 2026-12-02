@@ -14,11 +14,12 @@ HubScreen.run() возвращает: "photo" — запускать прило�
 карточки раскладываются сеткой в один или два ряда.
 """
 import sys
+import threading
 import tkinter as tk
 
 from PIL import ImageTk
 
-from .. import anim, branding, icons
+from .. import anim, branding, icons, updater
 from ..account import gate
 from ..config import Config
 from ..theme import DARK, apply_theme, system_font_family
@@ -43,6 +44,10 @@ SIDE_MARGIN = 56
 ACTION_SIZE = 30                 # сторона кнопки
 ACTION_GAP = 8                   # зазор между кнопками
 ACTION_MARGIN = 24               # отступ от правого края окна
+
+# Проверка обновлений при показе меню: короткий таймаут, чтобы отсутствие
+# сети не задерживало интерфейс (сам запрос идёт в отдельном потоке).
+UPDATE_CHECK_TIMEOUT = 4
 
 
 def _grid_shape(n):
@@ -281,7 +286,8 @@ class _ServiceButton(tk.Canvas):
     поэтому ряд остаётся компактным и не спорит с карточками приложения.
     """
 
-    def __init__(self, master, palette, kind, size, hue, command, tooltip):
+    def __init__(self, master, palette, kind, size, hue, command, tooltip,
+                 badge=False):
         super().__init__(master, width=size, height=size, bg=palette["bg"],
                          highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
         self.palette = palette
@@ -290,6 +296,7 @@ class _ServiceButton(tk.Canvas):
         self.hue = hue
         self.command = command
         self.tooltip = tooltip          # текст подсказки (для проверок и отладки)
+        self.badge = bool(badge)        # точка «есть обновление»
         self._hv = 0.0                 # плавное наведение 0..1
         self._pressed = False
 
@@ -359,6 +366,13 @@ class _ServiceButton(tk.Canvas):
                         size=max(12, int(round(s * 0.52))),
                         color=self.hue, glow=glow)
 
+        # Точка-подсветка: «Обновление» видно, даже когда иконка не в фокусе.
+        if self.badge:
+            r = max(2, int(round(s * 0.075)))
+            x, y = s - r - 2, r + 2
+            self.create_oval(x - r, y - r, x + r, y + r,
+                             fill=self.hue, outline=p["bg"], width=1)
+
 
 class HubScreen:
     def __init__(self, root, session=None):
@@ -370,10 +384,16 @@ class HubScreen:
         self.action_buttons = {}       # имя действия -> _ServiceButton
         self._busy = False             # окно действия уже открыто — меню не кликается
         self._done = tk.BooleanVar(value=False)
+        self._finished = False         # меню окончательно закрыто
         self._closed = False
         self._panel = None
         self.cards = []
         self.toasts = ToastManager(root, p)
+        # обновление: None — иконки нет; словарь analyze() — иконка с подсветкой
+        self._update_info = None
+        self._update_check_started = False
+        self._update_result = None
+        self._update_ready = threading.Event()
 
         root.title(branding.APP_NAME)
         root.configure(bg=p["bg"])
@@ -406,6 +426,8 @@ class HubScreen:
         self._build()
         if anim.effects_enabled():
             self.backdrop.start()
+        # проверка манифеста — в фоне, чтобы меню появилось сразу
+        self._start_update_check()
         self._track("hub_open")
 
     # ---------------------------------------------------------- размеры/сетка
@@ -454,8 +476,126 @@ class HubScreen:
         return calc(s)
 
     def run(self):
+        """Показывает меню и ждёт выбора, закрытия или служебного действия.
+
+        Окно и все виджеты созданы в __init__ и переживают служебные действия:
+        после диалога app.py вызывает resume(), а затем снова run() — это то же
+        самое меню, без пересоздания и повторного запуска анимаций.
+        """
+        if self._finished:
+            return self.result
         self.root.wait_variable(self._done)
         return self.result
+
+    def resume(self):
+        """Возвращает управление в то же окно меню после служебного диалога.
+
+        Ничего не пересобирает: позиция окна, карточки, фон и уже проигранные
+        анимации остаются как были. Сбрасываются только «занято» и результат
+        прошлого действия. False — меню успели закрыть, работать дальше нельзя.
+        """
+        if self._finished:
+            return False
+        try:
+            if not self.frame.winfo_exists():
+                return False
+        except tk.TclError:
+            return False
+
+        self._busy = False
+        self.action = None
+        self.result = None
+        # следующий run() должен снова ждать, а не сразу вернуть старый результат
+        self._done.set(False)
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        return True
+
+    # ------------------------------------------------------- проверка обновлений
+    def _manifest_url(self):
+        """URL манифеста: сохранённый в настройках или адрес по умолчанию."""
+        try:
+            cfg = Config()
+            url = (cfg.data.get("updates") or {}).get("manifest_url") or ""
+        except Exception:
+            url = ""
+        if not url or "example.com" in url or "USER/REPO" in url:
+            url = updater.DEFAULT_MANIFEST_URL
+        return url
+
+    def _fetch_update_info(self):
+        """Блокирующая проверка (вызывается только из фонового потока).
+
+        Любая ошибка — в том числе отсутствие сети и таймаут — означает
+        «обновления нет»: меню не должно показывать иконку и не должно падать.
+        """
+        try:
+            manifest = updater.fetch_manifest(
+                self._manifest_url(), timeout=UPDATE_CHECK_TIMEOUT)
+            info = updater.analyze(manifest)
+        except Exception:
+            return None
+        return info if info.get("available") else None
+
+    def _start_update_check(self):
+        """Запускает проверку обновлений один раз, в отдельном потоке.
+
+        Поток не трогает Tk: результат кладётся в поле и будится событие, а
+        главный поток забирает его коротким опросом after(). Так проверка
+        работает и под mainloop, и в тестах, где крутится только update().
+        """
+        if self._update_check_started or self._closed or self._finished:
+            return
+        self._update_check_started = True
+        self._update_result = None
+        self._update_ready = threading.Event()
+
+        def worker():
+            self._update_result = self._fetch_update_info()
+            self._update_ready.set()
+
+        threading.Thread(target=worker, name="hub-update-check",
+                         daemon=True).start()
+        try:
+            self.root.after(80, self._poll_update_check)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _poll_update_check(self):
+        """Забирает результат фоновой проверки в главном потоке Tk."""
+        if self._closed or self._finished:
+            return
+        if not self._update_ready.is_set():
+            try:
+                self.root.after(80, self._poll_update_check)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+        self._apply_update_info(self._update_result)
+
+    def _apply_update_info(self, info):
+        """Показывает иконку «Обновление» только при реально новой версии."""
+        if self._closed or self._finished:
+            return
+        new_info = info if info and info.get("available") else None
+        was_available = self._update_info is not None
+        self._update_info = new_info
+        # диалог обновления берёт данные из signal-шины updater: без этого
+        # клик по иконке заново ходил бы в сеть и мог сказать «URL не настроен»
+        try:
+            updater.set_pending(new_info)
+        except Exception:
+            pass
+        if (new_info is not None) != was_available:
+            # ряд иконок становится длиннее/короче — пересобираем только его
+            self._build_actions()
+        if new_info is not None:
+            version = new_info.get("remote") or ""
+            self._track("update_available", version=version)
 
     def _track(self, event, **data):
         if self.session is not None:
@@ -518,7 +658,9 @@ class HubScreen:
     def _service_entries(self):
         """Состав ряда иконок: (ключ, иконка, неон, подпись тултипа).
 
-        «Админка» добавляется только администратору — как и в рельсе редактора.
+        «Обновление» добавляется только когда проверка манифеста нашла новую
+        версию; без сети и без обновления иконки нет вовсе. «Админка» — только
+        администратору.
         """
         entries = [
             ("theme", "theme", "orange", "Тема\nТёмная / светлая"),
@@ -526,15 +668,31 @@ class HubScreen:
              "Настройки\nТема, анимации, обновления"),
             ("about", "info", "cyan",
              "О программе\nВерсия, горячие клавиши, что нового"),
-            ("update", "update", "lime",
-             "Обновление\nПроверить и установить новую версию"),
         ]
         s_ = self.session
         is_admin = getattr(s_, "is_admin", False) or getattr(s_, "role", "") == "admin"
         if is_admin:
             entries.insert(0, ("admin", "shield", "red",
                                "Админка\nПользователи, ключи, логи, сервер"))
+        if self._update_info is not None:
+            version = self._update_info.get("remote") or ""
+            entries.append(("update", "update", "lime",
+                            f"Доступно обновление {version}\n"
+                            "Нажмите для установки"))
         return entries
+
+    def _clear_actions(self):
+        """Убирает старый ряд иконок перед пересборкой (без утечки виджетов)."""
+        for btn in getattr(self, "action_buttons", {}).values():
+            try:
+                btn.destroy()
+            except tk.TclError:
+                pass
+        self.action_buttons = {}
+        try:
+            self.cv.delete("hub_actions")
+        except tk.TclError:
+            pass
 
     def _build_actions(self):
         """Ряд служебных иконок в нижней строке, справа от «версия …».
@@ -543,7 +701,7 @@ class HubScreen:
         поэтому при 100/150 % ряд остаётся в резервной строке FOOTER_H и не
         пересекается ни с карточками, ни с «Выйти»/лицензией в шапке.
         """
-        self.action_buttons = {}
+        self._clear_actions()
         entries = self._service_entries()
         s = self.s
         size = max(24, int(round(ACTION_SIZE * s)))
@@ -556,7 +714,7 @@ class HubScreen:
             btn = _ServiceButton(
                 self.frame, self.p, kind, size, icons.NEON[hue],
                 command=lambda k=key: self._service_action(k),
-                tooltip=tooltip)
+                tooltip=tooltip, badge=(key == "update"))
             self.cv.create_window(x, y, window=btn, tags="hub_actions")
             self.action_buttons[key] = btn
             x += size + gap
@@ -600,8 +758,9 @@ class HubScreen:
         self.result = ("action", name)
         self._busy = True
         self._track("hub_action", name=name)
-        # окно меню пока не разрушаем: диалог откроется поверх него, а
-        # app.py закроет меню после возврата из диалога
+        # окно меню не разрушаем: диалог откроется поверх него, а app.py
+        # после возврата из диалога вызовет resume() и это же меню продолжит
+        # работу — без пересоздания и повторных анимаций
         self._done.set(True)
 
     def _toggle_theme(self):

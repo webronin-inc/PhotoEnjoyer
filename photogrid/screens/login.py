@@ -36,7 +36,8 @@ CARD_PAD_TOP = 28
 CARD_PAD_BOTTOM = 16
 CONTENT_MIN_H = 292          # столько места просит середина; при нехватке — скролл
 BANNER_LINES = 2             # высота плашки фиксирована, чтобы блок не «прыгал»
-MAINT_FALLBACK = ("Сервер обновляется. Скоро всё заработает — попробуйте чуть позже.")
+MAINT_FALLBACK = ("Сервер обновляется. Скоро снова будет доступен — попробуйте чуть позже.")
+ADMIN_DENIED = "Только администратор может войти во время технических работ"
 
 
 # ============================================================== поле ввода
@@ -258,6 +259,7 @@ class LoginScreen:
         self._uiq = queue.Queue()       # безопасная передача из потоков в интерфейс
         self._maintenance = False       # техработы: вход и регистрация заблокированы
         self._maint_state = {}          # последний ответ /api/status
+        self._admin_mode = False        # админ открыл форму входа во время техработ
         self.auth_buttons = []          # неактивные кнопки входа/регистрации при техработах
 
         root.title(f"{branding.APP_NAME} — вход")
@@ -593,6 +595,17 @@ class LoginScreen:
             bg=p["surface"], fg=p["text_dim"], font=self._fs(9), anchor="w",
             justify="left", wraplength=380)
         self.maint_note.pack(fill=tk.X, pady=(10, 4))
+        # неброская ссылка внизу блока: обычный пользователь её не ищет,
+        # а администратор знает, что вход возможен и во время техработ
+        self.admin_link = tk.Label(self.f_maint, text="Вход для администратора",
+                                   bg=p["surface"], fg=p["text_faint"],
+                                   font=self._fs(8), anchor="w", cursor="hand2")
+        self.admin_link.pack(fill=tk.X, pady=(6, 0))
+        self.admin_link.bind("<Button-1>", lambda e: self._open_admin_login())
+        self.admin_link.bind("<Enter>", lambda e: self.admin_link.configure(
+            fg=p["text_dim"]))
+        self.admin_link.bind("<Leave>", lambda e: self.admin_link.configure(
+            fg=p["text_faint"]))
 
         # --- активация ключа
         self.f_act = tk.Frame(self.area, bg=p["surface"])
@@ -764,14 +777,17 @@ class LoginScreen:
         """Заблокированные вход/регистрация и «Повторить» — всегда на виду."""
         for w in list(self.actions.winfo_children()):
             w.destroy()
+        self._admin_mode = False
         row = tk.Frame(self.actions, bg=self.p["surface"])
         row.pack(fill=tk.X)
-        self.login_locked = self._flat_button(row, "Войти", None, primary=True,
-                                              state="disabled", bold=True)
-        self.login_locked.pack(side=tk.LEFT, padx=(0, 8))
-        self.register_locked = self._flat_button(row, "Зарегистрироваться по ключу", None,
-                                                 state="disabled")
-        self.register_locked.pack(side=tk.LEFT)
+        # Подпись прямо на кнопке объясняет, почему она не нажимается:
+        # серый «Войти» без пояснения легко прочитать как «не работает».
+        self.login_locked = self._flat_button(row, "Войти (недоступно)", None,
+                                              primary=True, state="disabled", bold=True)
+        self.login_locked.pack(fill=tk.X)
+        self.register_locked = self._flat_button(row, "Зарегистрироваться по ключу (недоступно)",
+                                                 None, state="disabled")
+        self.register_locked.pack(fill=tk.X, pady=(6, 0))
         self.auth_buttons = [self.login_locked, self.register_locked]
         # «Главная» кнопка на время техработ — та же заблокированная «Войти»,
         # чтобы состояние было видно и программно (state=disabled).
@@ -810,7 +826,10 @@ class LoginScreen:
 
     # ------------------------------------------------------- переключение видов
     def _show(self, which):
-        if self._maintenance and which != "maintenance":
+        # Во время техработ единственное разрешённое исключение — форма входа
+        # администратора, открытая по ссылке из блока техработ.
+        if (self._maintenance and which != "maintenance"
+                and not (self._admin_mode and which == "login")):
             which = "maintenance"
         for f in (self.f_login, self.f_reg, self.f_steps, self.f_act, self.f_maint):
             f.pack_forget()
@@ -822,7 +841,10 @@ class LoginScreen:
         self._hide_actions()
         if which in ("login", "register"):
             self.mode = which
-            self.tabs.place(x=0, y=0)
+            if self._admin_mode and which == "login":
+                self.tabs.place_forget()      # вкладки в режиме админа не нужны
+            else:
+                self.tabs.place(x=0, y=0)
             self.btns.grid()
             try:
                 self.submit.pack_forget()
@@ -830,8 +852,9 @@ class LoginScreen:
                 pass
             self.submit = self._remake_submit("Войти" if which == "login" else "Создать аккаунт",
                                               "logout" if which == "login" else "user")
-            self.h2.configure(text="Войдите, чтобы продолжить" if which == "login"
-                              else "Один ключ — один аккаунт")
+            self.h2.configure(text=("Режим администратора" if self._admin_mode
+                                    else ("Войдите, чтобы продолжить" if which == "login"
+                                          else "Один ключ — один аккаунт")))
             self._scroll_top()
         elif which == "activate":
             self.tabs.place_forget()
@@ -855,8 +878,8 @@ class LoginScreen:
             self._scroll_top()
             self._fill_maint_actions()
         # в техработах подпись поддержки уже есть в блоке — не дублируем и
-        # освобождаем место под кнопки; во время проверок подпись тоже не нужна
-        if which in ("maintenance", "steps"):
+        # освобождаем место под кнопки; в режиме админа тоже не нужна
+        if which in ("maintenance", "steps") or self._admin_mode:
             self.foot.grid_remove()
         else:
             self.foot.grid()
@@ -869,6 +892,13 @@ class LoginScreen:
             self.submit.destroy()
         except tk.TclError:
             pass
+        # В btns могла остаться кнопка предыдущего состояния (например, после
+        # техработ): убираем всех детей, иначе на форме окажутся две «Войти».
+        for w in list(self.btns.winfo_children()):
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass
         b = GradientButton(self.btns, self.p, text=text, icon=icon, height=44, command=self._submit)
         b.pack(fill=tk.X)
         return b
@@ -891,7 +921,7 @@ class LoginScreen:
             field.entry.icursor(tk.END)
 
     def _on_enter(self, event=None):
-        if self._maintenance:
+        if self._maintenance and not (self._admin_mode and self.view == "login"):
             return
         if self.view in ("login", "register", "activate") and not self._busy:
             self._submit()
@@ -912,7 +942,7 @@ class LoginScreen:
 
     def _status_failed(self):
         if self._maintenance:
-            self._set_maint_facts("Сервер не отвечает. Проверим ещё раз через несколько секунд.")
+            self._set_maint_facts("Не удалось проверить статус. Повторим через несколько секунд.")
             self._schedule_maint_poll()
 
     def _schedule_maint_poll(self):
@@ -962,6 +992,11 @@ class LoginScreen:
         self._set_maint_facts(
             f"Последняя проверка: {when}   ·   " +
             (f"Поддержка: {sup}" if sup else "Ключ и доступ выдаёт администратор."))
+        # Администратор уже открыл форму входа: не выкидываем его обратно в
+        # блок техработ и не затираем сообщение об ошибке.
+        if self._admin_mode:
+            self._schedule_maint_poll()
+            return
         self.banner.configure(text="", fg=icons.NEON["orange"])
         if not already or not self.actions.winfo_children():
             self._show("maintenance")
@@ -970,6 +1005,7 @@ class LoginScreen:
 
     def _leave_maintenance(self):
         self._maintenance = False
+        self._admin_mode = False
         self.auth_buttons = []
         self.banner.configure(text="Технические работы закончились — можно войти.",
                               fg=icons.NEON["lime"])
@@ -1004,6 +1040,8 @@ class LoginScreen:
     # ------------------------------------------------------- отправка формы
     def _submit(self):
         if self._maintenance:
+            if self._admin_mode and self.view == "login":
+                return self._submit_admin()
             self._show("maintenance")
             return
         if self._busy:
@@ -1027,6 +1065,97 @@ class LoginScreen:
                 return self._shake("Логин — от 3 символов, пароль — от 8")
             self._start("register", {"key": key, "username": u, "password": pw,
                                      "consent": True}, True)
+
+    # ------------------------------------------ вход администратора в техработы
+    def _open_admin_login(self):
+        """Открыть компактную форму входа администратора поверх блока техработ."""
+        if not self._maintenance or self._closed:
+            return
+        self._admin_mode = True
+        self._busy = False
+        self._show("login")
+        self.tabs.place_forget()
+        self.foot.grid_remove()
+        self.banner.configure(
+            text="Введите данные администратора. Обычные пользователи смогут войти "
+                 "после окончания работ.",
+            fg=icons.NEON["orange"])
+        self.in_user.entry.focus_set()
+
+    def _admin_submit_enabled(self, on):
+        """Разрешить/запретить кнопку формы администратора на время запроса."""
+        try:
+            if hasattr(self.submit, "set_enabled"):
+                self.submit.set_enabled(bool(on))
+            elif isinstance(self.submit, tk.Button):
+                self.submit.configure(state="normal" if on else "disabled")
+        except tk.TclError:
+            pass
+
+    def _submit_admin(self):
+        if self._busy:
+            return
+        u, pw = self.in_user.get().strip(), self.in_pass.get()
+        if not u or not pw:
+            return self._shake("Введите логин и пароль администратора")
+        remember = self.remember.get()
+        self._creds = ("login", {"username": u, "password": pw}, remember)
+        self._busy = True
+        self._admin_submit_enabled(False)
+        self.banner.configure(text="Проверяем данные администратора…", fg=self.p["text_dim"])
+
+        def work():
+            try:
+                session = gate.authenticate(self.api, "login",
+                                            {"username": u, "password": pw}, remember)
+            except gate.GateError as e:
+                self._ui(lambda e=e: self._admin_login_failed(e))
+                return
+            except Exception as e:          # непредвиденное — тоже не роняем окно
+                self._ui(lambda e=e: self._admin_login_failed(gate.GateError(
+                    "crash", f"Что-то пошло не так: {e}", "account", "retry")))
+                return
+            self._ui(lambda: self._admin_login_ok(session))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _admin_login_ok(self, session):
+        self._busy = False
+        self._admin_submit_enabled(True)
+        if session is None or not session.is_admin:
+            # Клиентская страховка: даже если сервер ошибся с ролью, обычного
+            # пользователя во время техработ в приложение не пускаем, а его
+            # сохранённый токен не оставляем для автовхода.
+            store.clear()
+            self._admin_login_failed(gate.GateError("forbidden", ADMIN_DENIED, "account"))
+            return
+        self.banner.configure(text="")
+        self._on_session(session)
+
+    def _admin_login_failed(self, e):
+        if self._closed:
+            return
+        self._busy = False
+        self._admin_submit_enabled(True)
+        text = ADMIN_DENIED
+        if e.code == "bad_credentials":
+            text += ". Проверьте логин и пароль."
+        elif e.code == "locked":
+            text += ". Слишком много попыток — подождите несколько минут."
+        elif e.code == "network":
+            text += ". Нет связи с сервером — проверьте интернет."
+        elif e.code not in ("maintenance", "forbidden"):
+            detail = str(e.message or "").strip()
+            if detail:
+                text += f". {detail}"
+        # Форма остаётся на месте: администратор может исправить пароль и
+        # попробовать снова, не возвращаясь в блок техработ.
+        if not self._admin_mode or self.view != "login":
+            self._admin_mode = True
+            self._show("login")
+            self.tabs.place_forget()
+            self.foot.grid_remove()
+        self.banner.configure(text=text, fg=icons.NEON["red"])
+        self._admin_submit_enabled(True)
 
     def _shake(self, message=None):
         """Карточка «трясётся», если что-то не так."""
@@ -1124,7 +1253,7 @@ class LoginScreen:
 
     def _complete(self, session):
         self.steps_title.configure(text="Готово! Запускаем…" if not session.offline
-                                   else "Работаем без сети — запускаем…")
+                                   else "Запускаем без сети…")
         self.h2.configure(text="")
         self.result = session
 
@@ -1137,7 +1266,7 @@ class LoginScreen:
 
     def _on_gate_error(self, e):
         self._busy = False
-        # Сервер на техработах: не показываем «Не получилось» поверх проверок,
+        # Сервер на техработах: не показываем «Войти не удалось» поверх проверок,
         # а уходим в отдельный понятный блок.
         if e.code == "maintenance" or (e.action == "wait" and e.step == "version"
                                        and "технические" in str(e.message).lower()):
@@ -1146,8 +1275,9 @@ class LoginScreen:
                 "support_contact": self._maint_state.get("support_contact", ""),
                 "server_time": time.time()})
             return
-        self.steps_title.configure(text="Не получилось")
-        self.h2.configure(text=e.step == "network" and "Проверьте подключение" or "Проверка не пройдена")
+        self.steps_title.configure(text="Войти не удалось")
+        self.h2.configure(text=e.step == "network" and "Проверьте подключение"
+                          or "Ниже — причина и что делать")
         self.err.configure(text=e.message)
         self._shake()
         for w in self.extra.winfo_children():
@@ -1162,7 +1292,7 @@ class LoginScreen:
         if e.action == "retry":
             specs.append(("Повторить", self._retry, True))
             if store.load():
-                specs.append(("Работать без сети", self._offline, False))
+                specs.append(("Продолжить без сети", self._offline, False))
             # запасной выход: если с сервером беда, свежую версию можно скачать вручную
             specs.append(("Страница загрузки", lambda: webbrowser.open(
                 branding.APP_HOMEPAGE + "/releases/latest"), False))
