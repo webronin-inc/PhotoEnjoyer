@@ -1,10 +1,10 @@
 {
-  "version": "0.0.0.27",
-  "release_date": "2026-12-01",
+  "version": "1.0.0.0",
+  "release_date": "2026-12-02",
   "homepage": "https://github.com/webronin-inc/PhotoEnjoyer",
-  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v0.0.0.27/PhotoEnjoyer-Setup-0.0.0.27.exe",
-  "sha256": "0df5c9c933fdecf11413adc3214088da585dbe93b68218fd7651c9d6a7ebd50b",
-  "notes": "- Подпись теперь ставится на строку «____________», а печать — поверх подписи: край росчерка остаётся виден справа, ФИО не перекрыто. Исправлено и в КП, и в договоре.\n- В КП можно выбрать, какие именно дипломы и сертификаты попадут в работу: у каждого документа в списке есть галочка, есть кнопки «Все», «Только по виду», «Снять» и счётчик «Выбрано: N из M». В тексте КП упоминаются только отмеченные документы.\n- Тумблер «Приложить СРО»: по умолчанию включён у ООО, выключен у АНО и ИП; добавляет строку о СРО в «Приложения» и сам документ в PDF.\n- Выгрузка в PDF теперь идёт с приложениями: после текста КП подшиваются сканы выбранных документов (PDF, JPG, DOCX), с закладками по экспертам. Word по-прежнему сохраняется без приложений.\n- В КП и договоре слово «специалист» заменено на «эксперт» («Экспертиза может быть проведена следующими экспертами», «…экспертом/экспертами»).\n- Строка подписи удлинена до 42 мм, печать в КП уменьшена до 31 мм, в договоре — до 37 мм.",
+  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.0.0.0/EcoBuroSystem-Setup-1.0.0.0.exe",
+  "sha256": "4c870a271e5b80110025a2c9052b35d0a7d38804f70208e73a43a6a512cb9c54",
+  "notes": "Обновление",
   "plugins": [],
-  "signature": "rVU/aQzjR4xSGhJw8GyCH6UWHlzvEXsidlcKIrzcnyBcoavwmdW/Zds/Rc31gri5vZT2qdo70Jzwe/+kB2x8Ag=="
+  "signature": "WH+EA/46KUf31OrP8AnrT9MLeHJ+ckxcrgd1nlUDiRVZartvgX25XQIKamLTWAU1+Y1quqqpzTZbgYjXvCAiAA=="
 }
