@@ -38,12 +38,12 @@ class _PackCard(tk.Canvas):
         self.on_install = on_install
         self.hue = _hue_for(item["id"])
         self._hv, self._rv = 0.0, 0.0
-        self.bind("<Enter>", lambda e: anim.tween_attr(self, "_hv", 1.0, 160, redraw=self._redraw))
-        self.bind("<Leave>", lambda e: anim.tween_attr(self, "_hv", 0.0, 220, redraw=self._redraw))
+        self.bind("<Enter>", lambda e: anim.tween_attr(self, "_hv", 1.0, 130, redraw=self._redraw))
+        self.bind("<Leave>", lambda e: anim.tween_attr(self, "_hv", 0.0, 190, redraw=self._redraw))
         self.bind("<Motion>", lambda e: self.configure(cursor="hand2" if self._btn(e.x, e.y) else ""))
         self.bind("<Button-1>", self._click)
         self.bind("<Destroy>", self._on_destroy, add="+")
-        anim.get(self).animate(420, self._reveal, delay_ms=70 * index, key=(id(self), "rv"))
+        anim.get(self).animate(360, self._reveal, delay_ms=55 * index, key=(id(self), "rv"))
 
     def _reveal(self, t):
         self._rv = t

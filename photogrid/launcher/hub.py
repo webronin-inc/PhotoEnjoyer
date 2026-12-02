@@ -1,7 +1,9 @@
 """Общее меню: после входа пользователь выбирает «Фото» или «Word».
 
 HubScreen.run() возвращает: "photo" — запускать приложение «Фото»,
-"logout" — пользователь вышел из аккаунта, None — окно закрыли.
+"logout" — пользователь вышел из аккаунта, None — окно закрыли,
+("action", имя) — служебное действие (настройки, «О программе», админка,
+обновление) нужно выполнить вызывающему коду, не открывая окна редактора.
 Модуль Word работает прямо в этом окне и возвращает в меню.
 
 Вёрстка карточек не использует жёсткие смещения: каждый следующий блок
@@ -18,8 +20,10 @@ from PIL import ImageTk
 
 from .. import anim, branding, icons
 from ..account import gate
+from ..config import Config
 from ..theme import DARK, apply_theme, system_font_family
-from ..ui_widgets import _blend_hex, rounded_rect
+from ..toast import ToastManager
+from ..ui_widgets import Tooltip, _blend_hex, rounded_rect
 from ..window_chrome import schedule_dark_titlebar, ui_scale
 from .backdrop import NeonBackdrop
 from .registry import MODULES
@@ -34,6 +38,11 @@ FOOTER_H = 40                    # место под строку версии
 CARD_MAX_W = 340
 CARD_GAP = 28
 SIDE_MARGIN = 56
+
+# Ряд служебных иконок в нижней строке (опорные размеры при 96 dpi).
+ACTION_SIZE = 30                 # сторона кнопки
+ACTION_GAP = 8                   # зазор между кнопками
+ACTION_MARGIN = 24               # отступ от правого края окна
 
 
 def _grid_shape(n):
@@ -264,16 +273,107 @@ class _ModuleCard:
             cv.tag_lower(bg, items[0])
 
 
+class _ServiceButton(tk.Canvas):
+    """Иконка-кнопка служебного действия в нижней строке меню.
+
+    Стиль повторяет кнопки рельса редактора: неоновая иконка ``icons.draw_neon``
+    и мягкая подложка, проявляющаяся при наведении. Тултип показывает подпись,
+    поэтому ряд остаётся компактным и не спорит с карточками приложения.
+    """
+
+    def __init__(self, master, palette, kind, size, hue, command, tooltip):
+        super().__init__(master, width=size, height=size, bg=palette["bg"],
+                         highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
+        self.palette = palette
+        self.size = int(size)
+        self.kind = kind
+        self.hue = hue
+        self.command = command
+        self.tooltip = tooltip          # текст подсказки (для проверок и отладки)
+        self._hv = 0.0                 # плавное наведение 0..1
+        self._pressed = False
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        if tooltip:
+            Tooltip(self, tooltip, palette)
+        self._redraw()
+
+    def _on_enter(self, _event=None):
+        anim.tween_attr(self, "_hv", 1.0, duration=140, redraw=self._redraw)
+
+    def _on_leave(self, _event=None):
+        self._pressed = False
+        anim.tween_attr(self, "_hv", 0.0, duration=180, redraw=self._redraw)
+
+    def _on_press(self, _event=None):
+        self._pressed = True
+        self._redraw()
+        # действие запускаем по нажатию: так работает и обычный клик, и
+        # программный event_generate("<Button-1>") в тестах
+        self.invoke()
+        try:
+            self.after(140, self._reset_press)   # подсветка не залипает
+        except tk.TclError:
+            pass
+
+    def _reset_press(self):
+        self._pressed = False
+        self._redraw()
+
+    def _on_release(self, _event=None):
+        self._pressed = False
+        self._redraw()
+
+    def invoke(self):
+        """Программный клик — так же, как у обычной tk.Button."""
+        if self.command is not None:
+            return self.command()
+        return None
+
+    def _redraw(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        p, s, hv = self.palette, self.size, self._hv
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+
+        if hv > 0.01 or self._pressed:
+            k = 1.0 if self._pressed else hv
+            rounded_rect(self, 2, 2, s - 2, s - 2,
+                         radius=max(6, int(round(s * 0.30))),
+                         fill=_blend_hex(p["surface_hi"], p["bg"], 0.75 * k),
+                         outline=_blend_hex(self.hue, p["bg"], 0.45 * hv),
+                         width=1)
+
+        # свечение квантуем: кэш иконок не должен расти на каждом кадре
+        glow = round((0.55 + 0.45 * hv) * 4) / 4.0
+        icons.draw_neon(self, self.kind, s / 2, s / 2,
+                        size=max(12, int(round(s * 0.52))),
+                        color=self.hue, glow=glow)
+
+
 class HubScreen:
     def __init__(self, root, session=None):
         self.root, self.session = root, session
         self.p = p = DARK
         apply_theme(root, p)
         self.result = None
+        self.action = None             # имя служебного действия (или None)
+        self.action_buttons = {}       # имя действия -> _ServiceButton
+        self._busy = False             # окно действия уже открыто — меню не кликается
         self._done = tk.BooleanVar(value=False)
         self._closed = False
         self._panel = None
         self.cards = []
+        self.toasts = ToastManager(root, p)
 
         root.title(branding.APP_NAME)
         root.configure(bg=p["bg"])
@@ -383,13 +483,15 @@ class HubScreen:
 
         s_ = self.session
         self.btn_logout = None
+        self.license_item = None
         if s_ is not None:
             days = s_.days_left()
             lic = ("бессрочная лицензия" if days is None and s_.license_active
                    else f"лицензия: осталось {days} дн." if s_.license_active else "лицензия не активна")
             chip = f"{s_.username}  ·  {lic}" + ("  ·  без сети" if s_.offline else "")
-            cv.create_text(self.W - int(150 * s), int(50 * s), text=chip,
-                           anchor="e", fill=p["text_dim"], font=font(10), tags="hub")
+            self.license_item = cv.create_text(
+                self.W - int(150 * s), int(50 * s), text=chip,
+                anchor="e", fill=p["text_dim"], font=font(10), tags="hub")
             self.btn_logout = tk.Button(
                 self.frame, text="Выйти", command=self._logout, bd=0, relief="flat",
                 cursor="hand2", bg=p["surface_alt"], fg=p["text"],
@@ -404,12 +506,60 @@ class HubScreen:
         cv.create_text(self.W // 2, int(182 * s), text="Выберите приложение",
                        fill=p["text_dim"], font=font(11), tags="hub")
         from ..version import __version__
-        cv.create_text(self.W // 2, self.H - int(22 * s),
-                       text=f"версия {__version__}", fill=p["text_faint"],
-                       font=font(9), tags="hub")
+        self.version_item = cv.create_text(
+            self.W // 2, self.H - int(22 * s),
+            text=f"версия {__version__}", fill=p["text_faint"],
+            font=font(9), tags="hub")
 
+        self._build_actions()
         self._build_cards()
         self.root.bind("<Escape>", lambda e: self._escape())
+
+    def _service_entries(self):
+        """Состав ряда иконок: (ключ, иконка, неон, подпись тултипа).
+
+        «Админка» добавляется только администратору — как и в рельсе редактора.
+        """
+        entries = [
+            ("theme", "theme", "orange", "Тема\nТёмная / светлая"),
+            ("settings", "settings", "violet",
+             "Настройки\nТема, анимации, обновления"),
+            ("about", "info", "cyan",
+             "О программе\nВерсия, горячие клавиши, что нового"),
+            ("update", "update", "lime",
+             "Обновление\nПроверить и установить новую версию"),
+        ]
+        s_ = self.session
+        is_admin = getattr(s_, "is_admin", False) or getattr(s_, "role", "") == "admin"
+        if is_admin:
+            entries.insert(0, ("admin", "shield", "red",
+                               "Админка\nПользователи, ключи, логи, сервер"))
+        return entries
+
+    def _build_actions(self):
+        """Ряд служебных иконок в нижней строке, справа от «версия …».
+
+        Координаты считаются от фактического размера окна (W x H) и масштаба,
+        поэтому при 100/150 % ряд остаётся в резервной строке FOOTER_H и не
+        пересекается ни с карточками, ни с «Выйти»/лицензией в шапке.
+        """
+        self.action_buttons = {}
+        entries = self._service_entries()
+        s = self.s
+        size = max(24, int(round(ACTION_SIZE * s)))
+        gap = max(4, int(round(ACTION_GAP * s)))
+        margin = max(8, int(round(ACTION_MARGIN * s)))
+        total = len(entries) * size + (len(entries) - 1) * gap
+        y = self.H - int(round(FOOTER_H / 2 * s))
+        x = self.W - margin - total + size // 2
+        for key, kind, hue, tooltip in entries:
+            btn = _ServiceButton(
+                self.frame, self.p, kind, size, icons.NEON[hue],
+                command=lambda k=key: self._service_action(k),
+                tooltip=tooltip)
+            self.cv.create_window(x, y, window=btn, tags="hub_actions")
+            self.action_buttons[key] = btn
+            x += size + gap
 
     def _build_cards(self):
         """Раскладывает карточки сеткой: 1–2 в ряд, 3–6 — в два ряда."""
@@ -432,7 +582,53 @@ class HubScreen:
                 lambda m=m: self._open(m), index=i))
 
     # ---------------------------------------------------------------- переходы
+    def _service_action(self, name):
+        """Нажатие служебной иконки.
+
+        Меню намеренно не открывает окна редактора само: для настроек,
+        «О программе», админки и обновления оно возвращает действие наружу
+        (``("action", name)``), а app.py выполняет его теми же функциями, что и
+        редактор. Исключение — «Тема»: её можно переключить прямо здесь.
+        """
+        if self._closed or self._busy:
+            return
+        if name == "theme":
+            self._toggle_theme()
+            return
+
+        self.action = name
+        self.result = ("action", name)
+        self._busy = True
+        self._track("hub_action", name=name)
+        # окно меню пока не разрушаем: диалог откроется поверх него, а
+        # app.py закроет меню после возврата из диалога
+        self._done.set(True)
+
+    def _toggle_theme(self):
+        """Переключает тему редактора и сохраняет выбор в конфиг.
+
+        Само меню всегда тёмное (как экран входа), поэтому здесь только
+        сохраняем настройку и подтверждаем её тостом — палитра применится при
+        открытии редактора.
+        """
+        try:
+            config = Config()
+            config["theme"] = "light" if config["theme"] == "dark" else "dark"
+            config.save()
+        except Exception as exc:
+            print(f"[hub] не удалось переключить тему: {exc!r}")
+            return
+        level = "светлая" if config["theme"] == "light" else "тёмная"
+        self.action = "theme"          # для единообразия с остальными действиями
+        self._track("theme_toggle", theme=config["theme"])
+        try:
+            self.toasts.show(f"Тема редактора: {level}", kind="info")
+        except Exception:
+            pass
+
     def _open(self, module):
+        if self._busy:
+            return
         self._track("module_open", id=module.id)
         if module.id == "word":
             self._show_word()
@@ -510,10 +706,14 @@ class HubScreen:
     _back_from_panel = _back_from_word
 
     def _escape(self):
+        if self._busy:
+            return
         if self._panel is not None and not self._panel._running:
             self._back_from_word()
 
     def _logout(self):
+        if self._busy:
+            return
         gate.logout(self.session)
         self.result = "logout"
         self._finish()
@@ -523,7 +723,14 @@ class HubScreen:
         self._finish()
 
     def _finish(self):
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
         self._closed = True
+        try:
+            self.toasts.clear()
+        except Exception:
+            pass
         self.backdrop.stop()
         try:
             self._cancel_titlebar()            # снять отложенные вызовы DWM

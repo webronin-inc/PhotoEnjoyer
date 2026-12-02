@@ -1,9 +1,10 @@
 """Всплывающее меню: пункты, клавиатура, закрытие, отключённые пункты."""
+import time
 import tkinter as tk
 
 import pytest
 
-from photogrid import popup
+from photogrid import anim, popup
 
 P = {"surface": "#18181f", "surface_hi": "#262633", "border": "#333344",
      "border_soft": "#2a2a38", "text": "#eeeeee", "text_dim": "#aaaaaa",
@@ -25,6 +26,13 @@ def pump(root, n=15):
     for _ in range(n):
         root.update()
         root.after(10)
+
+
+def pump_time(root, sec=0.3):
+    end = time.time() + sec
+    while time.time() < end:
+        root.update()
+        time.sleep(0.005)
 
 
 def test_click_runs_command_and_closes(root):
@@ -73,6 +81,17 @@ def test_second_menu_closes_first_and_escape_closes(root):
     b.top.event_generate("<Escape>")
     pump(root)
     assert b._closed
+
+
+def test_menu_fades_in_and_closes_smoothly(root):
+    anim.set_level("full")
+    m = popup.show(root, P, [{"label": "A"}, {"label": "B"}], 40, 40)
+    pump_time(root, 0.35)
+    assert float(m.top.attributes("-alpha")) > 0.99
+    m.close(animate=True)                 # как по клику вне меню / Escape
+    assert m._closed
+    pump_time(root, 0.35)
+    assert not m.top.winfo_exists()
 
 
 def test_stays_on_screen(root):

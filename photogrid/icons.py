@@ -566,85 +566,239 @@ def neon_sheet(size=44, cols=8, glow=1.0, bg="#10101a"):
 
 
 # ==============================================================
-#  Логотип приложения: объёмная неоновая плитка с буквой
+#  Логотип Eco Buro System: неоновая «E» с листом
+# ==============================================================
+#  Марка — монограмма «E», у которой средняя перекладина превращается в лист
+#  (эко-акцент). Рисуется геометрией, а не шрифтом: одинаково на любой системе
+#  и остаётся читаемой в 16×16. Палитра — photogrid/branding.py.
 # ==============================================================
 def _vgrad(size, top, bottom):
+    """Вертикальный градиент размером size×size."""
     g = Image.new("RGB", (1, size))
     for y in range(size):
         g.putpixel((0, y), _mix(top, bottom, y / max(1, size - 1)))
     return g.resize((size, size))
 
 
-def logo_pil(size=256, accent="#7c6cff", letter="P", glow=1.0):
-    """Квадратный логотип с запасом под свечение (размер плитки = size)."""
-    from .caption_render import load_font
-    pad = int(size * 0.16)
-    total = size + 2 * pad
-    S = 2                                           # суперсэмплинг
-    T, tile = total * S, size * S
-    base = _hex_to_rgb(accent)
-    r = int(tile * 0.27)
-    off = pad * S
+def _hgrad(size, left, right):
+    """Горизонтальный градиент размером size×size."""
+    g = Image.new("RGB", (size, 1))
+    for x in range(size):
+        g.putpixel((x, 0), _mix(left, right, x / max(1, size - 1)))
+    return g.resize((size, size))
 
-    plate = Image.new("L", (T, T), 0)
-    ImageDraw.Draw(plate).rounded_rectangle(
-        (off, off, off + tile - 1, off + tile - 1), radius=r, fill=255)
 
-    out = Image.new("RGBA", (T, T), base + (0,))
-    # свечение вокруг плитки
-    halo = plate.filter(ImageFilter.GaussianBlur(tile * 0.07)).point(
-        lambda v: int(v * 0.75 * min(1.4, glow)))
-    layer = Image.new("RGBA", (T, T), base + (0,)); layer.putalpha(halo)
-    out = Image.alpha_composite(out, layer)
+def _brand_masks(T, off, tile, compact=False):
+    """Маски марки: (вся монограмма, только лист).
 
-    # «толщина» плитки: тёмная копия, сдвинутая вниз
-    thick = max(2, int(tile * 0.035))
-    for i in range(thick, 0, -1):
-        sh = ImageChops.offset(plate, 0, i)
-        lay = Image.new("RGBA", (T, T), _mix(base, (6, 4, 20), 0.6) + (0,))
-        lay.putalpha(sh)
+    T — сторона холста, off — смещение плитки, tile — сторона плитки
+    (у логотипа вокруг плитки есть поле под свечение).
+    """
+    body = Image.new("L", (T, T), 0)
+    leaf = Image.new("L", (T, T), 0)
+    d = ImageDraw.Draw(body)
+    if compact:                       # 16–24 px: толще штрих, крупнее знак
+        x0, x1 = 0.215, 0.720
+        y0, y1 = 0.220, 0.780
+        w = 0.128
+        tip_x, tip_dy = 0.790, 0.020
+        bottom = 0.80
+    else:
+        x0, x1 = 0.235, 0.735
+        y0, y1 = 0.235, 0.765
+        w = 0.112
+        tip_x, tip_dy = 0.805, 0.030
+        bottom = 0.78
+    X0, X1 = off + x0 * tile, off + x1 * tile
+    Y0, Y1 = off + y0 * tile, off + y1 * tile
+    W = w * tile
+    r = max(1, int(round(W * 0.32)))
+    # стойка и верхняя/нижняя перекладины
+    d.rounded_rectangle((X0, Y0, X1, Y0 + W), radius=r, fill=255)
+    d.rounded_rectangle((X0, Y1 - W, X0 + bottom * (X1 - X0), Y1), radius=r, fill=255)
+    d.rounded_rectangle((X0, Y0, X0 + W, Y1), radius=r, fill=255)
+    # лист вместо средней перекладины: узкое основание, острый кончик
+    cy = off + 0.5 * tile
+    base = (X0 + W * 0.10, cy + 0.012 * tile)
+    tip = (off + tip_x * tile, cy - tip_dy * tile)
+    top = _quad(base, (off + 0.500 * tile, cy - 0.118 * tile), tip, 40)
+    bot = _quad(tip, (off + 0.548 * tile, cy + 0.112 * tile), base, 40)
+    pts = top + bot[1:]
+    d.polygon(pts, fill=255)
+    ImageDraw.Draw(leaf).polygon(pts, fill=255)
+    return body, leaf
+
+
+def _draw_brand_mark(out, T, off, tile, glow=1.0, compact=False):
+    """Дорисовывает неоновую марку на готовую плитку (RGBA, T×T)."""
+    from . import branding
+    mint = _hex_to_rgb(branding.BRAND_ACCENT)
+    hi = _hex_to_rgb(branding.BRAND_ACCENT_HI)
+    deep = _hex_to_rgb(branding.BRAND_ACCENT_LO)
+    lime = _hex_to_rgb(branding.BRAND_LIME)
+    body, leaf = _brand_masks(T, off, tile, compact)
+    if compact:                       # в 16 px свечение только съедает контраст
+        glow = min(glow, 0.55)
+
+    # мягкое свечение вокруг марки
+    if glow > 0.05:
+        blur = body.filter(ImageFilter.GaussianBlur(tile * 0.038))
+        halo = Image.new("RGBA", (T, T), mint + (0,))
+        halo.putalpha(blur.point(lambda v: int(v * 0.40 * min(1.35, glow))))
+        out = Image.alpha_composite(out, halo)
+
+    # объём: тёмные сдвинутые копии вниз-вправо
+    depth = max(1, int(round(tile * 0.020)))
+    dark = _mix(deep, (0, 12, 10), 0.45)
+    for i in range(depth, 0, -1):
+        lay = Image.new("RGBA", (T, T), dark + (0,))
+        lay.putalpha(ImageChops.offset(body, int(round(i * 0.35)), i))
         out = Image.alpha_composite(out, lay)
 
-    # лицо плитки: диагональ-подобный вертикальный градиент
-    face = _vgrad(T, _mix(base, (255, 255, 255), 0.30),
-                  _mix(base, (10, 6, 40), 0.40)).convert("RGBA")
+    # грань монограммы: светлая сверху, насыщенная снизу
+    face = _vgrad(T, hi, _mix(mint, deep, 0.32)).convert("RGBA")
+    face.putalpha(body)
+    out = Image.alpha_composite(out, face)
+
+    # лист: от светлой мяты у основания к лайму на кончике
+    leaf_face = _hgrad(T, _mix(hi, (255, 255, 255), 0.20), lime).convert("RGBA")
+    leaf_face.putalpha(leaf)
+    out = Image.alpha_composite(out, leaf_face)
+
+    # прожилка листа — светлая, без «рыбьих костей»
+    if not compact and T >= 48:
+        d = ImageDraw.Draw(out)
+        cy = off + 0.5 * tile
+        x_from = off + 0.235 * tile + 0.112 * tile
+        x_to = off + 0.805 * tile - 0.018 * tile
+        y_from, y_to = cy + 0.010 * tile, cy - 0.028 * tile
+        d.line((x_from, y_from, x_to, y_to), fill=(235, 255, 246, 120),
+               width=max(1, int(tile * 0.0086)))
+    return out
+
+
+def _brand_mark_png(size, pad=0, art_name="brand_mark.png"):
+    """Готовая марка из PNG-арта (киберпанк-щит), если файл есть.
+
+    Иконка приложения и логотип в интерфейсе должны совпадать, поэтому вместо
+    повторной отрисовки берём один и тот же арт. ``pad`` добавляет прозрачное
+    поле под ореол (как у LogoMark).
+    """
+    from pathlib import Path
+    path = Path(__file__).with_name(art_name)
+    if not path.exists():
+        return None
+    try:
+        art = Image.open(path).convert("RGBA")
+    except Exception:
+        return None
+    side = max(1, int(size))
+    if pad:
+        canvas = Image.new("RGBA", (side + 2 * int(pad), side + 2 * int(pad)), (0, 0, 0, 0))
+        canvas.paste(art.resize((side, side), Image.LANCZOS), (int(pad), int(pad)))
+        return canvas
+    return art.resize((side, side), Image.LANCZOS)
+
+
+def _brand_render(size, accent=None, glow=1.0, pad=0, bleed=False):
+    """Общая отрисовка плитки: логотип (pad>0) или иконка (bleed)."""
+    from . import branding
+    if accent is None:
+        accent = branding.BRAND_ACCENT
+    size = int(size)
+    compact = size <= 24
+    total = size + 2 * int(pad)
+    S = 4 if size <= 128 else 3
+    T = total * S
+    off = int(pad) * S
+    tile = size * S
+    a = _hex_to_rgb(accent)
+    mint = _hex_to_rgb(branding.BRAND_ACCENT)
+    ink_top = _hex_to_rgb(branding.BRAND_INK_TOP)
+    ink_bot = _hex_to_rgb(branding.BRAND_INK_DEEP)
+
+    if bleed:                          # у иконки небольшой запас, чтобы не срезать скругления
+        margin = max(1, int(round(tile * 0.022)))
+        off += margin
+        tile -= 2 * margin
+
+    out = Image.new("RGBA", (T, T), (0, 0, 0, 0))
+    plate = Image.new("L", (T, T), 0)
+    ImageDraw.Draw(plate).rounded_rectangle(
+        (off, off, off + tile - 1, off + tile - 1),
+        radius=tile * (0.235 if bleed else 0.265), fill=255)
+
+    # внешнее неоновое свечение плитки (только у логотипа на экране)
+    if glow > 0.05 and not bleed:
+        halo = plate.filter(ImageFilter.GaussianBlur(tile * 0.045)).point(
+            lambda v: int(v * 0.48 * min(1.35, glow)))
+        lay = Image.new("RGBA", (T, T), a + (0,))
+        lay.putalpha(halo)
+        out = Image.alpha_composite(out, lay)
+
+    # «толщина» плитки
+    thick = max(1, int(round(tile * 0.023)))
+    for i in range(thick, 0, -1):
+        lay = Image.new("RGBA", (T, T), _mix(a, (4, 6, 12), 0.72) + (0,))
+        lay.putalpha(ImageChops.offset(plate, 0, i))
+        out = Image.alpha_composite(out, lay)
+
+    # тёмное лицо плитки
+    face = _vgrad(T, ink_top, ink_bot).convert("RGBA")
     face.putalpha(plate)
     out = Image.alpha_composite(out, face)
+
+    # лёгкая мятная подсветка снизу-слева
+    rad = Image.radial_gradient("L").resize((T, T)).point(lambda v: 255 - v)
+    wash = Image.new("RGBA", (T, T), mint + (0,))
+    wash.putalpha(ImageChops.multiply(rad, plate).point(lambda v: int(v * 0.10)))
+    out = Image.alpha_composite(out, wash)
 
     # верхний глянец
     gloss = Image.new("L", (T, T), 0)
     ImageDraw.Draw(gloss).ellipse(
-        (off - tile * 0.2, off - tile * 0.78, off + tile * 1.2, off + tile * 0.52),
-        fill=255)
-    gloss = ImageChops.multiply(gloss.filter(ImageFilter.GaussianBlur(tile * 0.01)), plate)
+        (off - tile * 0.18, off - tile * 0.75,
+         off + tile * 1.18, off + tile * 0.46), fill=255)
+    gloss = ImageChops.multiply(
+        gloss.filter(ImageFilter.GaussianBlur(tile * 0.008)), plate)
     gl = Image.new("RGBA", (T, T), (255, 255, 255, 0))
-    gl.putalpha(gloss.point(lambda v: int(v * 0.20)))
+    gl.putalpha(gloss.point(lambda v: int(v * 0.11)))
     out = Image.alpha_composite(out, gl)
 
-    # фаска: светлая кромка сверху, тёмная снизу
-    inner = plate.filter(ImageFilter.MinFilter(max(3, int(tile * 0.02) | 1)))
+    # рамка-градиент: сверху акцент темы, снизу фирменная мята
+    inner = plate.filter(ImageFilter.MinFilter(max(3, int(tile * 0.012) | 1)))
     rim = ImageChops.subtract(plate, inner)
-    up = ImageChops.multiply(rim, ImageChops.subtract(plate, ImageChops.offset(plate, 0, max(2, S * 2))))
-    rl = Image.new("RGBA", (T, T), (255, 255, 255, 0)); rl.putalpha(up.point(lambda v: int(v * 0.8)))
-    out = Image.alpha_composite(out, rl)
+    rim_grad = _vgrad(T, _mix(a, (255, 255, 255), 0.22), mint).convert("RGBA")
+    rim_grad.putalpha(rim.point(lambda v: int(v * 0.95)))
+    out = Image.alpha_composite(out, rim_grad)
 
-    # буква: белая «трубка» с неоном и объёмом
-    font = load_font(int(tile * 0.62), "Segoe UI", bold=True)
-    gm = Image.new("L", (T, T), 0)
-    gd = ImageDraw.Draw(gm)
-    bb = gd.textbbox((0, 0), letter, font=font)
-    gw, gh = bb[2] - bb[0], bb[3] - bb[1]
-    gd.text((off + (tile - gw) / 2 - bb[0], off + (tile - gh) / 2 - bb[1] - tile * 0.01),
-            letter, font=font, fill=255)
-    # тень под буквой
-    shadow = ImageChops.offset(gm, 0, int(tile * 0.03)).filter(ImageFilter.GaussianBlur(tile * 0.02))
-    sl = Image.new("RGBA", (T, T), (8, 4, 40, 0)); sl.putalpha(shadow.point(lambda v: int(v * 0.55)))
-    out = Image.alpha_composite(out, sl)
-    for i in range(max(1, int(tile * 0.02)), 0, -1):
-        lay = Image.new("RGBA", (T, T), _mix(base, (0, 0, 30), 0.55) + (0,))
-        lay.putalpha(ImageChops.offset(gm, 0, i))
-        out = Image.alpha_composite(out, lay)
-    gface = _vgrad(T, (255, 255, 255), _mix((255, 255, 255), base, 0.35)).convert("RGBA")
-    gface.putalpha(gm)
-    out = Image.alpha_composite(out, gface)
+    out = _draw_brand_mark(out, T, off, tile, glow=glow, compact=compact)
     return out.resize((total, total), Image.LANCZOS)
+
+
+def logo_pil(size=256, accent=None, letter="E", glow=1.0):
+    """Квадратный логотип Eco Buro System с запасом под свечение.
+
+    ``size`` — сторона плитки; вокруг добавляется поле под ореол.
+    ``accent`` — акцент темы для ореола и верхней кромки (по умолчанию мята).
+    ``letter`` — оставлен для совместимости со старыми вызовами (раньше здесь
+    была буква): марка всегда рисуется как «E» с листом и не падает.
+    """
+    del letter                          # совместимость API, визуально — новая марка
+    pad = int(int(size) * 0.16)         # как в LogoMark: поле под свечение
+    art = _brand_mark_png(size, pad, "brand_logo.png")
+    if art is not None:
+        return art
+    return _brand_render(size, accent=accent, glow=glow, pad=pad, bleed=False)
+
+
+def app_icon_pil(size=256, accent=None, glow=1.0):
+    """Иконка приложения (полнокровная плитка без ореола) для .ico/.exe.
+
+    В отличие от ``logo_pil`` не добавляет прозрачное поле: иконка занимает
+    почти весь кадр, как принято у иконок Windows.
+    """
+    art = _brand_mark_png(size)
+    if art is not None:
+        return art
+    return _brand_render(size, accent=accent, glow=glow, pad=0, bleed=True)

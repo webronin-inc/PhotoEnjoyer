@@ -6,12 +6,18 @@ Tkinter рисует только клиентскую область, а нат
 режим через DWM: атрибут ``DWMWA_USE_IMMERSIVE_DARK_MODE``. В Windows 10 1809+
 он называется 20, в более старых сборках — 19, поэтому пробуем оба.
 
+Для диалогов и прочих Toplevel есть :func:`apply_dark_titlebar_to_toplevels`:
+она один раз вешает перехватчик ``<Map>`` на интерпретатор Tk, и каждое новое
+окно получает тёмный титул автоматически. Это важно, потому что окна настроек,
+«О программе», админки и подтверждений создаются позже и в разных модулях.
+
 Здесь же живёт :func:`enable_dpi_awareness`: без неё при масштабе Windows
 125–150 % система растягивает готовый кадр окна битмапом (мыло и несовпадение
 координат с мышью). Функцию нужно вызывать ДО создания Tk-корня.
 
-Модуль намеренно не импортирует tkinter: его можно вызывать из точки входа
-до загрузки GUI. На не-Windows все функции тихо ничего не делают.
+Модуль намеренно не импортирует tkinter на верхнем уровне: его можно вызывать
+из точки входа до загрузки GUI. tkinter подтягивается локально только внутри
+перехватчика Toplevel. На не-Windows все функции тихо ничего не делают.
 """
 import ctypes
 import sys
@@ -106,24 +112,28 @@ def _window_handle(root):
     """HWND окна, у которого есть системный заголовок.
 
     У Tk на Windows ``winfo_id()`` может вернуть вложенное окно клиентской
-    области, а заголовок рисует родительская обёртка. Поэтому поднимаемся по
-    цепочке родителей до окна со стилем WS_CAPTION.
+    области, а заголовок рисует родительская обёртка. Поднимаемся по цепочке
+    родителей, но останавливаемся на ПЕРВОМ окне со стилем WS_CAPTION.
+
+    Раньше здесь запоминался самый верхний предок с заголовком: для диалога
+    это оказывался HWND главного окна, и тёмный титул ставился корню, а сам
+    диалог оставался со светлой полосой. Поэтому идём снизу вверх и выходим
+    сразу, как только нашли ближайшую «рамку» нужного окна.
     """
     user32 = ctypes.windll.user32
     hwnd = int(root.winfo_id())
-    best = hwnd
     for _ in range(8):
         try:
             style = user32.GetWindowLongW(hwnd, GWL_STYLE)
         except Exception:
             break
-        if style & WS_CAPTION:
-            best = hwnd
+        if (style & WS_CAPTION) == WS_CAPTION:
+            return hwnd
         parent = user32.GetParent(hwnd)
         if not parent or parent == hwnd:
             break
         hwnd = parent
-    return best
+    return int(root.winfo_id())
 
 
 def _dwm_set(hwnd, attribute, value):
@@ -191,6 +201,106 @@ def schedule_dark_titlebar(widget, dark=True, caption_color=None, text_color=Non
             pending.append(widget.after(int(delay), again))
     except Exception:
         pass
+    return cancel
+
+
+def _walk_toplevels(widget, tk):
+    """Все Toplevel внутри widget (Toplevel может быть дочерним любому виджету)."""
+    try:
+        children = widget.winfo_children()
+    except Exception:
+        return
+    for child in children:
+        try:
+            if isinstance(child, tk.Toplevel):
+                yield child
+        except Exception:
+            continue
+        yield from _walk_toplevels(child, tk)
+
+
+def apply_dark_titlebar_to_toplevels(root, dark=True, caption_color=None,
+                                     text_color=None, border_color=None):
+    """Автоматически красит заголовки всех Toplevel приложения.
+
+    Вызывается один раз после создания Tk-корня. Перехватывает ``<Map>`` на
+    уровне интерпретатора: когда любое окно впервые показывается, ему сразу
+    ставится тёмный титул DWM — включая диалоги настроек, «О программе»,
+    админку и подтверждения, которые создаются позже.
+
+    Фильтры:
+
+    * только настоящие ``tk.Toplevel`` (не корень и не дочерние виджеты);
+    * окна с ``overrideredirect`` (тултипы, всплывающие меню) пропускаются —
+      у них нет системной полосы заголовка;
+    * каждое окно обрабатывается один раз, чтобы не копить отложенные вызовы.
+
+    Повторный вызов не вешает второй перехватчик, а обновляет цвета для окон,
+    которые появятся позже (например, после смены темы в редакторе).
+
+    Возвращает функцию отключения перехватчика. На не-Windows и при любой
+    ошибке тихо ничего не делает — приложение продолжает работать.
+    """
+    if not _is_windows():
+        return lambda: None
+    try:
+        import tkinter as tk
+    except Exception:
+        return lambda: None
+
+    options = dict(dark=dark, caption_color=caption_color,
+                   text_color=text_color, border_color=border_color)
+
+    state = getattr(root, "_pe_titlebar_hook", None)
+    if state is not None:
+        state["options"].update(options)
+        return state["cancel"]
+
+    state = {"options": options, "active": True, "seen": set(),
+             "cancel": lambda: None}
+    root._pe_titlebar_hook = state
+
+    def style(widget):
+        try:
+            if not widget.winfo_exists() or widget is root:
+                return
+            if widget.winfo_toplevel() is not widget:
+                return
+            if widget.wm_overrideredirect():
+                return
+        except Exception:
+            return
+        key = str(widget)
+        if key in state["seen"]:
+            return
+        state["seen"].add(key)
+        try:
+            schedule_dark_titlebar(widget, **state["options"])
+        except Exception:
+            pass
+
+    def on_map(event):
+        if not state["active"]:
+            return
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, tk.Toplevel):
+            style(widget)
+
+    def cancel():
+        # Снять привязку точечно нельзя: bind_all/unbind_all работают со всем
+        # тегом «all». Поэтому просто выключаем обработчик — он ничего не делает.
+        state["active"] = False
+
+    state["cancel"] = cancel
+
+    try:
+        root.bind_all("<Map>", on_map, add="+")
+    except Exception:
+        return cancel
+
+    # окна, которые уже успели создаться до установки перехватчика
+    for widget in _walk_toplevels(root, tk):
+        style(widget)
     return cancel
 
 

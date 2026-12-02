@@ -64,8 +64,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # имя установщика задаётся макросами Inno (AppExeName), поэтому не
+          # хардкодим бренд: подходит любой *-Setup-<версия>.exe из installer/
           files: |
-            installer/PhotoEnjoyer-Setup-*.exe
+            installer/*-Setup-*.exe
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,7 +80,6 @@ jobs:
           tag = os.environ['GITHUB_REF_NAME']
           ver = tag.lstrip('v')
           repo = os.environ['GITHUB_REPOSITORY']
-          url = f'https://github.com/{repo}/releases/download/{tag}/PhotoEnjoyer-Setup-{ver}.exe'
 
           # notes из CHANGELOG.md
           notes = 'Обновление'
@@ -97,15 +98,18 @@ jobs:
           # sha256 установщика — приложение сверяет его перед запуском
           # (манифест подписан, значит хеш защищён подписью)
           import hashlib
-          setup = Path(f'installer/PhotoEnjoyer-Setup-{ver}.exe')
-          if not setup.exists():
-              raise SystemExit(f'Не найден установщик {setup}')
+          setups = sorted(Path('installer').glob(f'*-Setup-{ver}.exe'))
+          if not setups:
+              raise SystemExit(f'Не найден установщик installer/*-Setup-{ver}.exe')
+          setup = setups[0]
+          url = (f'https://github.com/{repo}/releases/download/{tag}/{setup.name}')
           data['sha256'] = hashlib.sha256(setup.read_bytes()).hexdigest()
           data['download_url'] = url
           data['release_date'] = __import__('datetime').date.today().isoformat()
           data['notes'] = notes
           Path('manifest.json').write_text(
               json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('manifest:', data['version'], url)
           "
 
       - name: Sign manifest

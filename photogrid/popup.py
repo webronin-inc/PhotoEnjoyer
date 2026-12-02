@@ -62,7 +62,7 @@ class PopupMenu:
         for fr, *_ in self._rows:
             fr.pack_configure(fill=tk.X)
 
-        top.bind("<Escape>", lambda e: self.close())
+        top.bind("<Escape>", lambda e: self.close(animate=True))
         top.bind("<Up>", lambda e: self._move(-1))
         top.bind("<Down>", lambda e: self._move(1))
         top.bind("<Return>", lambda e: self._activate(self._index))
@@ -114,7 +114,8 @@ class PopupMenu:
             sc.pack(side=tk.RIGHT, padx=(24, 10))
             widgets.append(sc)
 
-        state = {"hv": 0.0}
+        state = {"hv": 0.0, "fg": fg, "label": tl,
+                 "enabled": enabled, "danger": danger}
         row = (fr, widgets, it, state)
         self._rows.append(row)
         i = len(self._rows) - 1
@@ -126,7 +127,8 @@ class PopupMenu:
 
     def _paint(self, i):
         fr, widgets, it, st = self._rows[i]
-        col = _blend_hex(self.p["surface_hi"], self.p["surface"], st["hv"])
+        hv = max(0.0, min(1.0, st["hv"]))
+        col = _blend_hex(self.p["surface_hi"], self.p["surface"], hv)
         try:
             fr.configure(bg=col)
             for w in widgets:
@@ -134,6 +136,15 @@ class PopupMenu:
             for ch in fr.winfo_children():
                 if isinstance(ch, tk.Frame):
                     ch.configure(bg=col)
+            # текст плавно «вспыхивает» вместе с подложкой (без мгновенной заливки)
+            label = st.get("label")
+            if label is not None:
+                if st.get("danger"):
+                    label.configure(fg=self.p["danger"])
+                elif st.get("enabled", True):
+                    label.configure(
+                        fg=_blend_hex(self.p["text"], self.p["text_dim"],
+                                      0.35 * (1.0 - hv)))
         except tk.TclError:
             pass
 
@@ -156,7 +167,8 @@ class PopupMenu:
             if not self._closed:
                 self._paint(i)
 
-        anim.get(self.root).animate(110, upd, key=(id(self), i))
+        anim.get(self.root).animate(120, upd, key=(id(self), "row", i),
+                                    easing=anim.ease_out_cubic)
 
     def _enabled_indexes(self):
         return [i for i, r in enumerate(self._rows) if r[2].get("enabled", True)]
@@ -186,31 +198,45 @@ class PopupMenu:
     def _show_animated(self):
         w, h, x, y = self._geom
         top = self.top
+        if not anim.is_enabled():
+            top.deiconify()
+            top.lift()
+            try:
+                top.focus_force()
+            except tk.TclError:
+                pass
+            return
+
+        # прозрачность ставим ДО deiconify — иначе первый кадр мигает
+        try:
+            top.attributes("-alpha", 0.0)
+        except tk.TclError:
+            top.deiconify()
+            top.lift()
+            return
+        top.geometry(f"{w}x{h}+{x}+{y + 6}")
         top.deiconify()
         top.lift()
         try:
             top.focus_force()
         except tk.TclError:
             pass
-        if not anim.is_enabled():
-            return
 
         def upd(t):
             if self._closed:
                 return
             try:
                 top.attributes("-alpha", t)
-                top.geometry(f"{w}x{h}+{x}+{int(y - 8 * (1 - t))}")
+                top.geometry(f"{w}x{h}+{x}+{int(y + 6 * (1 - t))}")
             except tk.TclError:
                 pass
 
-        try:
-            top.attributes("-alpha", 0.0)
-        except tk.TclError:
-            return
+        def done():
+            if not self._closed:
+                upd(1.0)
+
         anim.get(self.root).animate(150, upd, easing=anim.ease_out_cubic,
-                                    on_done=lambda: upd(1.0),
-                                    key=(id(self), "show"))
+                                    on_done=done, key=(id(self), "show"))
 
     def _arm(self):
         if self._closed:
@@ -226,9 +252,9 @@ class PopupMenu:
             return
         try:
             if self.top.focus_get() is None:
-                self.close()
+                self.close(animate=True)
         except (tk.TclError, KeyError):
-            self.close()
+            self.close(animate=True)
 
     def _outside(self, event):
         try:
@@ -237,13 +263,18 @@ class PopupMenu:
                 return
         except Exception:
             pass
-        self.close()
+        self.close(animate=True)
 
-    def close(self):
+    def close(self, animate=False):
+        """Закрывает меню. animate=True — короткое растворение (120 мс).
+
+        Программное закрытие (открытие другого меню, выбор пункта) остаётся
+        мгновенным: так команда и тесты не зависят от таймингов."""
         global _current
         if self._closed:
             return
         self._closed = True
+        self._closing = True
         if _current is self:
             _current = None
         for seq, fid in self._binds:
@@ -252,11 +283,36 @@ class PopupMenu:
             except Exception:
                 pass
         self._binds = []
+        a = anim.get(self.root)
+        a.cancel((id(self), "show"))
+        for i in range(len(self._rows)):
+            a.cancel((id(self), "row", i))
+
+        if not animate or not anim.is_enabled():
+            self._destroy()
+            return
+
+        w, h, x, y = self._geom
+
+        def upd(p):
+            try:
+                self.top.attributes("-alpha", 1.0 - p)
+                self.top.geometry(f"{w}x{h}+{x}+{int(y + 4 * p)}")
+            except tk.TclError:
+                pass
+
+        a.animate(120, upd, on_done=self._destroy, key=(id(self), "hide"),
+                  easing=anim.ease_in_cubic, target=self.top)
+
+    def _destroy(self):
         try:
             self.top.destroy()
         except tk.TclError:
             pass
 
     def _on_destroy(self, event):
+        global _current
         if event.widget is self.top:
             self._closed = True
+            if _current is self:
+                _current = None

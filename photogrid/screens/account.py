@@ -273,12 +273,12 @@ def build_account_view(parent, app):
                 app.set_status("Не удалось сохранить настройку — нет связи")
         var.trace_add("write", changed)
         tk.Label(prv, text="Вход, запуск/выход и ошибки отправляются всегда — они нужны для "
-                           "работы лицензии. Содержимое фото не собирается никогда.",
+                           "работы лицензии. Содержимое фотографий на сервер не передаётся.",
                  bg=p["surface"], fg=p["text_faint"], font=("Segoe UI", 8), wraplength=320,
                  justify="left").pack(anchor="w", pady=(8, 10))
         row2 = tk.Frame(prv, bg=p["surface"])
         row2.pack(anchor="w")
-        _link_btn(row2, p, "Что собирается", lambda: dialogs.show_text(
+        _link_btn(row2, p, "Политика конфиденциальности", lambda: dialogs.show_text(
             app, legal.PRIVACY_TITLE, legal.PRIVACY_TEXT)).pack(side=tk.LEFT)
         _link_btn(row2, p, "Удалить аккаунт", delete_account, danger=True).pack(side=tk.LEFT, padx=(8, 0))
 

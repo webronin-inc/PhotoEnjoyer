@@ -51,6 +51,16 @@ else:
 # ---- дополнительные ресурсы ----
 extra_datas = []
 
+# Фирменная марка (логотип в интерфейсе) и иконка приложения: без них icons.py
+# рисует запасной вариант, поэтому вшиваем оба PNG.
+for _name in ("brand_mark.png", "brand_logo.png"):
+    _p = HERE / "photogrid" / _name
+    if _p.exists():
+        extra_datas.append((str(_p), "photogrid"))
+        print(f"[spec] ✓ {_name} вшит")
+    else:
+        print(f"[spec] ⚠ нет {_name}: {_p}")
+
 # Публичный ключ Ed25519
 key_path = HERE / "photogrid" / "public_key.pem"
 if key_path.exists():

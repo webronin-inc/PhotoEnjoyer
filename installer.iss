@@ -1,87 +1,203 @@
-; installer.iss — конфиг Inno Setup
+; ═══════════════════════════════════════════════════════════════════
+;  Eco Buro System — установщик (Inno Setup 6)
+;
+;  Макросы передаёт build.py:
+;    AppVersion, AppName, AppPublisher, AppExeName, AppIcon, AppUrl
+;
+;  Арт мастера пересобирается скриптом:
+;    python tools/make_installer_art.py  →  installer/assets/*.png
+;
+;  ВАЖНО: AppId — ключ обновления. Суффикс -PhotoEnjoyer сохранён
+;  намеренно: именно с ним ставились версии 0.x, поэтому 1.0.0.0
+;  встаёт поверх старой установки, а не второй копией. Менять нельзя.
+; ═══════════════════════════════════════════════════════════════════
+
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef AppName
-  #define AppName "PhotoEnjoyer"
+  #define AppName "Eco Buro System"
 #endif
 #ifndef AppPublisher
-  #define AppPublisher "PhotoEnjoyer"
+  #define AppPublisher "Eco Buro System"
 #endif
 #ifndef AppExeName
-  #define AppExeName "PhotoEnjoyer"
+  #define AppExeName "EcoBuroSystem"
 #endif
 #ifndef AppIcon
   #define AppIcon "icon.ico"
 #endif
 #ifndef AppUrl
-  #define AppUrl ""
+  #define AppUrl "https://github.com/webronin-inc/PhotoEnjoyer"
 #endif
 
+; Тёмный мастер: Inno 6.6+ умеет dark-режим. На старых 6.x остаётся
+; обычный modern — установщик продолжит собираться.
+#define WizardAppearance ""
+#if VER >= EncodeVer(6, 6, 0)
+  #define WizardAppearance " dark"
+#endif
+
+#define WizardArtDir "installer\assets"
+
 [Setup]
-AppId={{1E2D4E1B-1DAA-484D-971F-54B5C4925CF5}-{#AppName}}
+; Точное значение из 0.x — с закрывающей скобкой: именно так назывался
+; ключ Uninstall ({...-PhotoEnjoyer}_is1). Суффикс -PhotoEnjoyer сохранён
+; намеренно: это ключ обновления от 0.x, менять нельзя.
+AppId={{1E2D4E1B-1DAA-484D-971F-54B5C4925CF5}-PhotoEnjoyer}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}
+AppUpdatesURL={#AppUrl}
+AppCopyright=© {#AppPublisher}
+
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+DisableWelcomePage=no
 AllowNoIcons=yes
+UsePreviousAppDir=yes
+UsePreviousGroup=no
+UsePreviousTasks=yes
+
+; Имя файла: EcoBuroSystem-Setup-1.0.0.0.exe (AppExeName без пробелов)
 OutputDir=installer
-OutputBaseFilename={#AppName}-Setup-{#AppVersion}
+OutputBaseFilename={#AppExeName}-Setup-{#AppVersion}
+
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+LZMAUseSeparateProcess=yes
+
+; ── внешний вид ────────────────────────────────────────────────────
+WizardStyle=modern{#WizardAppearance}
+WizardResizable=no
+WizardSizePercent=100
+WizardImageFile={#WizardArtDir}\wizard-large.png,{#WizardArtDir}\wizard-large@1.5x.png,{#WizardArtDir}\wizard-large@2x.png
+WizardSmallImageFile={#WizardArtDir}\wizard-small.png,{#WizardArtDir}\wizard-small@2x.png
+#if VER >= EncodeVer(6, 7, 0)
+; Фон страниц в тон левой панели — картинка не «приклеена» к серому.
+WizardBackColor=#0f1220
+WizardBackColorDynamicDark=#0f1220
+#endif
+
+; ── поведение ──────────────────────────────────────────────────────
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+CloseApplications=yes
+RestartApplications=no
+SetupLogging=yes
+ChangesAssociations=no
+
+UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}.exe
+
+; ── метаданные EXE установщика ─────────────────────────────────────
+VersionInfoVersion={#AppVersion}
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription={#AppName} — установка
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCopyright=© {#AppPublisher}
+
+#ifdef AppIcon
+  #if FileExists(AppIcon)
 SetupIconFile={#AppIcon}
+  #endif
+#endif
 
-
-; Лицензия и README — подключаются, только если файлы есть
-#ifdef HasLicense
 LicenseFile=LICENSE.txt
-#endif
-#ifdef HasReadme
-InfoBeforeFile=README.md
-#endif
+InfoBeforeFile=installer\WHATS_NEW.txt
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+russian.CheckUpdates=Проверить обновления
+english.CheckUpdates=Check for updates
+russian.StartupTask=Запускать {#AppName} при входе в Windows
+english.StartupTask=Start {#AppName} when I sign in to Windows
+russian.AdditionalTasks=Дополнительно:
+english.AdditionalTasks=Additional tasks:
+russian.LaunchApp=Запустить {#AppName}
+english.LaunchApp=Launch {#AppName}
+
+[Messages]
+russian.SetupAppTitle=Установка {#AppName}
+russian.SetupWindowTitle=Установка %1
+russian.WelcomeLabel1=Добро пожаловать
+russian.WelcomeLabel2=Мастер установит [name/ver] на этот компьютер.%n%nЕсли [name] запущен, установщик аккуратно закроет его и продолжит. Ваши файлы и настройки не пострадают.
+russian.LicenseLabel=Условия использования {#AppName}
+russian.LicenseLabel3=Прочитайте лицензию ниже. Чтобы продолжить, выберите «Я принимаю условия соглашения» и нажмите «Далее».
+russian.WizardInfoBefore=Что нового
+russian.InfoBeforeLabel=Коротко о том, что изменилось в этой версии.
+russian.InfoBeforeClickLabel=Нажмите «Далее», чтобы продолжить установку.
+russian.FinishedHeadingLabel=Установка завершена
+russian.FinishedLabel=Готово. [name] установлена и готова к работе.%n%nЗапустить приложение можно из меню «Пуск» или с рабочего стола.
+russian.FinishedLabelNoIcons=Готово. [name] установлена и готова к работе.
+russian.ConfirmUninstall=Удалить %1 и все файлы программы? Личные документы и настройки останутся на месте.
+russian.UninstalledAll=Удаление %1 завершено.
+
+english.SetupAppTitle=Install {#AppName}
+english.SetupWindowTitle=Install %1
+english.WelcomeLabel1=Welcome
+english.WelcomeLabel2=This wizard will install [name/ver] on your computer.%n%nIf [name] is running, Setup will close it and continue. Your files and settings will be kept.
+english.LicenseLabel=Terms of use for {#AppName}
+english.LicenseLabel3=Please read the license below. To continue, select "I accept the agreement" and click Next.
+english.WizardInfoBefore=What's new
+english.InfoBeforeLabel=A quick look at what changed in this release.
+english.InfoBeforeClickLabel=Click Next to continue with the installation.
+english.FinishedHeadingLabel=[name] is installed
+english.FinishedLabel=All done. [name] is installed and ready to use.%n%nYou can start it from the Start menu or the desktop shortcut.
+english.FinishedLabelNoIcons=All done. [name] is installed and ready to use.
+english.ConfirmUninstall=Remove %1 and all of its program files? Your personal documents and settings will be kept.
+english.UninstalledAll=%1 has been removed from your computer.
+
 [Tasks]
-Name: "desktopicon";     Description: "Создать ярлык на рабочем столе"; \
-                         GroupDescription: "Дополнительные значки:"; Flags: checkedonce
-Name: "quicklaunchicon"; Description: "Создать ярлык в панели быстрого запуска"; \
-                         GroupDescription: "Дополнительные значки:"; Flags: unchecked
-Name: "autostart";       Description: "Запускать {#AppName} при старте Windows"; \
-                         GroupDescription: "Дополнительно:"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
+      GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
+Name: "autostart"; Description: "{cm:StartupTask}"; \
+      GroupDescription: "{cm:AdditionalTasks}"; Flags: unchecked
 
 [Files]
-; Вся папка dist\PhotoEnjoyer\ целиком — onedir
+; onedir-сборка PyInstaller целиком
 Source: "dist\{#AppExeName}\*"; DestDir: "{app}"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "installer\WHATS_NEW.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{group}\{#AppName}";              Filename: "{app}\{#AppExeName}.exe"
-Name: "{group}\Проверить обновления";    Filename: "{app}\{#AppExeName}.exe"; Parameters: "--check-updates"
-Name: "{group}\Удалить {#AppName}";      Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}";        Filename: "{app}\{#AppExeName}.exe"; Tasks: desktopicon
-Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#AppName}"; \
-      Filename: "{app}\{#AppExeName}.exe"; Tasks: quicklaunchicon
-Name: "{userstartup}\{#AppName}";        Filename: "{app}\{#AppExeName}.exe"; Tasks: autostart
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}.exe"
+Name: "{group}\{cm:CheckUpdates}"; Filename: "{app}\{#AppExeName}.exe"; Parameters: "--check-updates"
+Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}.exe"; Tasks: desktopicon
+Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExeName}.exe"; Tasks: autostart
+
+[Registry]
+; App Paths: позволяет запускать приложение из Win+R по имени exe
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}.exe"; \
+      ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}.exe"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}.exe"; \
+      ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
+
+[InstallDelete]
+; После смены имени (PhotoEnjoyer → Eco Buro System) убираем прежний exe
+; и старые ярлыки, чтобы не осталось двух копий приложения.
+Type: files; Name: "{app}\PhotoEnjoyer.exe"
+Type: filesandordirs; Name: "{autoprograms}\PhotoEnjoyer"
+Type: files; Name: "{autodesktop}\PhotoEnjoyer.lnk"
+Type: files; Name: "{userstartup}\PhotoEnjoyer.lnk"
 
 [Run]
-Filename: "{app}\{#AppExeName}.exe"; Description: "Запустить {#AppName}"; \
-          Flags: nowait postinstall
+Filename: "{app}\{#AppExeName}.exe"; Description: "{cm:LaunchApp}"; \
+          Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\plugins"

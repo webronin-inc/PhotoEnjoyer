@@ -99,7 +99,7 @@ def show_about(app):
              font=("Segoe UI", 22, "bold")).pack(pady=(6, 0))
     tk.Label(hero, text=f"версия {__version__} · {__release_date__}",
              bg=p["surface"], fg=p["text_dim"], font=("Segoe UI", 10)).pack()
-    tk.Label(hero, text="Коллажи из фотографий за пару кликов",
+    tk.Label(hero, text=branding.APP_TAGLINE,
              bg=p["surface"], fg=p["accent_hi"],
              font=("Segoe UI", 10, "bold")).pack(pady=(8, 0))
 

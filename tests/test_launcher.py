@@ -1,6 +1,7 @@
 """Общее меню и панель модуля Word (с подставными сценариями)."""
 import sys
 import time
+import tkinter as tk
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,22 @@ from test_account_ui import _session, _walk, pump, pump_until, world   # noqa: E
 from photogrid.launcher import registry                               # noqa: E402
 from photogrid.launcher.hub import HubScreen                          # noqa: E402
 from photogrid.word import flow as wflow                              # noqa: E402
+
+
+class _FakeSession:
+    """Минимальная сессия для меню: без сервера, только поля для шапки."""
+
+    def __init__(self, admin=False):
+        self.username = "boss" if admin else "ivan"
+        self.offline = False
+        self.license_active = True
+        self.is_admin = admin
+
+    def days_left(self):
+        return None
+
+    def track(self, *args, **kwargs):
+        pass
 
 
 class Script:
@@ -188,3 +205,65 @@ def test_hub_skip_rules(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["prog"])
     monkeypatch.setenv("PE_NO_HUB", "1")
     assert appmod._skip_hub() is True
+
+
+# ---------------------------------------------------------------- служебные иконки
+def test_hub_has_service_buttons_and_admin_is_hidden_for_user(world):
+    h = HubScreen(world.root, _FakeSession(admin=False))
+    pump(world.root, 0.4)
+    assert set(h.action_buttons) == {"theme", "settings", "about", "update"}
+    assert "admin" not in h.action_buttons
+    for btn in h.action_buttons.values():
+        assert btn.winfo_exists() and btn.winfo_width() > 0
+    h._close()
+
+
+def test_hub_admin_button_only_for_admin_session(world):
+    h = HubScreen(world.root, _FakeSession(admin=True))
+    pump(world.root, 0.4)
+    assert "admin" in h.action_buttons
+    h.action_buttons["admin"].invoke()
+    assert h.result == ("action", "admin")
+    assert h.action == "admin"
+    h._finish()
+
+
+def test_hub_service_action_returns_action_outside(world):
+    """Нажатие «Настройки» не открывает окно само — результат уходит в app.py."""
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.3)
+    world.root.after(250, lambda: h.action_buttons["settings"].invoke())
+    result = h.run()
+    assert result == ("action", "settings")
+    assert h.action == "settings"
+    h._finish()
+
+
+def test_hub_theme_button_toggles_editor_theme(world):
+    from photogrid.config import Config
+    before = Config()["theme"]
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.3)
+    h.action_buttons["theme"].invoke()
+    after = Config()["theme"]
+    assert after != before and after in ("dark", "light")
+    assert h.result is None                  # меню остаётся на экране
+    h._close()
+    cfg = Config()
+    cfg["theme"] = before
+    cfg.save()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="DWM есть только в Windows")
+def test_new_toplevel_gets_dark_titlebar_automatically(world, monkeypatch):
+    from photogrid import window_chrome
+    calls = []
+    monkeypatch.setattr(window_chrome, "apply_dark_titlebar",
+                        lambda widget, **kwargs: calls.append(widget) or True)
+    window_chrome.apply_dark_titlebar_to_toplevels(world.root)
+    top = tk.Toplevel(world.root)
+    top.title("Проверка титула")
+    top.geometry("320x200+80+80")
+    pump(world.root, 0.3)
+    assert top in calls
+    top.destroy()

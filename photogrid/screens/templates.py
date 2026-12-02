@@ -207,9 +207,9 @@ class _TemplateCard(tk.Canvas):
         cols, rows = LAYOUTS.get(tpl.get("layout", ""), (2, 2))
         self._cols, self._rows = cols, rows
 
-        self.bind("<Enter>", lambda e: anim.tween_attr(self, "_hv", 1.0, 160))
+        self.bind("<Enter>", lambda e: anim.tween_attr(self, "_hv", 1.0, 130))
         self.bind("<Leave>", lambda e: (self._set_del(False),
-                                        anim.tween_attr(self, "_hv", 0.0, 220)))
+                                        anim.tween_attr(self, "_hv", 0.0, 190)))
         self.bind("<Motion>", self._motion)
         self.bind("<Button-1>", self._click)
         self.bind("<Destroy>", self._on_destroy, add="+")
@@ -218,7 +218,7 @@ class _TemplateCard(tk.Canvas):
             self._rv = t
             self._redraw()
 
-        anim.get(self).animate(420, reveal, delay_ms=70 * index,
+        anim.get(self).animate(360, reveal, delay_ms=55 * index,
                                key=(id(self), "reveal"))
 
     # ---- события

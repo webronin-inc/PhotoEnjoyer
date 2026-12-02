@@ -59,6 +59,33 @@ def test_effects_off_leaves_window_fully_visible(root):
     top.destroy()
 
 
+def test_scale_in_restores_exact_geometry_and_alpha(root):
+    top = fx.toplevel(root)
+    tk.Label(top, text="x" * 20).pack(padx=20, pady=20)
+    top.geometry("400x300+80+60")
+    pump(root, 0.4)
+    assert top.winfo_width() == 400 and top.winfo_height() == 300
+    assert float(top.attributes("-alpha")) == 1.0
+    # окно можно закрыть и открыть анимацией снова — размер не «схлопывается»
+    anim.scale_in(top, ms=120)
+    pump(root, 0.4)
+    assert top.winfo_width() == 400 and top.winfo_height() == 300
+    assert float(top.attributes("-alpha")) == 1.0
+    top.destroy()
+
+
+def test_fade_out_then_in_finishes_visible(root):
+    top = fx.toplevel(root)
+    pump(root, 0.3)
+    anim.fade_out(top, ms=80)
+    pump(root, 0.3)
+    assert float(top.attributes("-alpha")) == 0.0
+    anim.fade_in(top, ms=80)
+    pump(root, 0.3)
+    assert float(top.attributes("-alpha")) == 1.0
+    top.destroy()
+
+
 # ------------------------------------------------------------ окна приложения
 @pytest.fixture(scope="module")
 def app(tmp_path_factory):

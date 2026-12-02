@@ -15,6 +15,7 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from datetime import date
@@ -32,6 +33,9 @@ import codesign  # noqa: E402  (подпись кода, если заданы P
 DIST      = HERE / "dist"
 BUILD     = HERE / "build"
 INSTALLER = HERE / "installer"
+ASSETS    = INSTALLER / "assets"
+WHAT_NEW  = INSTALLER / "WHATS_NEW.txt"
+ART_SCRIPT = HERE / "tools" / "make_installer_art.py"
 SPEC_FILE = HERE / f"{branding.APP_SLUG}.spec"
 ISS_FILE  = HERE / "installer.iss"
 EXE_NAME  = f"{branding.APP_EXE_NAME}.exe" if sys.platform == "win32" \
@@ -111,9 +115,21 @@ def find_inno_setup():
 
 # ---------------------------------------------------------------- шаги
 def clean():
-    for p in (DIST, BUILD, INSTALLER):
+    """Удаляет артефакты сборки, но НЕ исходники установщика.
+
+    installer/assets и installer/WHATS_NEW.txt — это входные данные для
+    ISCC (арт генерируется скриптом, «что нового» — из CHANGELOG),
+    поэтому папку installer целиком больше не сносим.
+    """
+    for p in (DIST, BUILD):
         if p.exists():
             shutil.rmtree(p, ignore_errors=True)
+    if INSTALLER.exists():
+        for old in INSTALLER.glob("*-Setup-*.exe"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
     print("✓ очищено")
 
 
@@ -138,6 +154,132 @@ def cleanup_build_dir():
         print("✓ промежуточная build/ удалена")
 
 
+# ---------------------------------------------------------------- installer
+def _changelog_bullets(limit: int = 12) -> list[str]:
+    """Первый раздел CHANGELOG.md → список пунктов «что нового»."""
+    path = HERE / "CHANGELOG.md"
+    if not path.exists():
+        return []
+    bullets: list[str] = []
+    in_section = False
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        if line.startswith("## "):
+            if in_section:
+                break
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        text = line.strip()
+        if text.startswith("- "):
+            bullets.append(text[2:].strip())
+            if len(bullets) >= limit:
+                break
+    return bullets
+
+
+def _wrap(text: str, width: int = 64, first: str = "• ", rest: str = "   ") -> list[str]:
+    """Перенос длинного пункта с висячим отступом (для просмотрщика Inno)."""
+    words = text.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    prefix = first
+    line = ""
+    for word in words:
+        candidate = f"{line} {word}".strip() if line else word
+        if line and len(prefix) + len(candidate) > width:
+            lines.append(prefix + line)
+            prefix = rest
+            line = word
+        else:
+            line = candidate
+    if line:
+        lines.append(prefix + line)
+    return lines
+
+
+def _plain(text: str) -> str:
+    """Убирает markdown-разметку — InfoBeforeFile показывает обычный текст."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"`(.+?)`", r"\1", text)
+    text = re.sub(r"\[(.+?)\]\([^)]+\)", r"\1", text)
+    return text.replace("**", "").replace("`", "")
+
+
+def write_whats_new() -> bool:
+    """Собирает installer/WHATS_NEW.txt из первых пунктов CHANGELOG.
+
+    Inno Setup читает InfoBeforeFile как UTF-8 только при наличии BOM,
+    поэтому пишем utf-8-sig и с CRLF.
+    """
+    bullets = [_plain(b) for b in _changelog_bullets()]
+    if not bullets:
+        bullets = [
+            "Улучшена стабильность и скорость работы.",
+            "Обновлены фирменный стиль, иконки и оформление мастера установки.",
+        ]
+
+    lines = [
+        f"{branding.APP_NAME} {__version__}",
+        "─" * 46,
+        "",
+    ]
+    for bullet in bullets:
+        lines.extend(_wrap(bullet))
+    lines += [
+        "",
+        "─" * 46,
+        f"Спасибо, что пользуетесь {branding.APP_NAME}.",
+        "Полный список изменений — в CHANGELOG.md рядом с программой.",
+        "",
+    ]
+
+    INSTALLER.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(WHAT_NEW, "w", encoding="utf-8-sig", newline="\r\n") as fh:
+            fh.write("\n".join(lines))
+    except OSError as exc:
+        print(f"⚠ не удалось записать {WHAT_NEW.name}: {exc}")
+        return WHAT_NEW.exists()
+    print(f"✓ «что нового»: {WHAT_NEW.relative_to(HERE)} "
+          f"({len(bullets)} пунктов из CHANGELOG)")
+    return True
+
+
+def prepare_installer_assets() -> bool:
+    """Генерирует арт мастера и «что нового» перед вызовом ISCC."""
+    write_whats_new()
+    ASSETS.mkdir(parents=True, exist_ok=True)
+
+    if ART_SCRIPT.exists():
+        cmd = [sys.executable, str(ART_SCRIPT), "--out", str(ASSETS)]
+        print("▶", " ".join(cmd))
+        res = subprocess.run(cmd, cwd=HERE)
+        if res.returncode != 0:
+            print("⚠ скрипт арта завершился с ошибкой — использую готовые PNG")
+    else:
+        print(f"⚠ не найден {ART_SCRIPT.relative_to(HERE)}")
+
+    required = [
+        "wizard-large.png",
+        "wizard-large@1.5x.png",
+        "wizard-large@2x.png",
+        "wizard-small.png",
+        "wizard-small@2x.png",
+    ]
+    missing = [name for name in required if not (ASSETS / name).exists()]
+    if missing:
+        print("✗ не хватает арта мастера: " + ", ".join(missing))
+        print("  Запустите: python tools/make_installer_art.py")
+        return False
+    return True
+
+
 def build_installer():
     if sys.platform != "win32":
         print("· инсталлятор пропущен (только Windows)")
@@ -149,9 +291,8 @@ def build_installer():
     if not iscc:
         print("· Inno Setup не найден → https://jrsoftware.org/isdl.php")
         return False
-
-    has_license = (HERE / "LICENSE.txt").exists()
-    has_readme  = (HERE / "README.md").exists()
+    if not prepare_installer_assets():
+        return False
 
     cmd = [
         str(iscc), "/Qp",
@@ -162,10 +303,6 @@ def build_installer():
         f"/DAppIcon={HERE / branding.APP_ICON}",
         f"/DAppUrl={branding.APP_HOMEPAGE}",
     ]
-    if has_license:
-        cmd.append("/DHasLicense=1")
-    if has_readme:
-        cmd.append("/DHasReadme=1")
     cmd.append(str(ISS_FILE))
 
     print("▶", " ".join(cmd))
@@ -189,7 +326,7 @@ def _sha256(p: Path) -> str:
 def print_manifest_snippet(has_installer):
     if not has_installer:
         return
-    setup = INSTALLER / f"{branding.APP_NAME}-Setup-{__version__}.exe"
+    setup = INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"
     if not setup.exists():
         return
 
@@ -240,7 +377,7 @@ def final_report(has_installer):
         print(f"  Вся папка:         {total / (1024*1024):.1f} МБ")
 
     if has_installer:
-        setup = INSTALLER / f"{branding.APP_NAME}-Setup-{__version__}.exe"
+        setup = INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"
         if setup.exists():
             print(f"  Установщик:        {setup}")
             print(f"  Размер:            {setup.stat().st_size / (1024*1024):.1f} МБ")
@@ -263,7 +400,7 @@ def main():
     codesign.sign_files([DIST / EXE_NAME], description=branding.APP_NAME)
     has_installer = build_installer()
     if has_installer:
-        codesign.sign_files([INSTALLER / f"{branding.APP_NAME}-Setup-{__version__}.exe"],
+        codesign.sign_files([INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"],
                             description=f"{branding.APP_NAME} Setup")
     final_report(has_installer)
     print_manifest_snippet(has_installer)

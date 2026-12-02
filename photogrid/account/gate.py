@@ -137,10 +137,19 @@ def _call(step_fn, progress):
     try:
         return step_fn()
     except NetworkError as e:
-        progress("network", "fail", str(e))
+        progress("network", "fail", "нет связи")
         raise GateError("network", "Нет связи с сервером. Проверьте интернет.", "network",
                         "retry")
     except ApiError as e:
+        if e.code == "maintenance":
+            # Техработы — не «ошибка проверки»: окно входа покажет отдельный блок
+            # и заблокирует вход/регистрацию. Текст берём с сервера.
+            msg = str(e.message or "").strip() or (
+                "Идут технические работы. Попробуйте позже.")
+            progress("network", "ok")
+            progress("version", "fail", msg)
+            raise GateError("maintenance", msg, "version", "wait",
+                            dict(e.data or {}, maintenance_text=msg))
         step = _ERR_STEP.get(e.code, "account")
         if step != "version":
             progress("network", "ok")
@@ -159,7 +168,7 @@ def authenticate(api, mode, creds, remember, progress=lambda *a: None, pub=None)
     try:
         api.status()
     except NetworkError as e:
-        progress("network", "fail", str(e))
+        progress("network", "fail", "нет связи")
         raise GateError("network", "Нет связи с сервером. Проверьте интернет.", "network", "retry")
     except ApiError:
         pass                                  # status не критичен — решит сам вход
@@ -200,7 +209,7 @@ def resume(api, progress=lambda *a: None, pub=None, now=None):
     try:
         resp = api.refresh()
     except NetworkError as e:
-        progress("network", "fail", str(e))
+        progress("network", "fail", "нет связи")
         # офлайн-режим: токен подписан и не просрочен
         if not _lic_ok(claims, now):
             raise GateError("license_expired", "Срок лицензии истёк. Подключитесь к "

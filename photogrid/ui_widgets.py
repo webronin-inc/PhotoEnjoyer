@@ -9,8 +9,10 @@ from . import anim, icons
 # ==============================================================
 #  Скруглённый прямоугольник
 # ==============================================================
-def rounded_rect(canvas, x1, y1, x2, y2, radius=8, **kwargs):
-    points = [
+def rounded_points(x1, y1, x2, y2, radius=8):
+    """Точки сглаженного прямоугольника (общие для create и coords)."""
+    radius = max(0, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
+    return [
         x1 + radius, y1, x1 + radius, y1,
         x2 - radius, y1, x2 - radius, y1,
         x2, y1, x2, y1 + radius, x2, y1 + radius,
@@ -20,7 +22,16 @@ def rounded_rect(canvas, x1, y1, x2, y2, radius=8, **kwargs):
         x1, y2, x1, y2 - radius, x1, y2 - radius,
         x1, y1 + radius, x1, y1 + radius, x1, y1,
     ]
-    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+def rounded_rect(canvas, x1, y1, x2, y2, radius=8, **kwargs):
+    return canvas.create_polygon(rounded_points(x1, y1, x2, y2, radius),
+                                 smooth=True, **kwargs)
+
+
+def set_rounded(canvas, item, x1, y1, x2, y2, radius=8):
+    """Двигает/масштабирует уже созданный скруглённый прямоугольник."""
+    canvas.coords(item, *rounded_points(x1, y1, x2, y2, radius))
 
 
 # ==============================================================
@@ -120,8 +131,9 @@ class Tooltip:
         try:
             tip.attributes("-alpha", 0.0)
             anim.get(tip).animate(
-                140, lambda t, w=tip: w.attributes("-alpha", t),
-                key=("tip", id(self)))
+                120, lambda t, w=tip: w.attributes("-alpha", t),
+                key=("tip", id(self)), target=tip,
+                easing=anim.ease_out_cubic)
         except Exception:
             pass
 
@@ -152,10 +164,21 @@ class ModernMenuButton(tk.Button):
         )
         self._palette = palette
         self._menu = menu
-        self.bind("<Enter>", lambda e: self.config(
-            bg=palette["surface_alt"], fg=palette["text"]))
-        self.bind("<Leave>", lambda e: self.config(
-            bg=palette["bg"], fg=palette["text_dim"]))
+        self._hover = False
+        self.bind("<Enter>", lambda e: self._hover_to(True))
+        self.bind("<Leave>", lambda e: self._hover_to(False))
+
+    def _hover_to(self, on):
+        """Плавная подсветка пункта меню вместо мгновенной заливки."""
+        if self._hover == on:
+            return
+        self._hover = on
+        p = self._palette
+        key = (id(self), "menu_hover")
+        anim.animate_color(self, None, p["surface_alt"] if on else p["bg"],
+                           ms=120, prop="bg", key=key)
+        anim.animate_color(self, None, p["text"] if on else p["text_dim"],
+                           ms=120, prop="fg", key=(id(self), "menu_fg"))
 
     def _open_menu(self):
         try:
@@ -198,10 +221,23 @@ class LogoMark(tk.Canvas):
         self._img = None
         self._cache = {}
         self._item = self.create_image(0, 0, anchor="nw")
+        self._breathe = bool(breathe)
         self._show(1.0)
         self.bind("<Destroy>", self._on_destroy, add="+")
         if breathe:
+            try:                     # «дыхание» только у активного окна
+                self.winfo_toplevel().bind("<FocusIn>", self._on_focus, add="+")
+            except Exception:
+                pass
             self._job = self.after(900, self._tick)
+
+    def _on_focus(self, _event=None):
+        """Вернулись в окно — возобновляем дыхание (в покое таймера нет)."""
+        if self._breathe and self._job is None and anim.effects_enabled():
+            try:
+                self._job = self.after(60, self._tick)
+            except tk.TclError:
+                self._job = None
 
     def _show(self, glow):
         g = round(glow * 4) / 4.0                       # 5 уровней — 5 картинок
@@ -216,12 +252,20 @@ class LogoMark(tk.Canvas):
     def _tick(self):
         self._job = None
         try:
-            if not self.winfo_exists():
+            if not self.winfo_exists() or not self._breathe:
                 return
-            if anim.effects_enabled() and self.winfo_ismapped():
-                self._phase = (self._phase + 0.012) % 1.0
-                self._show(0.55 + 0.75 * anim.pulse_curve(self._phase))
-            self._job = self.after(80, self._tick)
+            if not anim.effects_enabled() or not self.winfo_ismapped():
+                return
+            # окно не в фокусе — не жжём CPU «дыханием» (возобновит FocusIn)
+            try:
+                focused = self.winfo_toplevel().focus_get() is not None
+            except tk.TclError:
+                focused = False
+            if not focused:
+                return
+            self._phase = (self._phase + 0.018) % 1.0
+            self._show(0.55 + 0.75 * anim.pulse_curve(self._phase))
+            self._job = self.after(120, self._tick)
         except tk.TclError:
             pass
 
@@ -253,6 +297,9 @@ class RailButton(tk.Canvas):
     Наведение и активное состояние плавно анимируются. Если pulse=True —
     у активной кнопки пульсирует ореол (значок обновления); таймер пульсации
     работает ТОЛЬКО пока кнопка активна и видна на экране.
+
+    Все элементы рисуются один раз, кадр меняет только coords/цвет/картинку —
+    полотно не перерисовывается целиком.
     """
 
     def __init__(self, master, palette, kind, size=42,
@@ -273,10 +320,26 @@ class RailButton(tk.Canvas):
         self._active = False
         self._hv = 0.0          # 0..1 — «насколько наведена»
         self._av = 0.0          # 0..1 — «насколько активна»
+        self._icon_img = None
+        self._icon_key = None
 
         self._pulse_allowed = bool(pulse)
         self._pulse_phase = 0.0
         self._pulse_job = None
+
+        # ---- постоянные элементы (создаются один раз) ----
+        self._rings = []
+        for _ in range(3):
+            it = rounded_rect(self, 0, 0, size, size, radius=11,
+                              fill="", outline=palette["accent"], width=2)
+            self.itemconfigure(it, state="hidden")
+            self._rings.append(it)
+        self._glow_item = rounded_rect(self, 4, 4, size - 4, size - 4, radius=11,
+                                       fill=palette["bg"], outline="")
+        self._bar_item = rounded_rect(self, 0, 0, 3, 0, radius=1,
+                                      fill=palette["accent"], outline="")
+        self.itemconfigure(self._bar_item, state="hidden")
+        self._icon_item = self.create_image(size / 2, size / 2, anchor="center")
 
         self.bind("<Button-1>", lambda e: command() if command else None)
         self.bind("<Enter>", lambda e: self._set_hover(True))
@@ -300,7 +363,7 @@ class RailButton(tk.Canvas):
         self._active = active
         if changed:
             anim.tween_attr(self, "_av", 1.0 if active else 0.0,
-                            duration=260, easing=anim.ease_out_back
+                            duration=220, easing=anim.ease_out_back
                             if active else anim.ease_out_cubic)
             if active and anim.effects_enabled():
                 self._start_flicker()
@@ -313,7 +376,7 @@ class RailButton(tk.Canvas):
 
     def _set_hover(self, h):
         self._hover = h
-        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=140)
+        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=120)
 
     # ---------- неоновое «мерцание» при включении ----------
     _FLICKER = ((0.0, 0.15), (0.14, 1.0), (0.28, 0.30), (0.42, 1.0),
@@ -338,7 +401,7 @@ class RailButton(tk.Canvas):
             self._boost = 0.0
             self._redraw()
 
-        anim.get(self).animate(900, upd, on_done=done, easing=anim.linear,
+        anim.get(self).animate(760, upd, on_done=done, easing=anim.linear,
                                delay_ms=delay_ms, key=(id(self), "power_on"))
 
     def _start_flicker(self):
@@ -356,7 +419,7 @@ class RailButton(tk.Canvas):
             self._flick = 1.0
             self._redraw()
 
-        anim.get(self).animate(520, upd, on_done=done, easing=anim.linear,
+        anim.get(self).animate(420, upd, on_done=done, easing=anim.linear,
                                key=(id(self), "flick"))
 
     # ---------- пульсация ----------
@@ -399,14 +462,16 @@ class RailButton(tk.Canvas):
             self._pulse_allowed = False
             self._stop_pulse()
             try:
-                anim.get(self).cancel((id(self), "_hv"))
-                anim.get(self).cancel((id(self), "_av"))
+                an = anim.get(self)
+                an.cancel((id(self), "_hv"))
+                an.cancel((id(self), "_av"))
+                an.cancel((id(self), "power_on"))
+                an.cancel((id(self), "flick"))
             except Exception:
                 pass
 
-    # ---------- отрисовка ----------
+    # ---------- отрисовка (только нужные items) ----------
     def _redraw(self):
-        self.delete("all")
         p = self.palette
         s = self.size
         cx = s / 2
@@ -416,38 +481,53 @@ class RailButton(tk.Canvas):
 
         if self._pulse_allowed and self._active:
             pulse = 0.5 - 0.5 * math.cos(2 * math.pi * self._pulse_phase)
-            for pad, base_alpha in ((3, 0.35), (1, 0.55), (-1, 0.75)):
+            for it, (pad, base_alpha) in zip(
+                    self._rings, ((3, 0.35), (1, 0.55), (-1, 0.75))):
                 a = base_alpha * (0.4 + pulse * 0.6) * av1
                 col = _blend_hex(p["accent"], p["bg"], a)
-                rounded_rect(self, pad, pad, s - pad, s - pad,
-                             radius=11, fill="", outline=col, width=2)
+                self.itemconfigure(it, state="normal", outline=col, width=2)
+                set_rounded(self, it, pad, pad, s - pad, s - pad, radius=11)
+        else:
+            for it in self._rings:
+                self.itemconfigure(it, state="hidden")
 
         glow = max(hv, av1)
         if glow > 0.01:
-            fill = _blend_hex(p["surface_alt"], p["bg"], glow)
-            rounded_rect(self, 4, 4, s - 4, s - 4, radius=11,
-                         fill=fill, outline="")
+            self.itemconfigure(self._glow_item, state="normal",
+                               fill=_blend_hex(p["surface_alt"], p["bg"], glow))
+        else:
+            self.itemconfigure(self._glow_item, state="hidden")
 
         if av1 > 0.01:
-            # акцентная полоска у левого края (раньше рисовалась за границей
-            # холста и была невидима); «выезжает» по высоте
+            # акцентная полоска у левого края; «выезжает» по высоте
             half = s * 0.22 * av
-            rounded_rect(self, 0, cx - half, 3, cx + half, radius=1,
-                         fill=p["accent"], outline="")
+            self.itemconfigure(self._bar_item, state="normal", fill=p["accent"])
+            set_rounded(self, self._bar_item, 0, cx - half, 3, cx + half, radius=1)
+        else:
+            self.itemconfigure(self._bar_item, state="hidden")
 
-        # неоновая трубка: выключена — тусклая и «объёмная», наведение — светится
-        # вполсилы, активна — горит (с лёгким перебросом при включении)
+        # неоновая трубка: меняем только картинку (кэш по цвету и свечению)
         glow = round(min(1.25, max(av * self._flick, hv * 0.55,
                                    self._boost)) * 4) / 4.0
-        icons.draw_neon(self, self.kind, cx, cx, size=24,
-                        color=neon_color(self.hue, p["text_dim"], glow),
-                        glow=glow)
+        color = neon_color(self.hue, p["text_dim"], glow)
+        key = (glow, color)
+        if key != self._icon_key:
+            try:
+                self._icon_img = icons.tk_neon(self.kind, 24, color, glow)
+                self.itemconfigure(self._icon_item, image=self._icon_img)
+                self._icon_key = key
+            except Exception:
+                pass
 
 
 # ==============================================================
 #  Акцентная кнопка
 # ==============================================================
 class GradientButton(tk.Canvas):
+    """Акцентная кнопка: подъём + свечение при наведении, «волна» от клика
+    и микро-сжатие при нажатии. Элементы создаются один раз, кадр двигает
+    только их — без delete("all") и без PIL на каждом кадре."""
+
     def __init__(self, master, palette, text, icon=None,
                  height=44, padx=18, command=None, **kwargs):
         self.palette = palette
@@ -456,12 +536,14 @@ class GradientButton(tk.Canvas):
         self._command = command
         self._hover = False
         self._hv = 0.0
+        self._press = 0.0
+        self._enabled = True
         self._pressed = False
         self._ripple = None          # (x, y, t) — волна от места клика
-        self._ripple_img = None
+        self._ripple_img = None      # совместимость со старым API
         self._burst_t = None         # искры «успеха»
         self._burst_pts = []
-        self._mask_cache = None
+        self._burst_items = []
 
         import tkinter.font as tkfont
         try:
@@ -480,43 +562,109 @@ class GradientButton(tk.Canvas):
             bg=palette["surface"], highlightthickness=0,
             cursor="hand2", **kwargs,
         )
+
+        # ---- постоянные элементы ----
+        self._halo = rounded_rect(self, 0, 0, w, h, radius=14,
+                                  fill=palette["surface"], outline="")
+        self._rim = rounded_rect(self, 0, 0, w, h, radius=13,
+                                 fill="", outline="", width=1)
+        self._body = rounded_rect(self, 1, 1, w - 1, h - 1, radius=12,
+                                  fill=palette["accent"], outline="")
+        self._edge = rounded_rect(self, 1, 1, w - 1, h - 1, radius=12,
+                                  fill="", outline="", width=1)
+        self._icon_item = None
+        if icon:
+            self._icon_item = draw_icon(self, icon, 27, h / 2, size=18,
+                                        color="#ffffff")
+        self._text_item = self.create_text(48 if icon else 18, h / 2,
+                                           text=text, fill="#ffffff",
+                                           font=("Segoe UI", 10, "bold"),
+                                           anchor="w")
+
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<Configure>", lambda e: self._redraw())
-        self._redraw()
+        self.bind("<Configure>", lambda e: self._apply())
+        self._apply()
+
+    # ------------------------------------------------------------- состояние
+    def set_enabled(self, enabled):
+        """disabled — без анимаций и без вызова команды."""
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        if not enabled:
+            self._hover = False
+            self._pressed = False
+            self._press = 0.0
+            get = anim.get(self)
+            get.cancel((id(self), "_hv"))
+            get.cancel((id(self), "_press"))
+            get.cancel((id(self), "ripple"))
+            self._ripple = None
+        try:
+            self.configure(cursor="hand2" if enabled else "arrow")
+        except tk.TclError:
+            pass
+        self._apply()
+
+    def is_enabled(self):
+        return self._enabled
 
     def _invoke(self):
-        if self._command:
+        if self._enabled and self._command:
             self._command()
 
     def _on_press(self, e):
+        if not self._enabled:
+            return
         self._pressed = True
+        anim.tween_attr(self, "_press", 1.0, duration=70,
+                        easing=anim.ease_out_quad, redraw=self._apply)
         self._start_ripple(e.x, e.y)
-        self._redraw()
+
+    def _on_release(self, e):
+        was = self._pressed
+        self._pressed = False
+        anim.tween_attr(self, "_press", 0.0, duration=140,
+                        easing=anim.ease_out_cubic, redraw=self._apply)
+        if not self._enabled:
+            return
+        inside = 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
+        if was and inside:
+            self._invoke()
+
+    def _set_hover(self, h):
+        if not self._enabled:
+            return
+        self._hover = h
+        if not h:
+            self._pressed = False
+        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=130,
+                        redraw=self._apply)
 
     # ---------- эффекты (только в режиме полных анимаций) ----------
     def _start_ripple(self, x, y):
         if not anim.effects_enabled():
             return
-
-        def upd(t):
-            self._ripple = (x, y, t)
-            self._redraw()
-
-        def done():
-            self._ripple = None
-            self._redraw()
-
-        anim.get(self).animate(560, upd, on_done=done, easing=anim.ease_out_cubic,
-                               key=(id(self), "ripple"))
+        self._ripple = (x, y, 0.0)
+        base = self._body_color()
+        anim.ripple(
+            self, x, y, "#ffffff", ms=460, bg=base, radius=12,
+            key=(id(self), "ripple"),
+            keep_above=[self._text_item] + ([self._icon_item]
+                                            if self._icon_item is not None else []),
+            on_frame=lambda p: setattr(self, "_ripple", (x, y, p)),
+            on_done=lambda: setattr(self, "_ripple", None))
 
     def burst(self):
         """Праздничные искры — например, после успешного сохранения."""
         if not anim.effects_enabled():
             return
         import random
+        p = self.palette
         w = max(int(self["width"]), self.winfo_width())
         h = int(self["height"])
         hues = list(icons.NEON.values())
@@ -525,89 +673,98 @@ class GradientButton(tk.Canvas):
              random.uniform(-1.0, 1.0), random.uniform(-1.4, -0.35),
              random.uniform(2.0, 4.2), random.choice(hues))
             for _ in range(22)]
+        self._clear_burst()
+        try:
+            self._burst_items = [self.create_oval(0, 0, 0, 0, fill=hue,
+                                                  outline="")
+                                 for *_, hue in self._burst_pts]
+        except tk.TclError:
+            self._burst_items = []
 
         def upd(t):
             self._burst_t = t
-            self._redraw()
+            for it, (x0, y0, vx, vy, size, hue) in zip(self._burst_items,
+                                                       self._burst_pts):
+                x = x0 + vx * 60 * t
+                y = y0 + (vy * 70 * t) + 90 * t * t        # «гравитация»
+                r = size * (1 - t * 0.6)
+                try:
+                    self.coords(it, x - r, y - r, x + r, y + r)
+                    self.itemconfigure(it, fill=_blend_hex(hue, p["accent"],
+                                                           1 - t * 0.8))
+                except tk.TclError:
+                    pass
 
         def done():
             self._burst_t = None
             self._burst_pts = []
-            self._redraw()
+            self._clear_burst()
 
-        anim.get(self).animate(800, upd, on_done=done, easing=anim.linear,
+        anim.get(self).animate(760, upd, on_done=done, easing=anim.ease_out_quad,
                                key=(id(self), "burst"))
 
-    def _round_mask(self, w, h):
-        if self._mask_cache is None or self._mask_cache[0] != (w, h):
-            from PIL import Image, ImageDraw
-            m = Image.new("L", (w, h), 0)
-            ImageDraw.Draw(m).rounded_rectangle((0, 0, w - 1, h - 1), radius=12, fill=255)
-            self._mask_cache = ((w, h), m)
-        return self._mask_cache[1]
+    def _clear_burst(self):
+        for it in self._burst_items:
+            try:
+                self.delete(it)
+            except tk.TclError:
+                pass
+        self._burst_items = []
 
-    def _draw_ripple(self, w, h):
-        x, y, t = self._ripple
-        from PIL import Image, ImageDraw
-        r = (0.15 + t) * max(w, h) * 0.9
-        a = int(255 * 0.30 * (1 - t))
-        layer = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(layer).ellipse((x - r, y - r, x + r, y + r), fill=a)
-        from PIL import ImageChops
-        layer = ImageChops.multiply(layer, self._round_mask(w, h))
-        img = Image.new("RGBA", (w, h), (255, 255, 255, 0))
-        img.putalpha(layer)
-        self._ripple_img = icons.ImageTk.PhotoImage(img)
-        self.create_image(0, 0, image=self._ripple_img, anchor="nw")
-
-    def _on_release(self, e):
-        was = self._pressed
-        self._pressed = False
-        self._redraw()
-        inside = 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
-        if was and inside:
-            self._invoke()
-
-    def _set_hover(self, h):
-        self._hover = h
-        if not h:
-            self._pressed = False
-        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=160)
-
-    def _redraw(self):
-        self.delete("all")
-        # при pack(fill=X) холст шире заданной ширины — рисуем по реальной
-        w = max(int(self["width"]), self.winfo_width())
-        h = int(self["height"])
+    # ------------------------------------------------------------- отрисовка
+    def _body_color(self):
         p = self.palette
-
+        if not self._enabled:
+            return _blend_hex(p["accent"], p["surface"], 0.42)
         color = _blend_hex(p["accent_hi"], p["accent"], self._hv)
-        inset = 1 if self._pressed else 0       # лёгкое «нажатие»
-        rounded_rect(self, inset, inset, w - inset, h - inset, radius=12,
-                     fill=color, outline="")
-        if self._hv > 0.02:                     # светящаяся кромка при наведении
-            rounded_rect(self, inset, inset, w - inset, h - inset, radius=12,
-                         fill="", outline=_blend_hex("#ffffff", color,
-                                                     0.35 * self._hv), width=1)
+        return _blend_hex(p["accent_lo"], color, min(1.0, self._press * 0.55))
 
-        cx = 18
-        cy = h / 2 + inset
-        if self.icon:
-            draw_icon(self, self.icon, cx + 9, cy, size=18, color="#ffffff")
-            cx += 30
-        self.create_text(cx, cy, text=self.text, fill="#ffffff",
-                         font=("Segoe UI", 10, "bold"), anchor="w")
+    def _apply(self):
+        """Обновляет только нужные items (цвета, координаты, картинку)."""
+        try:
+            w = max(int(self["width"]), self.winfo_width())
+            h = int(self["height"])
+        except (tk.TclError, ValueError):
+            return
+        if w <= 2 or h <= 2:
+            return
+        p = self.palette
+        hv = max(0.0, min(1.0, self._hv))
+        pr = max(0.0, min(1.0, self._press))
+        color = self._body_color()
+        lift = (-2.0 * hv + 1.5 * pr) if self._enabled else 0.0
+        squash = 1.0 if pr > 0.2 else 0.0
+        x1, y1 = 1 + squash, 1 + lift
+        x2, y2 = w - 1 - squash, h - 1 + lift
 
-        if self._ripple is not None and w > 2 and h > 2:
-            self._draw_ripple(w, h)
-        if self._burst_t is not None:
-            t = self._burst_t
-            for (x0, y0, vx, vy, size, hue) in self._burst_pts:
-                x = x0 + vx * 60 * t
-                y = y0 + (vy * 70 * t) + 90 * t * t        # «гравитация»
-                r = size * (1 - t * 0.6)
-                col = _blend_hex(hue, color, 1 - t * 0.8)
-                self.create_oval(x - r, y - r, x + r, y + r, fill=col, outline="")
+        try:
+            # мягкое свечение — та же плашка чуть больше тела
+            set_rounded(self, self._halo, 0, 0, w, h, radius=14)
+            self.itemconfigure(
+                self._halo, state="normal" if hv > 0.01 else "hidden",
+                fill=_blend_hex(p["accent_hi"], p["surface"],
+                                0.30 * hv if self._enabled else 0.0))
+            set_rounded(self, self._rim, 0, 0, w, h, radius=13)
+            self.itemconfigure(
+                self._rim,
+                outline=_blend_hex(p["accent_hi"], p["surface"],
+                                   0.62 * hv) if hv > 0.02 else "",
+                width=1)
+            set_rounded(self, self._body, x1, y1, x2, y2, radius=12)
+            self.itemconfigure(self._body, fill=color)
+            set_rounded(self, self._edge, x1, y1, x2, y2, radius=12)
+            self.itemconfigure(
+                self._edge,
+                outline=_blend_hex("#ffffff", color, 0.34 * hv) if hv > 0.02 else "",
+                width=1)
+            cy = h / 2 + lift
+            if self._icon_item is not None:
+                self.coords(self._icon_item, 27, cy)
+            self.coords(self._text_item, 48 if self.icon else 18, cy)
+            self.itemconfigure(self._text_item,
+                               fill="#ffffff" if self._enabled else p["text_dim"])
+        except tk.TclError:
+            pass
 
 
 # ==============================================================
@@ -786,6 +943,10 @@ class GradientSlider(tk.Canvas):
 #  IconButton
 # ==============================================================
 class IconButton(tk.Canvas):
+    """Компактная иконка-кнопка: подсветка, подъём 1 px, микро-нажатие.
+
+    Рисуется один раз; кадр меняет только координаты/цвет/картинку."""
+
     def __init__(self, master, palette, kind="theme", size=36,
                  command=None, tooltip=None, **kwargs):
         super().__init__(
@@ -799,31 +960,83 @@ class IconButton(tk.Canvas):
         self._command = command
         self._hover = False
         self._hv = 0.0
+        self._press = 0.0
+        self._enabled = True
+        self._pressed = False
+        self._icon_key = None
 
-        self.bind("<Button-1>", lambda e: command() if command else None)
+        self._bg = rounded_rect(self, 3, 3, size - 3, size - 3, radius=9,
+                                fill=palette["bg"], outline="")
+        self.itemconfigure(self._bg, state="hidden")
+        self._icon_item = self.create_image(size / 2, size / 2, anchor="center")
+
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
-        self._redraw()
+        self._apply()
 
         if tooltip:
             Tooltip(self, tooltip, palette)
 
-    def _set_hover(self, h):
-        self._hover = h
-        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=140)
+    def set_enabled(self, enabled):
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._pressed = False
+            self._press = 0.0
+            anim.get(self).cancel((id(self), "_hv"))
+        try:
+            self.configure(cursor="hand2" if self._enabled else "arrow")
+        except tk.TclError:
+            pass
+        self._apply()
 
-    def _redraw(self):
-        self.delete("all")
+    def _on_press(self, e):
+        if not self._enabled:
+            return
+        self._pressed = True
+        anim.tween_attr(self, "_press", 1.0, duration=70,
+                        easing=anim.ease_out_quad, redraw=self._apply)
+
+    def _on_release(self, e):
+        was = self._pressed
+        self._pressed = False
+        anim.tween_attr(self, "_press", 0.0, duration=140,
+                        easing=anim.ease_out_cubic, redraw=self._apply)
+        inside = 0 <= e.x <= self.size and 0 <= e.y <= self.size
+        if was and inside and self._enabled and self._command:
+            self._command()
+
+    def _set_hover(self, h):
+        if not self._enabled:
+            return
+        self._hover = h
+        anim.tween_attr(self, "_hv", 1.0 if h else 0.0, duration=120,
+                        redraw=self._apply)
+
+    def _apply(self):
         p = self.palette
         s = self.size
-
-        if self._hv > 0.01:
-            rounded_rect(self, 3, 3, s - 3, s - 3, radius=9,
-                         fill=_blend_hex(p["surface_alt"], p["bg"], self._hv),
-                         outline="")
-
-        color = _blend_hex(p["text"], p["text_dim"], self._hv)
-        draw_icon(self, self.kind, s / 2, s / 2, size=18, color=color)
+        hv = max(0.0, min(1.0, self._hv))
+        pr = max(0.0, min(1.0, self._press))
+        lift = -1.0 * hv + 1.0 * pr
+        if hv > 0.01:
+            self.itemconfigure(self._bg, state="normal",
+                               fill=_blend_hex(p["surface_alt"], p["bg"], hv))
+            self.coords(self._bg, *rounded_points(3, 3 + lift, s - 3,
+                                                  s - 3 + lift, radius=9))
+        else:
+            self.itemconfigure(self._bg, state="hidden")
+        color = _blend_hex(p["text"], p["text_dim"], hv)
+        self.coords(self._icon_item, s / 2, s / 2 + lift)
+        key = color
+        if key != self._icon_key:
+            try:
+                self._icon_img = icons.tk_icon(self.kind, 18, color)
+                self.itemconfigure(self._icon_item, image=self._icon_img)
+                self._icon_key = key
+            except Exception:
+                pass
 
 
 # ==============================================================
@@ -849,6 +1062,8 @@ class Slot(tk.Canvas):
         self.marked = False        # отмечен для массового удаления
         self.thumb = None
         self._hv = 0.0             # плавное наведение 0..1
+        self._sel = 0.0            # плавная подсветка выбора 0..1
+        self._mark = 0.0           # плавная подсветка «отмечен» 0..1
         self._flash = 0.0          # вспышка при появлении фото 1→0
         self._reveal = 1.0         # проявление миниатюры 0→1
 
@@ -861,11 +1076,11 @@ class Slot(tk.Canvas):
 
     def _on_enter(self, _):
         self.hover = True
-        anim.tween_attr(self, "_hv", 1.0, duration=140)
+        anim.tween_attr(self, "_hv", 1.0, duration=120)
 
     def _on_leave(self, _):
         self.hover = False
-        anim.tween_attr(self, "_hv", 0.0, duration=180)
+        anim.tween_attr(self, "_hv", 0.0, duration=170)
 
     def set_thumb(self, photo_image, animate=False):
         had = self.state == "filled"
@@ -881,10 +1096,10 @@ class Slot(tk.Canvas):
         self._reveal = 0.0
         self._flash = 1.0
         a = anim.get(self)
-        a.animate(320, self._set_reveal, key=(id(self), "reveal"),
+        a.animate(300, self._set_reveal, key=(id(self), "reveal"),
                   easing=anim.ease_out_cubic)
-        a.animate(520, self._set_flash, key=(id(self), "flash"),
-                  easing=anim.linear)
+        a.animate(460, self._set_flash, key=(id(self), "flash"),
+                  easing=anim.ease_out_quad)
 
     def _set_reveal(self, t):
         self._reveal = t
@@ -895,31 +1110,45 @@ class Slot(tk.Canvas):
         self._redraw()
 
     def update_border(self, selected=False):
-        self.selected = selected
-        self._redraw()
+        selected = bool(selected)
+        if selected != self.selected:
+            self.selected = selected
+            anim.tween_attr(self, "_sel", 1.0 if selected else 0.0,
+                            duration=170, easing=anim.ease_out_cubic)
+        else:
+            self._redraw()
 
     def set_marked(self, marked):
         marked = bool(marked)
         if marked != self.marked:
             self.marked = marked
-            self._redraw()
+            anim.tween_attr(self, "_mark", 1.0 if marked else 0.0,
+                            duration=150, easing=anim.ease_out_cubic)
 
     def _redraw(self):
-        self.delete("all")
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
         p = self.palette
         w, h = self.W, self.H
         r = self.RADIUS
         hv = max(0.0, min(1.0, self._hv))
+        sel = max(0.0, min(1.0, self._sel))
+        mark = max(0.0, min(1.0, self._mark))
 
-        if self.selected:
-            bc, bw, bg = p["accent"], 2, p["accent_soft"]
-        elif self.marked:
-            bc, bw = p["danger"], 2
-            bg = _blend_hex(p["danger"], p["slot_bg"], 0.10)
-        else:
-            bc = _blend_hex(p["accent_hi"], p["slot_border"], hv)
-            bw = 1
-            bg = _blend_hex(p["surface_hi"], p["slot_bg"], hv)
+        # базовая рамка/фон с наведением, затем плавно «включаются» выбор и метка
+        bc = _blend_hex(p["accent_hi"], p["slot_border"], hv)
+        bw = 1
+        bg = _blend_hex(p["surface_hi"], p["slot_bg"], hv)
+        if mark > 0.001:
+            bc = _blend_hex(p["danger"], bc, mark)
+            bg = _blend_hex(_blend_hex(p["danger"], p["slot_bg"], 0.10), bg, mark)
+            bw = max(bw, 1 + round(mark))
+        if sel > 0.001:
+            bc = _blend_hex(p["accent"], bc, sel)
+            bg = _blend_hex(p["accent_soft"], bg, sel)
+            bw = max(bw, 1 + round(sel))
 
         if self._flash > 0.01 and not self.selected and not self.marked:
             bc = _blend_hex(p["accent_hi"], bc, self._flash)
@@ -1037,14 +1266,18 @@ class HoverButton(tk.Button):
         self.bind("<Leave>", self._on_leave)
 
     def _on_enter(self, _):
-        self.config(bg=self._hover_bg)
+        anim.animate_color(self, None, self._hover_bg, ms=110, prop="bg",
+                           key=(id(self), "hover_bg"))
         if self._hover_fg:
-            self.config(fg=self._hover_fg)
+            anim.animate_color(self, None, self._hover_fg, ms=110, prop="fg",
+                               key=(id(self), "hover_fg"))
 
     def _on_leave(self, _):
-        self.config(bg=self._normal_bg)
+        anim.animate_color(self, None, self._normal_bg, ms=150, prop="bg",
+                           key=(id(self), "hover_bg"))
         if self._normal_fg:
-            self.config(fg=self._normal_fg)
+            anim.animate_color(self, None, self._normal_fg, ms=150, prop="fg",
+                               key=(id(self), "hover_fg"))
 
 
 # ==============================================================
@@ -1178,8 +1411,9 @@ class AnimatedStatusBar(tk.Canvas):
 
         self.bind("<Configure>", self._on_resize)
         self.bind("<Destroy>", self._on_destroy)
+        self.bind("<Map>", lambda e: self._kick(), add="+")
 
-        self._schedule_tick()
+        self._kick()
 
     def set_status(self, text, state="ready"):
         if state != self._state:
@@ -1191,6 +1425,7 @@ class AnimatedStatusBar(tk.Canvas):
 
         self._text = text
         self._state = state
+        self._kick()
 
     def set_progress(self, value):
         was_none = self._progress is None
@@ -1217,16 +1452,42 @@ class AnimatedStatusBar(tk.Canvas):
             self._progress = value
         else:
             self._progress = value
+        self._kick()
 
     def set_metrics(self, metrics):
         self._metrics = list(metrics)
+        self._kick()
+
+    # ---------------------------------------------------- ленивый таймер
+    def _counters_moving(self):
+        for k, v in self._metrics:
+            if not isinstance(v, (int, float)) or isinstance(v, bool):
+                continue
+            if abs(self._shown.get(k, 0) - v) > 0.05:
+                return True
+        return False
+
+    def _needs_frames(self):
+        """Кадры нужны только когда что-то реально меняется."""
+        return bool(self._running and (
+            self._state == "busy" or self._ripple > 0 or self._rings
+            or self._counters_moving()))
+
+    def _kick(self):
+        """Разбудить таймер (или нарисовать статичный кадр, если он не нужен)."""
+        if not self._running:
+            return
+        if self._needs_frames():
+            self._schedule_tick()
+        else:
+            self._redraw()
 
     def _advance_counters(self):
         """Числа плавно «докручиваются» до нового значения (count-up)."""
         for k, v in self._metrics:
             if not isinstance(v, (int, float)):
                 continue
-            cur = self._shown.get(k, v)
+            cur = self._shown.get(k, 0)
             if anim.effects_enabled():
                 nxt = cur + (v - cur) * 0.35
                 self._shown[k] = v if abs(v - nxt) < 0.05 else nxt
@@ -1243,7 +1504,7 @@ class AnimatedStatusBar(tk.Canvas):
             self._job = None
 
     def _schedule_tick(self):
-        if not self._running:
+        if not self._running or self._job is not None:
             return
         try:
             self._job = self.after(50, self._tick)
@@ -1261,8 +1522,7 @@ class AnimatedStatusBar(tk.Canvas):
                 return
 
             if not self.winfo_ismapped():
-                # окно свёрнуто/раздел скрыт — анимацию не считаем
-                self._schedule_tick()
+                # окно свёрнуто/раздел скрыт — таймер останавливаем совсем
                 return
 
             self._phase = (self._phase + 0.035) % 1.0
@@ -1294,7 +1554,8 @@ class AnimatedStatusBar(tk.Canvas):
                 self.stop()
                 return
 
-        self._schedule_tick()
+        if self._needs_frames():
+            self._schedule_tick()
 
     def _on_destroy(self, event):
         if event.widget is self:
@@ -1305,6 +1566,8 @@ class AnimatedStatusBar(tk.Canvas):
         for pt in self._particles:
             if pt.x > self._width:
                 pt.x = random.uniform(0, self._width)
+        self._redraw()
+        self._kick()
 
     def _redraw(self):
         self.delete("all")
@@ -1593,7 +1856,7 @@ class SegmentedControl(tk.Canvas):
             self._tw = sw + (w - sw) * t
             self._redraw()
 
-        anim.get(self).animate(260, upd, easing=anim.ease_out_back,
+        anim.get(self).animate(210, upd, easing=anim.ease_out_cubic,
                                on_done=lambda: upd(1.0),
                                key=(id(self), "thumb"))
 
@@ -1664,7 +1927,7 @@ class ChipToggle(tk.Label):
         self.bind("<Button-1>", lambda e: self.toggle())
         self.bind("<Enter>", lambda e: self._hover(True))
         self.bind("<Leave>", lambda e: self._hover(False))
-        self._restyle()
+        self._restyle(animate=False)
 
     def get(self):
         return self._on
@@ -1683,14 +1946,21 @@ class ChipToggle(tk.Label):
         self._hv = v
         self._restyle()
 
-    def _restyle(self):
+    def _restyle(self, animate=True):
         p = self.p
         if self._on:
-            self.configure(bg=p["accent"], fg="#ffffff")
+            bg, fg = p["accent"], "#ffffff"
         elif self._hv:
-            self.configure(bg=p["surface_hi"], fg=p["text"])
+            bg, fg = p["surface_hi"], p["text"]
         else:
-            self.configure(bg=p["surface_alt"], fg=p["text_dim"])
+            bg, fg = p["surface_alt"], p["text_dim"]
+        if not animate:
+            self.configure(bg=bg, fg=fg)
+            return
+        anim.animate_color(self, None, bg, ms=120, prop="bg",
+                           key=(id(self), "chip_bg"))
+        anim.animate_color(self, None, fg, ms=120, prop="fg",
+                           key=(id(self), "chip_fg"))
 
 
 # ==============================================================
@@ -1735,7 +2005,9 @@ class CaptionEntry(tk.Frame):
 
     def _focus(self, on):
         try:
-            self.configure(bg=self.p["accent"] if on else self.p["slot_border"])
+            anim.animate_color(self, None,
+                               self.p["accent"] if on else self.p["slot_border"],
+                               ms=140, prop="bg", key=(id(self), "focus"))
         except tk.TclError:
             pass
 

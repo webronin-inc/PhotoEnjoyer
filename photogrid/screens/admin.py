@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from .. import icons
+from .. import fx, icons
 from ..account import library as lib
 from ..account.api import ApiError, NetworkError
 from ..ui_widgets import SegmentedControl, _blend_hex, enable_mousewheel, rounded_rect
@@ -643,12 +643,19 @@ def build_admin_view(parent, app):
 
     def show(*_):
         key = tab_var.get()
-        for k, fr in pages.items():
-            fr.pack_forget()
-        if key not in pages:
-            pages[key] = builders[key](tk.Frame(holder, bg=p["bg"]))
-        pages[key].pack(fill=tk.BOTH, expand=True)
-        pages[key].refresh()
+
+        def swap():
+            for k, fr in pages.items():
+                fr.pack_forget()
+            if key not in pages:
+                pages[key] = builders[key](tk.Frame(holder, bg=p["bg"]))
+            pages[key].pack(fill=tk.BOTH, expand=True)
+            pages[key].refresh()
+
+        # смена вкладки: мягкое перекрёстное затухание через фон + выезд 12 px
+        fx.crossfade_swap(
+            holder, swap, p["bg"], ms=170,
+            after=lambda: fx.panel_in(pages.get(key), dy=12, ms=220))
 
     tab_var.trace_add("write", show)
     root.refresh = lambda: show()

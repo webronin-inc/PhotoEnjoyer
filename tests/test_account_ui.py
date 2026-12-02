@@ -6,6 +6,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
@@ -317,6 +318,18 @@ def _walk(w):
         yield from _walk(c)
 
 
+def test_privacy_text_is_human_and_complete():
+    """Политика: что храним, зачем, где, сколько и как удалить — без канцелярита."""
+    from photogrid import legal
+    text = legal.PRIVACY_TEXT.lower()
+    for part in ("логин", "хеш пароля", "устройств", "запуск", "ошиб",
+                 "фотографии", "где хранится", "сколько живёт", "удалить аккаунт"):
+        assert part in text, f"в политике нет пункта: {part}"
+    assert "то собирается" not in text
+    assert "мы собираем о вас всё" not in text
+    assert legal.PRIVACY_TITLE.lower().startswith("политика")
+
+
 def test_plural_forms_for_pack_cards():
     from photogrid.screens.library import _plural
     f = ("шаблон", "шаблона", "шаблонов")
@@ -333,5 +346,114 @@ def test_network_error_offers_recovery_download_page(world):
     ls._submit()
     assert pump_until(world.root, lambda: ls.steps.state["network"][0] == "fail", 8)
     pump(world.root, 0.3)
-    texts = [w.cget("text") for w in _walk(ls.extra) if w.winfo_class() == "Button"]
-    assert "Повторить" in texts and "Страница загрузки" in texts
+    texts = [w.cget("text") for w in _walk(ls.actions) if w.winfo_class() == "Button"]
+    assert "Повторить" in texts and "Страница загрузки" in texts and "Назад" in texts
+
+
+def test_login_error_buttons_visible_at_960x620(world):
+    """Нижняя панель (кнопки ошибки) целиком в окне 960×620, а не за краем."""
+    world.root.geometry("960x620+0+0")
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.3)
+    ls._begin_checks("Входим…")
+    pump(world.root, 0.1)
+    ls._on_gate_error(gate.GateError(
+        "network", "Нет связи с сервером. Проверьте интернет.", "network", "retry"))
+    pump(world.root, 0.3)
+    assert world.root.winfo_height() == 620
+    buttons = [w for w in _walk(ls.actions) if w.winfo_class() == "Button"]
+    assert buttons, "кнопки нижней панели должны существовать"
+    win_bottom = world.root.winfo_rooty() + world.root.winfo_height()
+    win_right = world.root.winfo_rootx() + world.root.winfo_width()
+    for b in buttons:
+        assert b.winfo_ismapped(), f"кнопка {b.cget('text')!r} не показана"
+        bottom = b.winfo_rooty() + b.winfo_height()
+        right = b.winfo_rootx() + b.winfo_width()
+        assert bottom <= win_bottom, f"кнопка {b.cget('text')!r} обрезана снизу"
+        assert right <= win_right, f"кнопка {b.cget('text')!r} обрезана справа"
+        assert b.winfo_width() > 40, f"кнопка {b.cget('text')!r} сжата до нечитаемой"
+    # и основная кнопка формы тоже на месте
+    ls._back()
+    pump(world.root, 0.2)
+    assert ls.submit.winfo_ismapped()
+    assert ls.submit.winfo_rooty() + ls.submit.winfo_height() <= win_bottom
+
+
+def test_login_maintenance_blocks_auth_and_shows_server_text(world):
+    text = "Обновляем сервер до новой версии. Вернёмся через 20 минут."
+    world.admin_api.admin("POST", "/settings",
+                          {"maintenance": True, "maintenance_text": text,
+                           "support_contact": "help@eco-buro.ru"})
+    ls = _login_screen(world, resume=False)
+    assert pump_until(world.root, lambda: ls.view == "maintenance", 8)
+    pump(world.root, 0.2)
+    # отдельный блок техработ, а не список проверок
+    assert ls.f_maint.winfo_ismapped()
+    assert "технические работы" in ls.maint_title.cget("text").lower()
+    assert text in ls.maint_text.cget("text")
+    assert "help@eco-buro.ru" in ls.maint_facts.cget("text")
+    # вход и регистрация заблокированы
+    assert len(ls.auth_buttons) == 2
+    for b in ls.auth_buttons:
+        assert str(b.cget("state")) == "disabled"
+        assert b.winfo_ismapped()
+    assert str(ls.maint_retry.cget("state")) == "normal"
+    assert ls.maint_retry.winfo_ismapped()
+    # главная кнопка на время работ — заблокированная «Войти», а не форма
+    assert str(ls.submit.cget("state")) == "disabled"
+    assert ls.submit.winfo_ismapped()
+    assert ls.view == "maintenance" and not ls.steps.winfo_ismapped()
+    # «Повторить» после окончания работ возвращает форму
+    world.admin_api.admin("POST", "/settings", {"maintenance": False})
+    ls._retry_status()
+    assert pump_until(world.root, lambda: not ls._maintenance and ls.view == "login", 8)
+    pump(world.root, 0.2)
+    assert ls.submit.winfo_ismapped() and ls.tabs.winfo_ismapped()
+
+
+def test_login_fields_support_cyrillic_ctrl_shortcuts(world):
+    """Ctrl+М (V), Ctrl+С (C), Ctrl+Ф (A) работают с русской раскладкой."""
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.3)
+    ent = ls.in_user.entry
+    ent.focus_force()
+    world.root.update()
+    world.root.clipboard_clear()
+    world.root.clipboard_append("вставлено")
+    assert world.root._hotkey_handler(SimpleNamespace(
+        keysym="Cyrillic_em", keycode=86 if sys.platform == "win32" else 0,
+        char="м", state=4, widget=ent)) == "break"
+    pump(world.root, 0.1)
+    assert ent.get() == "вставлено", "Ctrl+М должен вставлять текст"
+    # Ctrl+Ф — выделить всё (латинский Ctrl+A)
+    assert world.root._hotkey_handler(SimpleNamespace(
+        keysym="Cyrillic_ef", keycode=65 if sys.platform == "win32" else 0,
+        char="ф", state=4, widget=ent)) == "break"
+    pump(world.root, 0.1)
+    assert ent.selection_present() and ent.index("sel.first") == 0
+    # Ctrl+С — копировать (латинский Ctrl+C)
+    world.root.clipboard_clear()
+    assert world.root._hotkey_handler(SimpleNamespace(
+        keysym="Cyrillic_es", keycode=67 if sys.platform == "win32" else 0,
+        char="с", state=4, widget=ent)) == "break"
+    pump(world.root, 0.1)
+    assert world.root.clipboard_get() == "вставлено"
+    # На латинской раскладке обработчик ничего не переводит: Ctrl+V — штатный Tk
+    world.root.clipboard_clear()
+    world.root.clipboard_append("latin")
+    ent.delete(0, tk.END)
+    assert world.root._hotkey_handler(SimpleNamespace(
+        keysym="v", keycode=86 if sys.platform == "win32" else 0,
+        char="v", state=4, widget=ent)) is None
+    ent.event_generate("<<Paste>>")
+    pump(world.root, 0.1)
+    assert ent.get() == "latin"
+    # Ctrl+Ы — это физическая Ctrl+S (сохранение), а не вставка: проверяем,
+    # что латинская привязка <Control-s> действительно срабатывает
+    hits = []
+    ent.bind("<Control-s>", lambda e: hits.append("s"))
+    assert world.root._hotkey_handler(SimpleNamespace(
+        keysym="Cyrillic_yeru", keycode=83 if sys.platform == "win32" else 0,
+        char="ы", state=4, widget=ent)) == "break"
+    pump(world.root, 0.1)
+    assert hits == ["s"], "Ctrl+Ы должен работать как Ctrl+S"

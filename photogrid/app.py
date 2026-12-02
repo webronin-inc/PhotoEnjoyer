@@ -17,7 +17,9 @@ from . import anim, branding, fx, hotkeys, icons, popup
 from .toast import ToastManager
 from .core import build_collage
 from .theme import apply_theme, DARK, LIGHT
-from .window_chrome import schedule_dark_titlebar
+from .window_chrome import (apply_dark_titlebar,
+                            apply_dark_titlebar_to_toplevels,
+                            schedule_dark_titlebar)
 from .ui_widgets import (
     HoverButton, Slot, LogoMark, IconButton, ColorSwatch,
     SegmentedControl, CaptionEntry, neon_color, NEON_LEVELS,
@@ -50,6 +52,12 @@ class App:
                                caption_color=self.palette["bg"],
                                text_color=self.palette["text"],
                                border_color=self.palette["border"])
+        # все диалоги/Toplevel редактора получают тот же титул автоматически
+        apply_dark_titlebar_to_toplevels(
+            self.root, dark=self.palette is DARK,
+            caption_color=self.palette["bg"],
+            text_color=self.palette["text"],
+            border_color=self.palette["border"])
 
         # ---- состояние ----
         _cols, _rows = LAYOUTS.get(self.config["layout"], (2, 2))
@@ -1473,6 +1481,16 @@ class App:
 
         self.palette = DARK if self.config["theme"] == "dark" else LIGHT
         self.ttk = apply_theme(self.root, self.config["theme"])
+        # после смены темы обновляем и титул, и цвета для будущих диалогов
+        apply_dark_titlebar(self.root, dark=self.palette is DARK,
+                            caption_color=self.palette["bg"],
+                            text_color=self.palette["text"],
+                            border_color=self.palette["border"])
+        apply_dark_titlebar_to_toplevels(
+            self.root, dark=self.palette is DARK,
+            caption_color=self.palette["bg"],
+            text_color=self.palette["text"],
+            border_color=self.palette["border"])
         self.toasts = ToastManager(self.root, self.palette)
 
         self.rail_buttons = {}
@@ -2134,6 +2152,219 @@ def _skip_hub():
         a in sys.argv for a in ("--photo", "--check-updates"))
 
 
+class _HubServiceHost:
+    """Мини-хост для служебных окон из меню приложений.
+
+    Поднимать полноценный App ради «Настроек» слишком дорого: он собирает
+    редактор и загружает плагины. Здесь есть только то, что нужно существующим
+    окнам screens/settings.py, screens/about.py, screens/admin.py и
+    plugins/updater_ui.py: конфиг, палитра, тосты и фоновые задачи. Сами окна
+    не переписываются — app.py вызывает те же функции, что и редактор.
+    """
+
+    def __init__(self, root, session):
+        self.root = root
+        self.session = session
+        self.config = Config()
+        self.palette = DARK if self.config["theme"] == "dark" else LIGHT
+        self.plugin_flags = {}
+        self.toasts = ToastManager(root, self.palette)
+        # фоновые задачи админки: очередь + опрос в главном потоке (как App)
+        self._task_queue = queue.Queue()
+        self._tasks_running = 0
+        self._task_poll = None
+        apply_theme(root, self.config["theme"])
+        root.configure(bg=self.palette["bg"])
+        # диалоги, созданные из меню, тоже получают тёмный титул
+        apply_dark_titlebar_to_toplevels(
+            root, dark=self.palette is DARK,
+            caption_color=self.palette["bg"],
+            text_color=self.palette["text"],
+            border_color=self.palette["border"])
+
+    # ---- сервисный интерфейс, который ожидают окна редактора
+    def set_status(self, text):
+        """В меню нет статус-бара — показываем короткий тост."""
+        try:
+            self.toasts.show(str(text), kind="info")
+        except Exception:
+            pass
+
+    def run_task(self, work, on_done=None, on_error=None):
+        """Фоновая задача с возвратом результата в главный поток (как App)."""
+        self._tasks_running += 1
+
+        def runner():
+            try:
+                result = work()
+            except BaseException as exc:            # noqa: BLE001 — в UI
+                self._task_queue.put((on_error, exc, True))
+                return
+            self._task_queue.put((on_done, result, False))
+
+        threading.Thread(target=runner, daemon=True).start()
+        self._ensure_task_poll()
+
+    def _ensure_task_poll(self):
+        if self._task_poll is None:
+            try:
+                self._task_poll = self.root.after(20, self._poll_tasks)
+            except Exception:
+                self._task_poll = None
+
+    def _poll_tasks(self):
+        self._task_poll = None
+        while True:
+            try:
+                callback, value, is_error = self._task_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._tasks_running = max(0, self._tasks_running - 1)
+            if callback is None:
+                continue
+            try:
+                callback(value)
+            except Exception as exc:
+                print(f"[hub-task] ошибка обработчика: {exc!r}")
+        if self._tasks_running > 0:
+            self._ensure_task_poll()
+
+    def reload_ui(self):
+        """Смена темы в настройках: применяем палитру к меню и будущим окнам."""
+        self.palette = DARK if self.config["theme"] == "dark" else LIGHT
+        apply_theme(self.root, self.config["theme"])
+        self.toasts.palette = self.palette
+        apply_dark_titlebar_to_toplevels(
+            self.root, dark=self.palette is DARK,
+            caption_color=self.palette["bg"],
+            text_color=self.palette["text"],
+            border_color=self.palette["border"])
+
+    def reset_settings(self, confirm=True):
+        """Сброс настроек так же, как в редакторе (тема не сбрасывается)."""
+        if confirm:
+            from tkinter import messagebox
+            if not messagebox.askyesno("Сброс", "Сбросить все настройки по умолчанию?"):
+                return
+        for key, value in DEFAULTS.items():
+            if key != "theme":
+                self.config[key] = value
+        anim.set_level(self.config["anim_level"])
+        self.config.save()
+
+    def copy_collage_to_clipboard(self):
+        """В меню нет коллажа — подсказываем, где это сделать."""
+        return "Коллаж собирается в редакторе: откройте «Фото» и скопируйте его там."
+
+    def close(self):
+        try:
+            self.config.save()
+        except Exception:
+            pass
+
+    def on_close(self):
+        """Закрытие приложения из установщика обновления (как App.on_close)."""
+        self.close()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    # ---- окна, которые раньше открывались из рельса редактора
+    def show_settings(self):
+        from .screens.settings import open_settings_dialog
+        open_settings_dialog(self)
+
+    def show_about(self):
+        from .screens.about import show_about
+        return show_about(self)
+
+    def _on_update_click(self):
+        from .plugins import updater_ui
+        updater_ui.open_update_dialog(self)
+
+    def check_updates(self):
+        self._on_update_click()
+
+    def show_admin(self):
+        """Админка отдельным окном: внутри меню для неё нет места."""
+        from .screens.admin import build_admin_view
+        p = self.palette
+        top = fx.toplevel(self.root)
+        top.title(f"Админка — {branding.APP_NAME}")
+        top.configure(bg=p["bg"])
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w = min(1240, max(900, int(sw * 0.86)))
+        h = min(880, max(640, int(sh * 0.86)))
+        try:
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+            top.geometry(f"{w}x{h}+{x}+{y}")
+        except tk.TclError:
+            top.geometry(f"{w}x{h}")
+        top.minsize(820, 560)
+        top.transient(self.root)
+
+        holder = tk.Frame(top, bg=p["bg"])
+        holder.pack(fill=tk.BOTH, expand=True)
+        view = build_admin_view(holder, self)
+        view.pack(fill=tk.BOTH, expand=True)
+
+        bar = tk.Frame(top, bg=p["bg"])
+        bar.pack(fill=tk.X, padx=12, pady=(0, 10))
+        GradientButton(bar, p, text="Назад в меню", height=36,
+                       command=top.destroy).pack(side=tk.RIGHT)
+
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.protocol("WM_DELETE_WINDOW", top.destroy)
+        return top
+
+
+def _wait_for_window(root, top):
+    """Ждёт закрытия окна; ошибки разрушенного Tk не считаются сбоем."""
+    if top is None:
+        # settings.py создаёт окно внутри функции и не возвращает его
+        for child in root.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                try:
+                    if child.wm_overrideredirect():
+                        continue
+                except tk.TclError:
+                    continue
+                _wait_for_window(root, child)
+                return
+        return
+    try:
+        if top.winfo_exists():
+            root.wait_window(top)
+    except tk.TclError:
+        pass
+
+
+def _run_hub_action(name, root, session):
+    """Выполняет служебное действие из HubScreen и ждёт закрытия его окна.
+
+    «Обновление» не ждём: проверка идёт в фоне, а диалог/сообщение сами
+    модальны — меню спокойно возвращается на экран.
+    """
+    host = _HubServiceHost(root, session)
+    try:
+        if name == "settings":
+            host.show_settings()
+            _wait_for_window(root, None)
+        elif name == "about":
+            _wait_for_window(root, host.show_about())
+        elif name == "admin":
+            _wait_for_window(root, host.show_admin())
+        elif name == "update":
+            host.check_updates()
+        else:
+            print(f"[hub] неизвестное действие: {name!r}")
+    finally:
+        host.close()
+
+
 def _relaunch_process():
     """Запускает новый экземпляр программы (сам процесс завершается снаружи)."""
     import subprocess
@@ -2158,6 +2389,11 @@ def run():
 
     # тёмная полоса заголовка для всех экранов, включая окно входа
     schedule_dark_titlebar(root)
+    # ...и для всех будущих Toplevel/диалогов (настройки, «О программе»,
+    # админка, подтверждения) — перехватчик ставится один раз при старте
+    apply_dark_titlebar_to_toplevels(
+        root, caption_color=DARK["bg"], text_color=DARK["text"],
+        border_color=DARK["border"])
 
     # ---- вход: включается, когда указан адрес сервера и есть открытый ключ ----
     session = None
@@ -2175,7 +2411,28 @@ def run():
     # ---- общее меню: выбор приложения («Фото» / «Word») ----
     if not _skip_hub():
         from .launcher.hub import HubScreen
-        choice = HubScreen(root, session).run()
+        while True:
+            hub = HubScreen(root, session)
+            try:
+                choice = hub.run()
+            except tk.TclError:                  # окно закрыли во время действия
+                return
+            # меню вернуло служебное действие — выполняем его и снова в меню
+            if isinstance(choice, tuple) and choice and choice[0] == "action":
+                try:
+                    _run_hub_action(choice[1], root, session)
+                except Exception as exc:         # сбой окна не должен ломать меню
+                    print(f"[hub] действие «{choice[1]}» не выполнено: {exc!r}")
+                finally:
+                    if hub.result is not None:   # меню ещё на экране
+                        try:
+                            hub._finish()
+                        except Exception:
+                            pass
+                if hub.result is None:           # окно закрыли во время диалога
+                    return
+                continue
+            break
         if choice == "logout":                   # вышли из аккаунта → заново покажем вход
             _relaunch_process()
             try:
