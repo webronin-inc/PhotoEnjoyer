@@ -390,6 +390,7 @@ class HubScreen:
         self._done = tk.BooleanVar(value=False)
         self._finished = False         # меню окончательно закрыто
         self._closed = False
+        self._hub_withdrawn = False    # меню спрятано, пока открыт модуль
         self._panel = None             # последняя открытая панель (совместимость)
         self._panel_window = None      # её окно Toplevel
         self.module_windows = {}       # id модуля -> Toplevel с панелью
@@ -903,7 +904,8 @@ class HubScreen:
         top.withdraw()                     # покажем, когда посчитаем размер
         top.title(f"{title} — {branding.APP_NAME}")
         top.configure(bg=p["bg"])
-        top.transient(self.root)           # поверх меню, но без модальности
+        # transient НЕ ставим: окно модуля не должно прятаться вместе с меню —
+        # на время работы модуля хаб убирается с экрана, а модуль остаётся
         top.protocol("WM_DELETE_WINDOW",
                      lambda: self._close_module_window(module_id, top))
         top.bind("<Escape>", lambda e: self._close_module_window(module_id, top))
@@ -964,8 +966,19 @@ class HubScreen:
                 except Exception:
                     pass
                 top._grow_job = None
+            # окно закрыли напрямую (крестик/Esc/уничтожение) — вернуть меню,
+            # если других окон модулей не осталось
+            if not self.module_windows and getattr(self, "_hub_withdrawn", False):
+                self._focus_hub()
 
         top.bind("<Destroy>", _forget, add="+")
+        # меню убираем с экрана: пока модуль открыт, видно только его окно,
+        # а по «Назад»/крестику меню возвращается на то же место
+        self._hub_withdrawn = True
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
         top.deiconify()
         try:
             panel.start()
@@ -1002,12 +1015,13 @@ class HubScreen:
             pass
 
     def _focus_hub(self):
-        """Возвращает фокус меню после закрытия окна модуля."""
+        """Возвращает меню на экран после закрытия окна модуля."""
         try:
             if not self._finished and self.frame.winfo_exists():
                 self.root.deiconify()
                 self.root.lift()
                 self.root.focus_force()
+                self._hub_withdrawn = False
         except tk.TclError:
             pass
 
@@ -1093,6 +1107,14 @@ class HubScreen:
             return
         self._finished = True
         self._closed = True
+        # если меню было спрятано под окном модуля — вернуть его, иначе окно
+        # приложения «зависнет» невидимым
+        if getattr(self, "_hub_withdrawn", False):
+            try:
+                self.root.deiconify()
+            except tk.TclError:
+                pass
+            self._hub_withdrawn = False
         try:
             self.toasts.clear()
         except Exception:

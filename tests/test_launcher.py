@@ -195,11 +195,12 @@ def test_hub_opens_events_panel_in_window_and_back(world):
     assert pump_until(world.root, lambda: "events" in h.module_windows, 5)
     assert isinstance(top, tk.Toplevel)
     assert type(h._panel).__name__ == "EventsPanel"
-    # меню не перекрыто панелью: оно остаётся видимым на фоне
-    assert h.frame.winfo_ismapped() and h.cv.winfo_ismapped()
+    # меню убрано с экрана, пока открыто окно модуля
+    assert world.root.state() == "withdrawn"
     h._back_from_word()
     assert h._panel is None and "events" not in h.module_windows
-    assert h.frame.winfo_ismapped()
+    world.root.update_idletasks()
+    assert world.root.state() == "normal"
     h._close()
 
 
@@ -213,14 +214,15 @@ def test_hub_opens_kp_and_dogovor_in_separate_windows(world):
         assert isinstance(top, tk.Toplevel)
         panels = [w for w in _walk(top) if type(w).__name__ == "DocumentsPanel"]
         assert panels and getattr(panels[0], "kind", kind) == kind
-        assert h.frame.winfo_ismapped()
+        assert world.root.state() == "withdrawn"
         h._back_from_word()
         assert h._panel is None and kind not in h.module_windows
+        assert world.root.state() == "normal"
         h._close()
 
 
 def test_kp_card_opens_toplevel_and_hub_stays_visible(world):
-    """(а) «КП» — отдельное окно с DocumentsPanel, меню остаётся на экране."""
+    """(а) «КП» — отдельное окно, а меню на время работы модуля скрыто."""
     pytest.importorskip("docx")
     h = HubScreen(world.root, None)
     pump(world.root, 0.4)
@@ -231,10 +233,13 @@ def test_kp_card_opens_toplevel_and_hub_stays_visible(world):
     assert isinstance(top, tk.Toplevel)
     assert top is not world.root
     assert [w for w in _walk(top) if type(w).__name__ == "DocumentsPanel"]
-    # окно не меньше прежней панели 920×580, меню видно и не спрятано
+    # окно не меньше прежней панели 920×580, меню на это время убрано
     assert top.winfo_width() >= 920 and top.winfo_height() >= 580
-    assert h.frame.winfo_ismapped() and h.cv.winfo_ismapped()
+    assert world.root.state() == "withdrawn"
     assert not h._finished
+    h._back_from_word()
+    world.root.update_idletasks()
+    assert world.root.state() == "normal"
     h._close()
 
 
@@ -249,6 +254,7 @@ def test_closing_module_window_keeps_hub_working(world):
     h.module_windows["kp"].destroy()
     pump(world.root, 0.2)
     assert "kp" not in h.module_windows
+    assert world.root.state() == "normal"
     assert h.frame.winfo_ismapped() and not h._finished
 
     # меню по-прежнему возвращает выбор, как будто окна модуля не было
@@ -505,3 +511,4 @@ def test_new_toplevel_gets_dark_titlebar_automatically(world, monkeypatch):
     pump(world.root, 0.3)
     assert top in calls
     top.destroy()
+

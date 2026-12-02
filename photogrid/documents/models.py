@@ -979,12 +979,16 @@ def _organization_sro_file() -> Path | None:
     folders = (
         _project_root() / "media" / "experts" / "_Организация",
         data_dir() / "experts" / "_Организация",
+        data_dir() / "sro",
     )
     for folder in folders:
         if not folder.is_dir():
             continue
         for item in sorted(folder.iterdir()):
-            if item.is_file() and "сро" in item.name.lower():
+            if not item.is_file():
+                continue
+            low = item.name.lower()
+            if "сро" in low or "sro" in low:
                 return item.resolve()
     return None
 
@@ -1000,6 +1004,11 @@ def sro_document(firm, experts=()) -> Path | None:
         firm = get_firm(firm)
     if firm.sro_file is not None:
         return firm.sro_file
+    # свидетельство конкретной организации: data/sro/sro_ooo.jpg и т.п.
+    for ext in ("jpg", "jpeg", "png", "pdf"):
+        candidate = data_dir() / "sro" / f"sro_{firm.key}.{ext}"
+        if candidate.exists():
+            return candidate.resolve()
     text = (firm.sro_text or "").strip()
     if firm.sro_is_member and text and text != "TODO":
         organisation = _organization_sro_file()
