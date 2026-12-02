@@ -1,10 +1,10 @@
 {
-  "version": "1.0.0.3",
+  "version": "1.0.0.4",
   "release_date": "2026-12-02",
   "homepage": "https://github.com/webronin-inc/PhotoEnjoyer",
-  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.0.0.3/EcoBuroSystem-Setup-1.0.0.3.exe",
-  "sha256": "6bf18d3227b3c22762cd1c3c5949191769cda67be3b77b2c6c4135df0a4ee68b",
+  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.0.0.4/EcoBuroSystem-Setup-1.0.0.4.exe",
+  "sha256": "63cf27ffeee4dfe1754036e6ab624abc214a9eb3d474848a3dea34dd80e3e634",
   "notes": "Обновление",
   "plugins": [],
-  "signature": "o2Ju13u8Swwn7Z2wo7aO/Po5U0t137VBAWlgi//H73cfNO/G8knIU0r0Ou5B9oPckUZkX5bWPuonucIuekKuBQ=="
+  "signature": "2xqmYbJyvck+NQ8vlgS+WK3FPh3udmH/E3aW0mnTBZI5uf3qIFnZJ/aJfx/sOwBKhvJV4eiSu2NKXGWZnHtmAA=="
 }
