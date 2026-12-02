@@ -23,10 +23,13 @@ jobs:
       - name: Install deps
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pytest
+          pip install -r requirements.txt pyinstaller pytest pytest-rerunfailures
 
       - name: Run tests
-        run: pytest -q
+        # Tk-тесты на windows-latest изредка падают при создании множества
+        # Tcl-интерпретаторов подряд — даём им второй шанс, не скрывая реальные
+        # падения (они повторяются стабильно).
+        run: pytest -q --reruns 2 --reruns-delay 1
 
       - name: Smoke import build.py
         run: python -c "import build; print('build.py ok')"

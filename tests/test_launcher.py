@@ -100,9 +100,12 @@ def _open_panel(world, script, session=None):
 
 
 def test_registry_has_photo_and_word():
-    assert [m.id for m in registry.MODULES] == ["photo", "word", "kp", "dogovor", "events"]
+    assert [m.id for m in registry.MODULES] == ["photo", "word", "kp", "dogovor",
+                                                "events", "ai"]
     assert registry.by_id("word").windows_only and registry.by_id("photo").available
     assert registry.by_id("kp").available and registry.by_id("events").available
+    ai = registry.by_id("ai")
+    assert ai.available and ai.icon == "wand" and ai.hue == "cyan"
 
 
 def test_hub_returns_photo_when_photo_card_clicked(world):
@@ -219,6 +222,27 @@ def test_hub_opens_kp_and_dogovor_in_separate_windows(world):
         assert h._panel is None and kind not in h.module_windows
         assert world.root.state() == "normal"
         h._close()
+
+
+def test_hub_opens_ai_panel_in_window_and_back(world):
+    """Карточка «AI-ассистент» открывает окно чата, как КП/Договор."""
+    h = HubScreen(world.root, None)
+    pump(world.root, 0.4)
+    ai = next(c for c in h.cards if c.module.id == "ai")
+    ai.on_click()
+    assert pump_until(world.root, lambda: "ai" in h.module_windows, 5)
+    top = h.module_windows["ai"]
+    assert isinstance(top, tk.Toplevel)
+    panels = [w for w in _walk(top) if type(w).__name__ == "AiChatPanel"]
+    assert panels
+    # окно не меньше 700×560, меню на это время убрано
+    assert top.winfo_width() >= 700 and top.winfo_height() >= 560
+    assert world.root.state() == "withdrawn"
+    h._back_from_word()
+    assert h._panel is None and "ai" not in h.module_windows
+    world.root.update_idletasks()
+    assert world.root.state() == "normal"
+    h._close()
 
 
 def test_kp_card_opens_toplevel_and_hub_stays_visible(world):

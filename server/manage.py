@@ -5,9 +5,11 @@
     python -m server.manage make-keys 5 --days 30 --devices 1 --plan "Стандарт"
     python -m server.manage public-key        # вставить в photogrid/license_pub.pem
     python -m server.manage stats
+    python -m server.manage set ai_enabled 1  # настройки сервера и AI-ассистента
     python -m server.manage set maintenance 1
 
 Каталог данных: переменная окружения PE_DATA_DIR (по умолчанию ~/photoenjoyer_data).
+Ключ DeepSeek API в базу не пишется — только переменная окружения DEEPSEEK_API_KEY.
 """
 import argparse
 import getpass
@@ -70,9 +72,15 @@ def main(argv=None):
         print("пользователей:", q("SELECT COUNT(*) FROM users WHERE role='user'"))
         print("ключей свободно:", q("SELECT COUNT(*) FROM license_keys WHERE used_by IS NULL AND revoked=0"))
         print("событий:", q("SELECT COUNT(*) FROM events"))
+        ai_on = db.get_settings(con).get("ai_enabled") == "1"
+        print("AI-ассистент:", "включён" if ai_on else "выключен")
+        print("AI-кошельков:", q("SELECT COUNT(*) FROM ai_wallet"))
+        print("AI-баланс всего:", q("SELECT COALESCE(SUM(balance), 0) FROM ai_wallet"))
+        print("AI-заявок ждут:", q("SELECT COUNT(*) FROM ai_topup WHERE status='pending'"))
+        print("AI-запросов:", q("SELECT COUNT(*) FROM ai_usage"))
     elif args.cmd == "set":
-        if args.key not in db.DEFAULT_SETTINGS:
-            sys.exit("Допустимые ключи: " + ", ".join(db.DEFAULT_SETTINGS))
+        if args.key not in db.ALL_SETTINGS:
+            sys.exit("Допустимые ключи: " + ", ".join(db.ALL_SETTINGS))
         db.set_setting(con, args.key, args.value)
         con.commit()
         print("OK")

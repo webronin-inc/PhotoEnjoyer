@@ -23,7 +23,7 @@ import traceback
 import zipfile
 from urllib.parse import parse_qs, unquote
 
-from . import db, security
+from . import ai, db, security
 
 API = "/api/v1"
 TOKEN_TTL = 7 * 24 * 3600                 # «льготный» срок работы без сети
@@ -134,7 +134,21 @@ class App:
             (username, security.hash_password(password), role, db.now(), max_devices,
              1 if role == "admin" else 0))
         con.commit()
-        return con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        user = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        # приветственный баланс AI — тому, кто создан при включённом ассистенте
+        self._ai_welcome(con, user)
+        con.commit()
+        return user
+
+    def _ai_welcome(self, con, user):
+        """Начисляет ai_trial_tokens новому пользователю, если AI включён."""
+        s = ai.settings(con)
+        if s["ai_enabled"] != "1":
+            return 0
+        n = ai.as_int(s["ai_trial_tokens"])
+        if n <= 0:
+            return 0
+        return ai.wallet_add(con, user["id"], n)
 
     def route(self, method, pattern):
         rx = re.compile("^" + re.sub(r"<(\w+)>", r"(?P<\1>[^/]+)", pattern) + "$")
@@ -150,6 +164,10 @@ class App:
         try:
             status, payload, headers = self.dispatch(req, con)
         except HttpError as e:
+            status = e.status
+            payload = {"ok": False, "error": e.code, "message": e.message, **e.extra}
+            headers = {}
+        except ai.AiError as e:
             status = e.status
             payload = {"ok": False, "error": e.code, "message": e.message, **e.extra}
             headers = {}
@@ -371,6 +389,7 @@ class App:
                 "INSERT INTO users(username, pw, created_at, max_devices) VALUES(?,?,?,?)",
                 (username, security.hash_password(password), db.now(), row["max_devices"]))
             user = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            self._ai_welcome(con, user)
             self._apply_key(con, user, row)
             hwid = self._bind_device(con, user, b)
             self.log_event(con, user["id"], "register", str(b.get("app_version", "")), None, req.ip)
@@ -553,6 +572,7 @@ class App:
             return {"manifest": token, "server_time": now}
 
         self._register_admin_routes()
+        self._register_ai_routes()
 
     # ------------------------------------------------------------ лицензии
     def _apply_key(self, con, user, key_row):
@@ -576,6 +596,10 @@ class App:
     def _delete_user(self, con, uid):
         con.execute("DELETE FROM devices WHERE user_id=?", (uid,))
         con.execute("DELETE FROM events WHERE user_id=?", (uid,))
+        # данные AI-ассистента удаляются вместе с аккаунтом
+        con.execute("DELETE FROM ai_wallet WHERE user_id=?", (uid,))
+        con.execute("DELETE FROM ai_usage WHERE user_id=?", (uid,))
+        con.execute("DELETE FROM ai_topup WHERE user_id=?", (uid,))
         con.execute("UPDATE license_keys SET used_by=NULL WHERE used_by=?", (uid,))
         con.execute("DELETE FROM users WHERE id=?", (uid,))
 
@@ -905,6 +929,178 @@ class App:
             con.commit()
             return {}
 
+    # ------------------------------------------------------------ AI-ассистент
+    def _register_ai_routes(self):
+        """Чат, кошелёк, заявки на пополнение и настройки AI-ассистента."""
+        r = self.route
+        A = API + "/admin"
+        # допустимые диапазоны числовых настроек
+        num_limits = {"ai_trial_tokens": (0, 10 ** 9),
+                      "ai_rub_per_million": (1, 10 ** 6),
+                      "ai_max_tokens": (1, 393216),      # предел DeepSeek API
+                      "ai_min_charge": (0, 10 ** 6)}
+        text_limits = {"ai_model": 60, "ai_pay_details": 500, "ai_system_prompt": 4000}
+
+        def adm(req, con):
+            return self.auth(req, con, license_required=False, admin=True)
+
+        @r("GET", API + "/ai/state")
+        def ai_state(req, con):
+            user = self.auth(req, con, license_required=False)
+            s = ai.settings(con)
+            general = db.get_settings(con)
+            rows = con.execute(
+                "SELECT id, ts, amount_rub, tokens, note, status FROM ai_topup "
+                "WHERE user_id=? ORDER BY id DESC LIMIT 20", (user["id"],)).fetchall()
+            return {
+                "enabled": s["ai_enabled"] == "1",
+                "balance": ai.wallet_get(con, user["id"]),
+                "model": s["ai_model"],
+                "min_charge": ai.as_int(s["ai_min_charge"], 500),
+                "rub_per_million": ai.as_int(s["ai_rub_per_million"], 150),
+                "pay": {"details": s["ai_pay_details"],
+                        "contact": general.get("support_contact", "")},
+                "requests": [dict(x) for x in rows],
+            }
+
+        @r("POST", API + "/ai/chat")
+        def ai_chat(req, con):
+            user = self.auth(req, con, license_required=False)
+            s = ai.settings(con)
+            if s["ai_enabled"] != "1":
+                raise HttpError(503, "ai_disabled",
+                                "AI-ассистент отключён администратором.")
+            b = req.json()
+            messages = ai.clean_messages(b.get("messages"))       # 400 bad_messages
+            max_tokens = ai.clamp_max_tokens(b.get("max_tokens"), s["ai_max_tokens"])
+            if ai.rate_limited(con, user["id"]):
+                raise HttpError(429, "rate_limited",
+                                "Слишком много запросов. Подождите минуту.",
+                                retry_after=ai.RATE_WINDOW)
+            min_charge = ai.as_int(s["ai_min_charge"], 500)
+            balance = ai.wallet_get(con, user["id"])
+            if balance < min_charge:
+                raise HttpError(402, "no_balance",
+                                "Закончились токены. Пополните баланс, чтобы продолжить.",
+                                balance=balance, min_charge=min_charge)
+            # системную инструкцию добавляет сервер: клиент не может её заменить
+            payload = [{"role": "system", "content": s["ai_system_prompt"]}] + messages
+            try:
+                result = ai.chat(payload, s["ai_model"], max_tokens)
+            except ai.AiError as e:
+                ai.usage_log(con, user["id"], s["ai_model"], ok=0, error=e.code)
+                con.commit()
+                raise HttpError(e.status, e.code, e.message, **e.extra)
+            tokens_in = result["usage"]["in"]
+            tokens_out = result["usage"]["out"]
+            charged = ai.charge(con, user["id"], tokens_in, tokens_out)
+            ai.usage_log(con, user["id"], s["ai_model"], tokens_in, tokens_out, charged)
+            con.commit()
+            return {"reply": result["reply"],
+                    "usage": {"in": tokens_in, "out": tokens_out, "charged": charged},
+                    "balance": ai.wallet_get(con, user["id"])}
+
+        @r("POST", API + "/ai/topup")
+        def ai_topup_create(req, con):
+            user = self.auth(req, con, license_required=False)
+            b = req.json()
+            s = ai.settings(con)
+            row = ai.topup_create(con, user["id"], b.get("amount_rub"),
+                                  str(b.get("note", "")),
+                                  ai.as_int(s["ai_rub_per_million"], 150))
+            con.commit()
+            return row
+
+        @r("GET", A + "/ai/users")
+        def ai_admin_users(req, con):
+            adm(req, con)
+            return {"items": ai.users_with_balance(con, req.query.get("q", "").strip())}
+
+        @r("POST", A + "/ai/credit")
+        def ai_admin_credit(req, con):
+            adm(req, con)
+            b = req.json()
+            try:
+                uid = int(b.get("user_id") or 0)
+            except (TypeError, ValueError):
+                uid = 0
+            tokens = ai.as_int(b.get("tokens"), 0)
+            if tokens == 0:
+                raise HttpError(400, "bad_request", "Укажите количество токенов (не 0)")
+            if abs(tokens) > 10 ** 9:
+                raise HttpError(400, "bad_request", "Слишком большое количество токенов")
+            u = con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not u:
+                raise HttpError(404, "not_found", "Пользователь не найден")
+            balance = ai.wallet_add(con, uid, tokens)
+            note = str(b.get("note", ""))[:200]
+            self.audit(con, req, "ai.credit", f"{u['username']}#{uid}",
+                       f"{tokens:+d} {note}".strip())
+            con.commit()
+            return {"user_id": uid, "tokens": tokens, "balance": balance}
+
+        @r("GET", A + "/ai/topups")
+        def ai_admin_topups(req, con):
+            adm(req, con)
+            status = str(req.query.get("status", "pending"))
+            if status not in ai.TOPUP_STATUSES and status != "all":
+                raise HttpError(400, "bad_request",
+                                "status: pending, approved, rejected или all")
+            return {"items": ai.topup_list(con, status)}
+
+        @r("POST", A + "/ai/topup/<tid>")
+        def ai_admin_topup_decide(req, con, tid):
+            admin = adm(req, con)
+            try:
+                topup_id = int(tid)
+            except (TypeError, ValueError):
+                raise HttpError(404, "not_found", "Заявка не найдена")
+            b = req.json()
+            action = str(b.get("action", ""))
+            note = str(b.get("note", ""))
+            row = ai.topup_decide(con, topup_id, action, admin["id"],
+                                  b["tokens"] if "tokens" in b else None, note)
+            self.audit(con, req, "ai.topup." + action,
+                       f"#{row['id']} {row['username'] or ''}",
+                       f"tokens={row['tokens']} note={note}"[:300])
+            con.commit()
+            return {**row, "balance": ai.wallet_get(con, row["user_id"])}
+
+        @r("GET", A + "/ai/settings")
+        def ai_admin_settings_get(req, con):
+            adm(req, con)
+            return {"settings": ai.settings(con)}
+
+        @r("POST", A + "/ai/settings")
+        def ai_admin_settings_set(req, con):
+            adm(req, con)
+            b = req.json()
+            changed = []
+            # принимаем только ключи ai_*: ключ API живёт в окружении и сюда не
+            # попадает, любые посторонние поля молча игнорируются
+            for k in db.AI_SETTINGS:
+                if k not in b:
+                    continue
+                v = b[k]
+                if k == "ai_enabled":
+                    v = "1" if v in (True, 1, "1", "true") else "0"
+                elif k in num_limits:
+                    n = ai.as_int(v, -1)
+                    lo, hi = num_limits[k]
+                    if n < lo or n > hi:
+                        raise HttpError(400, "bad_request",
+                                        f"{k}: число от {lo} до {hi}")
+                    v = str(n)
+                else:
+                    v = str(v).strip()[:text_limits.get(k, 300)]
+                    if k == "ai_model" and not v:
+                        raise HttpError(400, "bad_request", "Модель не может быть пустой")
+                db.set_setting(con, k, v)
+                changed.append(k)
+            self.audit(con, req, "ai.settings", ",".join(changed))
+            con.commit()
+            return {"settings": ai.settings(con)}
+
 
 # ---------------------------------------------------------------- пакеты
 def validate_pack(data):
@@ -1027,10 +1223,10 @@ def load_word_package(con):
         return None
 
 
-_REASONS = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-            404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+_REASONS = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 402: "Payment Required",
+            403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
             413: "Payload Too Large", 426: "Upgrade Required", 429: "Too Many Requests",
-            500: "Internal Server Error", 503: "Service Unavailable"}
+            500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable"}
 
 
 def create_app(data_dir=None):

@@ -95,6 +95,39 @@ CREATE TABLE IF NOT EXISTS settings(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- AI-ассистент: кошелёк в токенах, журнал запросов и заявки на пополнение.
+-- Всё создаётся через IF NOT EXISTS: обновление сервера не трогает старые данные.
+CREATE TABLE IF NOT EXISTS ai_wallet(
+    user_id INTEGER PRIMARY KEY,
+    balance INTEGER NOT NULL DEFAULT 0,      -- токены
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_usage(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    charged INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_ai_usage_user_ts ON ai_usage(user_id, ts);
+CREATE TABLE IF NOT EXISTS ai_topup(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    amount_rub INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending|approved|rejected
+    admin_id INTEGER,
+    decided_at INTEGER,
+    admin_note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_ai_topup_user ON ai_topup(user_id, id);
+CREATE INDEX IF NOT EXISTS ix_ai_topup_status ON ai_topup(status);
 """
 
 DEFAULT_SETTINGS = {
@@ -106,6 +139,31 @@ DEFAULT_SETTINGS = {
     "support_contact": "",
     "motd": "",
 }
+
+# Системная инструкция ассистента: добавляется сервером, клиент её не присылает.
+AI_SYSTEM_PROMPT = (
+    "Ты — AI-ассистент программы Eco Buro System (PhotoEnjoyer) для фотографов "
+    "и фотостудий. Отвечай по-русски, кратко и по делу, без выдуманных фактов. "
+    "Помогай с текстами, договорами, коммерческими предложениями, подписями к "
+    "фотографиям, подбором кадров и вопросами работы программы. Если вопрос не "
+    "по теме — вежливо верни разговор к работе программы."
+)
+
+# Настройки AI-ассистента. Держим отдельно от DEFAULT_SETTINGS, чтобы общий
+# админский /settings не показывал и не менял их: у AI свои GET/POST /admin/ai/settings.
+AI_SETTINGS = {
+    "ai_enabled": "0",
+    "ai_model": "deepseek-flash",
+    "ai_trial_tokens": "50000",
+    "ai_rub_per_million": "150",
+    "ai_max_tokens": "1200",
+    "ai_min_charge": "500",
+    "ai_pay_details": "",
+    "ai_system_prompt": AI_SYSTEM_PROMPT,
+}
+
+# Все известные ключи (общие + AI) — для init_db и консольной команды `set`.
+ALL_SETTINGS = {**DEFAULT_SETTINGS, **AI_SETTINGS}
 
 
 def now():
@@ -124,7 +182,9 @@ def connect(path):
 
 def init_db(con):
     con.executescript(SCHEMA)
-    for k, v in DEFAULT_SETTINGS.items():
+    # INSERT OR IGNORE: на существующей базе добавляются только недостающие
+    # строки, уже изменённые администратором значения не перезаписываются.
+    for k, v in ALL_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
     con.commit()
 

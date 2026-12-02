@@ -1,6 +1,10 @@
 """Админка: настоящие нажатия кнопок → диалоги → результат на сервере."""
+import json
+import threading
 import time
 import tkinter as tk
+from urllib.parse import parse_qs
+from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
 
@@ -9,6 +13,118 @@ from test_account_ui import (_make_app, _session, _walk, pump, pump_until,  # no
 from photogrid.account import gate
 from photogrid.account.api import ApiClient, ApiError
 from photogrid.ui_widgets import GradientButton
+
+
+class _Quiet(WSGIRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+class _AiStub:
+    """Подставной сервер только для /admin/ai/* — остальное отдаём настоящему.
+
+    Вкладка AI проверяется на ответах, описанных в docs/AI-ASSISTANT.md:
+    так тесты не зависят от того, обновлён ли сервер в этой сборке. Флаг
+    legacy эмулирует старый сервер, который на /admin/ai/* отвечает 404.
+    """
+
+    def __init__(self, server_app):
+        self.server = server_app
+        self.legacy = False             # True — эмулируем старый сервер без /ai/*
+        self.calls = []
+        self.users = [{"id": 1, "username": "anna", "role": "user",
+                       "balance": 42000, "spent": 120000},
+                      {"id": 2, "username": "boris", "role": "admin", "balance": 0}]
+        self.topups = [{"id": 7, "ts": 1796220000, "username": "anna", "amount_rub": 300,
+                        "tokens": 2000000, "note": "оплатил переводом", "status": "pending"}]
+        self.settings = {"ai_enabled": "1", "ai_model": "deepseek-flash",
+                         "ai_trial_tokens": "50000", "ai_rub_per_million": "150",
+                         "ai_max_tokens": "1200", "ai_min_charge": "500",
+                         "ai_pay_details": "СБП: 8 900 000-00-00", "ai_system_prompt": "Ты — ассистент."}
+
+    # ---- WSGI
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if not path.startswith("/api/v1/admin/ai"):
+            return self.server(environ, start_response)
+        method = environ.get("REQUEST_METHOD", "GET").upper()
+        if self.legacy:
+            return self._json(start_response, 404, {"error": "not_found",
+                                                    "message": "Не найдено"})
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        body = json.loads(environ["wsgi.input"].read(length).decode("utf-8") or "{}") \
+            if length else {}
+        query = parse_qs(environ.get("QUERY_STRING", ""))
+        self.calls.append((method, path, body))
+        if path == "/api/v1/admin/ai/users":
+            needle = (query.get("q", [""])[0] or "").lower()
+            return self._json(start_response, 200, {"items": [
+                u for u in self.users if needle in u["username"].lower()]})
+        if path == "/api/v1/admin/ai/topups":
+            want = query.get("status", ["pending"])[0]
+            items = self.topups if want == "all" else [
+                t for t in self.topups if t["status"] == want]
+            return self._json(start_response, 200, {"items": items})
+        if path == "/api/v1/admin/ai/settings" and method == "GET":
+            return self._json(start_response, 200, {"settings": dict(self.settings)})
+        if path == "/api/v1/admin/ai/settings" and method == "POST":
+            self.settings.update({k: str(v) for k, v in body.items() if k.startswith("ai_")})
+            return self._json(start_response, 200, {"settings": dict(self.settings)})
+        if path == "/api/v1/admin/ai/credit":
+            for u in self.users:
+                if u["id"] == body.get("user_id"):
+                    u["balance"] += int(body.get("tokens") or 0)
+            return self._json(start_response, 200, {"ok": True})
+        if path.startswith("/api/v1/admin/ai/topup/"):
+            tid = int(path.rsplit("/", 1)[1])
+            item = [t for t in self.topups if t["id"] == tid][0]
+            item["status"] = "approved" if body.get("action") == "approve" else "rejected"
+            if item["status"] == "approved":
+                for u in self.users:
+                    if u["username"] == item["username"]:
+                        u["balance"] += item["tokens"]
+            return self._json(start_response, 200, {"ok": True})
+        return self._json(start_response, 404, {"error": "not_found", "message": "Не найдено"})
+
+    @staticmethod
+    def _json(start_response, code, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        start_response(f"{code} {'OK' if code == 200 else 'Not Found'}",
+                       [("Content-Type", "application/json; charset=utf-8"),
+                        ("Content-Length", str(len(data)))])
+        return [data]
+
+
+def _serve(world, legacy=False):
+    """Поднять подставной сервер AI поверх настоящего; вернуть (stub, httpd)."""
+    stub = _AiStub(world.server)
+    stub.legacy = legacy
+    httpd = make_server("127.0.0.1", 0, stub, handler_class=_Quiet)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    stub.base = f"http://127.0.0.1:{httpd.server_port}"
+    return stub, httpd
+
+
+@pytest.fixture
+def ai_server(world):
+    """Подставной сервер с /admin/ai/* поверх настоящего сервера."""
+    stub, httpd = _serve(world)
+    try:
+        yield stub
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture
+def old_server(world):
+    """Старый сервер: /admin/ai/* отвечает 404, остальное работает как обычно."""
+    stub, httpd = _serve(world, legacy=True)
+    try:
+        yield stub
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def _toplevels(root):
@@ -23,6 +139,36 @@ def _admin_view(world):
     view = app.views["admin"]
     seg = [w for w in _walk(view) if hasattr(w, "_cells") and "overview" in w._cells][0]
     return app, view, seg
+
+
+def _admin_view_at(world, base):
+    """Админка с сессией, которая ходит на подставной сервер (base)."""
+    api = ApiClient(base, timeout=20, app_version="1.0.0.0")
+    s = gate.authenticate(api, "login", {"username": "boss", "password": "super-secret-1"}, False)
+    app = _make_app(world, s)
+    app._set_section("admin")
+    pump(world.root, 0.8)
+    view = app.views["admin"]
+    seg = [w for w in _walk(view) if hasattr(w, "_cells") and "overview" in w._cells][0]
+    return app, view, seg
+
+
+def _ai_tab(world, seg, view):
+    """Открыть вкладку AI и вернуть (таблица пользователей, таблица заявок)."""
+    seg._choose("ai")
+    pump(world.root, 1.2)
+    trees = [w for w in _walk(view) if w.winfo_class() == "Treeview" and w.winfo_ismapped()]
+    assert len(trees) >= 2, "на вкладке AI должны быть две таблицы"
+    return trees[0], trees[1]
+
+
+def _ai_page(widget):
+    """Страница AI — ближайший предок с ссылками на поля формы."""
+    w = widget
+    while w is not None and not hasattr(w, "ai_vars"):
+        w = w.master
+    assert w is not None, "страница AI не найдена"
+    return w
 
 
 def _tab(world, seg, name, view):
@@ -267,3 +413,223 @@ def _can_login(world, user, pw):
         return True
     except ApiError:
         return False
+
+
+# ======================================================================
+#  Вкладка «AI»: балансы, заявки на пополнение, настройки
+# ======================================================================
+def test_ai_tab_shows_users_balances_topups_and_settings(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    # пользователи и балансы
+    assert pump_until(world.root, lambda: len(users.get_children()) == 2, 6)
+    row = [users.item(i, "values") for i in users.get_children()
+           if users.item(i, "values")[0] == "anna"][0]
+    assert row[1] == "user"
+    assert row[2] == "42 000"                    # баланс читается по разрядам
+    assert row[3] == "120 000"                   # потрачено за всё время
+    # заявки: только ожидающие по умолчанию
+    assert pump_until(world.root, lambda: len(topups.get_children()) == 1, 6)
+    values = topups.item(topups.get_children()[0], "values")
+    assert values[1] == "anna" and values[2] == "300"
+    assert values[3] == "2 000 000" and values[5] == "ожидает"
+    # настройки подтянулись с сервера
+    page = _ai_page(users)
+    assert pump_until(world.root, lambda: page.ai_vars["ai_model"].get() == "deepseek-flash", 6)
+    assert page.ai_vars["ai_rub_per_million"].get() == "150"
+    assert "СБП" in page.ai_pay.get("1.0", "end")
+    assert not world.errors, world.errors
+
+
+def test_ai_tab_search_by_login(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    assert pump_until(world.root, lambda: len(users.get_children()) == 2, 6)
+    entry = [w for w in _walk(view) if w.winfo_class() == "Entry" and w.winfo_ismapped()][0]
+    entry.insert(0, "bor")
+    _button(view, "Найти").invoke()
+    assert pump_until(world.root, lambda: [users.item(i, "values")[0]
+                                           for i in users.get_children()] == ["boris"], 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_approve_topup_sends_approve_and_refreshes(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    assert pump_until(world.root, lambda: topups.get_children(), 6)
+    topups.selection_set(topups.get_children()[0])
+    before = set(_toplevels(world.root))
+    _button(view, "Подтвердить").invoke()
+    dialog = _new_dialog(world, before)
+    _click_text(dialog, "Подтвердить")          # подтверждение начисления
+    path = "/api/v1/admin/ai/topup/7"
+    assert pump_until(world.root, lambda: any(c[0] == "POST" and c[1] == path
+                                              for c in ai_server.calls), 6)
+    post = [c for c in ai_server.calls if c[0] == "POST" and c[1] == path][-1]
+    assert post[2]["action"] == "approve"
+    # сервер начислил токены, а из списка ожидающих заявка ушла
+    assert pump_until(world.root, lambda: ai_server.topups[0]["status"] == "approved", 6)
+    assert pump_until(world.root, lambda: not topups.get_children(), 6)
+    page = _ai_page(users)
+    page.ai_filter.set("all")                    # фильтр «все» показывает статус
+    assert pump_until(world.root, lambda: topups.get_children(), 6)
+    assert pump_until(world.root, lambda: "подтверждена" == topups.item(
+        topups.get_children()[0], "values")[5], 6)
+    assert pump_until(world.root, lambda: users.item(
+        [i for i in users.get_children() if users.item(i, "values")[0] == "anna"][0],
+        "values")[2] == "2 042 000", 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_reject_topup_sends_reject(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    assert pump_until(world.root, lambda: topups.get_children(), 6)
+    topups.selection_set(topups.get_children()[0])
+    before = set(_toplevels(world.root))
+    _button(view, "Отклонить").invoke()
+    dialog = _new_dialog(world, before)
+    _click_text(dialog, "Отклонить")
+    path = "/api/v1/admin/ai/topup/7"
+    assert pump_until(world.root, lambda: any(c[0] == "POST" and c[1] == path
+                                              for c in ai_server.calls), 6)
+    post = [c for c in ai_server.calls if c[0] == "POST" and c[1] == path][-1]
+    assert post[2]["action"] == "reject"
+    assert pump_until(world.root, lambda: ai_server.topups[0]["status"] == "rejected", 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_credit_and_debit_users(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    assert pump_until(world.root, lambda: len(users.get_children()) == 2, 6)
+    credit_path = "/api/v1/admin/ai/credit"
+
+    def credit_calls():
+        return [c for c in ai_server.calls if c[0] == "POST" and c[1] == credit_path]
+
+    _select(users, "anna")
+    before = set(_toplevels(world.root))
+    _button(view, "Начислить").invoke()
+    dialog = _new_dialog(world, before)
+    _fill(dialog, "1000", "бонус")
+    _submit(dialog)
+    assert pump_until(world.root, lambda: credit_calls(), 6)
+    assert credit_calls()[-1][2] == {"user_id": 1, "tokens": 1000, "note": "бонус"}
+    assert pump_until(world.root, lambda: ai_server.users[0]["balance"] == 43000, 6)
+
+    def anna_balance_text():
+        iid = [i for i in users.get_children() if users.item(i, "values")[0] == "anna"][0]
+        return users.item(iid, "values")[2]
+
+    assert pump_until(world.root, lambda: anna_balance_text() == "43 000", 6)
+    # «Списать» отправляет отрицательное число токенов
+    _select(users, "anna")
+    before = set(_toplevels(world.root))
+    _button(view, "Списать").invoke()
+    dialog = _new_dialog(world, before)
+    _fill(dialog, "500", "штраф")
+    _submit(dialog)
+    assert pump_until(world.root, lambda: len(credit_calls()) == 2, 6)
+    assert credit_calls()[-1][2] == {"user_id": 1, "tokens": -500, "note": "штраф"}
+    assert pump_until(world.root, lambda: ai_server.users[0]["balance"] == 42500, 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_settings_reject_negative_rate_and_save_valid(world, ai_server):
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, topups = _ai_tab(world, seg, view)
+    page = _ai_page(users)
+    assert pump_until(world.root, lambda: page.ai_vars["ai_rub_per_million"].get() == "150", 6)
+
+    def settings_posts():
+        return [c for c in ai_server.calls if c[0] == "POST"
+                and c[1] == "/api/v1/admin/ai/settings"]
+
+    # отрицательный тариф не сохраняется и объясняет почему
+    page.ai_vars["ai_rub_per_million"].set("-5")
+    _button(view, "Сохранить").invoke()
+    pump(world.root, 0.5)
+    assert settings_posts() == []
+    text = str(page.ai_status.cget("text"))
+    assert "не меньше" in text and "тариф" in text
+    assert ai_server.settings["ai_rub_per_million"] == "150"
+    # нормальное значение уходит на сервер
+    page.ai_vars["ai_rub_per_million"].set("200")
+    _button(view, "Сохранить").invoke()
+    assert pump_until(world.root, lambda: settings_posts(), 6)
+    body = settings_posts()[-1][2]
+    assert body["ai_rub_per_million"] == "200"
+    assert body["ai_enabled"] == "1" and body["ai_model"] == "deepseek-flash"
+    assert pump_until(world.root, lambda: ai_server.settings["ai_rub_per_million"] == "200", 6)
+    assert pump_until(world.root, lambda: "Сохранено" in str(page.ai_status.cget("text")), 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_tab_old_server_shows_update_notice(world, old_server):
+    """Старый сервер (без /admin/ai/*) — понятное сообщение вместо падения."""
+    app, view, seg = _admin_view_at(world, old_server.base)
+    seg._choose("ai")
+    pump(world.root, 1.6)
+    shown = [w for w in _walk(view) if w.winfo_class() == "Label" and w.winfo_ismapped()
+             and "Функция появится после обновления сервера" in str(w.cget("text"))]
+    assert shown, "нет сообщения про обновление сервера"
+    # обычные таблицы вкладки спрятаны, а не мигают пустыми
+    assert not [w for w in _walk(view) if w.winfo_class() == "Treeview" and w.winfo_ismapped()]
+    assert not world.errors, world.errors
+    # остальные вкладки по-прежнему работают
+    seg._choose("users")
+    pump(world.root, 0.8)
+    assert [w for w in _walk(view) if w.winfo_class() == "Treeview" and w.winfo_ismapped()]
+
+
+def test_ai_tab_works_with_real_server_and_approves_topup(world):
+    """Настоящий сервер: вкладка показывает реальные балансы и заявку,
+    подтверждение начисляет токены (аудит пишет ai.topup.approve)."""
+    world.admin_api.admin("POST", "/ai/settings", {"ai_enabled": "1"})
+    _user(world, "anna")                       # приветственные 50 000 токенов
+    from photogrid.account import device
+    anna_api = ApiClient(world.admin_api.base, timeout=20, app_version="1")
+    anna_api.token = anna_api.login("anna", "password-1", device.hwid(),
+                                    device.device_name())["token"]
+    made = anna_api.request("POST", "/ai/topup", {"amount_rub": 300, "note": "перевод"})
+    assert made["tokens"] == 2_000_000 and made["status"] == "pending"
+
+    app, view, seg = _admin_view(world)
+    users, topups = _ai_tab(world, seg, view)
+
+    def user_row(name):
+        for iid in users.get_children():
+            values = users.item(iid, "values")
+            if values[0] == name:
+                return values
+        return ()
+
+    assert pump_until(world.root, lambda: topups.get_children(), 8)
+    assert pump_until(world.root, lambda: bool(user_row("anna")), 8)
+    assert user_row("anna")[2] == "50 000"     # приветственный баланс с сервера
+    page = _ai_page(users)
+    assert pump_until(world.root, lambda: page.ai_vars["ai_trial_tokens"].get() == "50000", 8)
+    assert page.ai_vars["ai_model"].get() == "deepseek-flash"
+    # сохранение настроек через вкладку реально меняет их на сервере
+    page.ai_vars["ai_min_charge"].set("700")
+    _button(view, "Сохранить").invoke()
+    assert pump_until(world.root, lambda: world.admin_api.admin(
+        "GET", "/ai/settings")["settings"]["ai_min_charge"] == "700", 8)
+    topups.selection_set(topups.get_children()[0])
+    before = set(_toplevels(world.root))
+    _button(view, "Подтвердить").invoke()
+    dialog = _new_dialog(world, before)
+    _click_text(dialog, "Подтвердить")
+
+    def balance():
+        items = world.admin_api.admin("GET", "/ai/users", query={"q": "anna"})["items"]
+        return next(u["balance"] for u in items if u["username"] == "anna")
+
+    assert pump_until(world.root, lambda: balance() == 2_050_000, 8)
+    statuses = world.admin_api.admin("GET", "/ai/topups", query={"status": "all"})["items"]
+    assert statuses[0]["status"] == "approved"
+    audit = world.admin_api.admin("GET", "/audit")["items"]
+    assert any(a["action"] == "ai.topup.approve" for a in audit)
+    assert not world.errors, world.errors
+

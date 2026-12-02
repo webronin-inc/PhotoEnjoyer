@@ -6,9 +6,9 @@ None — окно закрыли, ("action", имя) — служебное де
 настройки, «О программе», админка, обновление) нужно выполнить вызывающему
 коду, не открывая окна редактора.
 
-Модули Word, «КП», «Договор» и «Мероприятия» открываются каждый в своём
-Toplevel поверх меню; меню остаётся на экране и продолжает работать после
-закрытия окна модуля.
+Модули Word, «КП», «Договор», «Мероприятия» и «AI-ассистент» открываются
+каждый в своём Toplevel поверх меню; меню остаётся на экране и продолжает
+работать после закрытия окна модуля.
 
 Вёрстка карточек не использует жёсткие смещения: каждый следующий блок
 (иконка → заголовок → подзаголовок → кнопка) ставится по фактическому
@@ -871,6 +871,9 @@ class HubScreen:
         if module.id in ("kp", "dogovor"):
             self._show_documents(module.id)
             return
+        if module.id == "ai":
+            self._show_ai()
+            return
         # «Фото» открывается в этом же окне: меню не закрываем, а прячем —
         # после возврата из редактора оно продолжится с того же места.
         self.result = module.id
@@ -885,6 +888,7 @@ class HubScreen:
         "events": (620, 420),
         "kp": (920, 580),
         "dogovor": (920, 580),
+        "ai": (700, 560),
     }
 
     def _open_module_window(self, module_id, title, factory, min_w, min_h):
@@ -1083,6 +1087,19 @@ class HubScreen:
                 parent, self.p, module_id,
                 lambda: self._close_module_window(module_id), session=self.session),
             *self.MODULE_SIZES[module_id])
+
+    def _show_ai(self):
+        """Окно AI-ассистента: чат с моделью через наш сервер."""
+        try:
+            from ..screens.ai_chat import AiChatPanel
+        except Exception as exc:                       # модуль ещё не собран
+            _module_missing(self.root, "AI-ассистент", exc)
+            return None
+        return self._open_module_window(
+            "ai", "AI-ассистент",
+            lambda parent: AiChatPanel(parent, self.p, self.session,
+                                       lambda: self._close_module_window("ai")),
+            *self.MODULE_SIZES["ai"])
 
     def _back_from_word(self):
         """Совместимость со старым API: закрыть последнюю открытую панель."""

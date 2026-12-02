@@ -1,6 +1,6 @@
 """Админка внутри программы (видна только администратору).
 
-Вкладки: Обзор · Пользователи · Ключи · Логи · Библиотека · Новости · Сервер.
+Вкладки: Обзор · Пользователи · AI · Ключи · Логи · Библиотека · Новости · Сервер.
 Все данные берутся с сервера; действия записываются там же в журнал аудита.
 """
 import time
@@ -22,10 +22,41 @@ EVENT_NAMES = {"app_start": "запуск", "app_exit": "выход", "login": "
                "batch_run": "пакетная", "editor_open": "редактор", "pdf_export": "PDF",
                "watermark_apply": "водяной знак", "caption_style": "подписи"}
 LIC_NAMES = {"active": "активна", "expired": "истекла", "revoked": "отозвана", "none": "нет"}
+TOPUP_NAMES = {"pending": "ожидает", "approved": "подтверждена", "rejected": "отклонена"}
 
 
 def _ts(ts, fmt="%d.%m.%Y %H:%M"):
     return time.strftime(fmt, time.localtime(ts)) if ts else "—"
+
+
+def _num_text(value):
+    """Число с пробелами по разрядам: 2000000 → «2 000 000», мусор → «—»."""
+    try:
+        return f"{int(value):,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _pick(data, *keys, default=None):
+    """Первое непустое поле из списка: сервер может называть поля по-разному."""
+    if not isinstance(data, dict):
+        return default
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def _topup_login(item):
+    """Логин из заявки на пополнение (поле или вложенный объект user)."""
+    name = _pick(item, "username", "login", "user_name")
+    if name:
+        return str(name)
+    user = item.get("user") if isinstance(item, dict) else None
+    if isinstance(user, dict):
+        return str(_pick(user, "username", "login", "name", default="—"))
+    return str(user) if user else "—"
 
 
 def _btn(parent, p, text, cmd, danger=False, primary=False):
@@ -111,9 +142,9 @@ def build_admin_view(parent, app):
 
     tab_var = tk.StringVar(value="overview")
     tabs = SegmentedControl(root, {**p, "surface": p["bg"]},
-                            [("overview", "Обзор"), ("users", "Пользователи"), ("keys", "Ключи"),
-                             ("logs", "Логи"), ("library", "Библиотека"), ("word", "Word"),
-                             ("news", "Новости"), ("server", "Сервер")],
+                            [("overview", "Обзор"), ("users", "Пользователи"), ("ai", "AI"),
+                             ("keys", "Ключи"), ("logs", "Логи"), ("library", "Библиотека"),
+                             ("word", "Word"), ("news", "Новости"), ("server", "Сервер")],
                             variable=tab_var, padx=12, pady=6)
     tabs.pack(anchor="w", padx=8, pady=(0, 10))
     holder = tk.Frame(root, bg=p["bg"])
@@ -637,9 +668,325 @@ def build_admin_view(parent, app):
         f.fill_from_file = fill_from_file
         return f
 
+    # ============================================================ AI
+    def page_ai(f):
+        """AI-ассистент: балансы пользователей, заявки на пополнение и настройки.
+
+        Слева — таблица пользователей с балансами и заявки, справа — форма
+        настроек. Если сервер старый (на /admin/ai/* отвечает 404), вместо
+        вкладки показываем «Функция появится после обновления сервера» и
+        дальше просто ничего не запрашиваем.
+        """
+        state = {"legacy": False}
+
+        body = tk.Frame(f, bg=p["bg"])
+        body.pack(fill=tk.BOTH, expand=True)
+        # плашка для старого сервера: показывается вместо обычного содержимого
+        notice = tk.Frame(f, bg=p["bg"])
+        tk.Label(notice, text="Функция появится после обновления сервера",
+                 bg=p["bg"], fg=p["text_dim"], font=("Segoe UI", 12)).pack(expand=True)
+
+        def show_legacy():
+            if state["legacy"]:
+                return
+            state["legacy"] = True
+            body.pack_forget()
+            notice.pack(fill=tk.BOTH, expand=True)
+
+        def fail(e):
+            # 404 — не поломка, а «сервер ещё не обновлён»: молча меняем вкладку
+            if isinstance(e, ApiError) and e.status == 404:
+                show_legacy()
+                return
+            msg = e.message if isinstance(e, ApiError) else (
+                "Нет связи с сервером" if isinstance(e, NetworkError) else str(e))
+            app.toasts.show(msg, kind="error")
+
+        def get(path, query=None, done=None):
+            app.run_task(lambda: api.admin("GET", path, query=query), done, fail)
+
+        def post(path, data, done=None, toast=None):
+            def ok(res):
+                if toast:
+                    app.toasts.show(toast, kind="success")
+                if done:
+                    done(res)
+            app.run_task(lambda: api.admin("POST", path, data=data), ok, fail)
+
+        def section(parent, text):
+            tk.Label(parent, text=text, bg=p["bg"], fg=p["text_faint"],
+                     font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 4))
+
+        cols = tk.Frame(body, bg=p["bg"])
+        cols.pack(fill=tk.BOTH, expand=True)
+        left = tk.Frame(cols, bg=p["bg"])
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        right = tk.Frame(cols, bg=p["bg"])
+        right.pack(side=tk.LEFT, fill=tk.Y, padx=(16, 0))
+
+        # -------------------------------------------------- пользователи
+        section(left, "ПОЛЬЗОВАТЕЛИ И БАЛАНСЫ")
+        bar = tk.Frame(left, bg=p["bg"])
+        bar.pack(fill=tk.X, pady=(0, 6))
+        q = tk.StringVar()
+        tk.Label(bar, text="Логин", bg=p["bg"], fg=p["text_dim"],
+                 font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 6))
+        search = _entry(bar, p, 24, q)
+        search.pack(side=tk.LEFT, ipady=5)
+        search.bind("<Return>", lambda ev: load_users())
+        _btn(bar, p, "Найти", lambda: load_users()).pack(side=tk.LEFT, padx=(8, 0))
+        _btn(bar, p, "Обновить", lambda: refresh()).pack(side=tk.LEFT, padx=(6, 0))
+        users_info = tk.Label(bar, text="", bg=p["bg"], fg=p["text_faint"], font=("Segoe UI", 9))
+        users_info.pack(side=tk.RIGHT)
+        users = _Table(left, p, [("u", "Логин"), ("r", "Роль"), ("b", "Баланс токенов"),
+                                 ("s", "Потрачено за всё время")], [150, 80, 150, 170], height=7)
+        users.pack(fill=tk.X)
+        uacts = tk.Frame(left, bg=p["bg"])
+        uacts.pack(fill=tk.X, pady=(6, 12))
+        _btn(uacts, p, "Начислить", lambda: credit(1), primary=True).pack(side=tk.LEFT)
+        _btn(uacts, p, "Списать", lambda: credit(-1)).pack(side=tk.LEFT, padx=(8, 0))
+
+        # -------------------------------------------------- заявки
+        section(left, "ЗАЯВКИ НА ПОПОЛНЕНИЕ")
+        tbar = tk.Frame(left, bg=p["bg"])
+        tbar.pack(fill=tk.X, pady=(0, 6))
+        tfilter = tk.StringVar(value="pending")
+        SegmentedControl(tbar, {**p, "surface": p["bg"]},
+                         [("pending", "Ожидающие"), ("all", "Все")],
+                         variable=tfilter, padx=12, pady=5).pack(side=tk.LEFT)
+        tinfo = tk.Label(tbar, text="", bg=p["bg"], fg=p["text_faint"], font=("Segoe UI", 9))
+        tinfo.pack(side=tk.RIGHT)
+        topups = _Table(left, p, [("t", "Дата"), ("u", "Логин"), ("a", "Сумма, ₽"),
+                                  ("k", "Токенов"), ("n", "Заметка"), ("s", "Статус")],
+                        [120, 110, 90, 110, 220, 100], height=5)
+        topups.pack(fill=tk.BOTH, expand=True)
+        tacts = tk.Frame(left, bg=p["bg"])
+        tacts.pack(fill=tk.X, pady=(6, 0))
+        _btn(tacts, p, "Подтвердить", lambda: approve(), primary=True).pack(side=tk.LEFT)
+        _btn(tacts, p, "Отклонить", lambda: reject(), True).pack(side=tk.LEFT, padx=(8, 0))
+
+        # -------------------------------------------------- настройки
+        section(right, "НАСТРОЙКИ")
+        box = tk.Frame(right, bg=p["surface"], highlightthickness=1, highlightbackground=p["border"])
+        box.pack(fill=tk.BOTH, expand=True)
+        inner = tk.Frame(box, bg=p["surface"])
+        inner.pack(fill=tk.X, padx=14, pady=10)
+        ai_vars = {k: tk.StringVar() for k in ("ai_model", "ai_trial_tokens",
+                                               "ai_rub_per_million", "ai_max_tokens",
+                                               "ai_min_charge")}
+        enabled = tk.StringVar(value="off")
+        row = tk.Frame(inner, bg=p["surface"])
+        row.pack(fill=tk.X, pady=3)
+        tk.Label(row, text="Функция включена", bg=p["surface"], fg=p["text"],
+                 font=("Segoe UI", 10), width=30, anchor="w").pack(side=tk.LEFT)
+        SegmentedControl(row, p, [("off", "Выкл"), ("on", "Вкл")],
+                         variable=enabled).pack(side=tk.LEFT)
+        for key, label, width in (("ai_model", "Модель", 24),
+                                  ("ai_trial_tokens", "Приветственный баланс, ток.", 12),
+                                  ("ai_rub_per_million", "Рублей за 1 млн токенов", 12),
+                                  ("ai_max_tokens", "Максимум токенов в ответе", 12),
+                                  ("ai_min_charge", "Минимум токенов для запроса", 12)):
+            r = tk.Frame(inner, bg=p["surface"])
+            r.pack(fill=tk.X, pady=3)
+            tk.Label(r, text=label, bg=p["surface"], fg=p["text"], font=("Segoe UI", 10),
+                     width=30, anchor="w").pack(side=tk.LEFT)
+            _entry(r, p, width, ai_vars[key]).pack(side=tk.LEFT, ipady=4)
+
+        def area(label, height):
+            """Многострочное поле настроек (реквизиты, системная инструкция)."""
+            r = tk.Frame(inner, bg=p["surface"])
+            r.pack(fill=tk.X, pady=3)
+            tk.Label(r, text=label, bg=p["surface"], fg=p["text"], font=("Segoe UI", 10),
+                     width=30, anchor="nw").pack(side=tk.LEFT)
+            t = tk.Text(r, width=34, height=height, bg=p["surface_alt"], fg=p["text"],
+                        relief="flat", bd=0, font=("Consolas", 9), insertbackground=p["text"],
+                        padx=8, pady=6, wrap="word", highlightthickness=1,
+                        highlightbackground=p["border"])
+            t.pack(side=tk.LEFT)
+            return t
+
+        pay = area("Реквизиты для оплаты", 3)
+        prompt = area("Системная инструкция", 5)
+        ai_status = tk.Label(inner, text="", bg=p["surface"], fg=p["text_dim"],
+                             font=("Segoe UI", 9), justify="left", wraplength=320, anchor="w")
+        ai_status.pack(fill=tk.X, pady=(8, 0))
+        _btn(inner, p, "Сохранить", lambda: save(), primary=True).pack(anchor="w", pady=(8, 0))
+
+        # -------------------------------------------------- данные
+        def draw_users(res):
+            items = (res.get("items") if isinstance(res, dict) else res) or []
+            rows = []
+            for u in items:
+                spent = _pick(u, "spent", "spent_tokens", "used_tokens", "used", "total_spent")
+                rows.append((_pick(u, "id", "user_id"), (
+                    _pick(u, "username", "login", "name", default="—"),
+                    _pick(u, "role", default="user"),
+                    _num_text(_pick(u, "balance", "tokens", default=0)),
+                    _num_text(spent) if spent is not None else "—"), u))
+            users.set(rows)
+            users_info.configure(text=f"Пользователей: {len(rows)}")
+
+        def draw_topups(res):
+            items = (res.get("items") if isinstance(res, dict) else res) or []
+            rows = []
+            for t in items:
+                st = t.get("status") or "pending"
+                rows.append((t.get("id"), (
+                    _ts(_pick(t, "ts", "created_at", default=0)),
+                    _topup_login(t),
+                    _num_text(_pick(t, "amount_rub", "amount", default=0)),
+                    _num_text(_pick(t, "tokens", "expected_tokens", default=0)),
+                    (_pick(t, "note", default="") or "")[:120],
+                    TOPUP_NAMES.get(st, st)), t))
+            topups.set(rows)
+            pending = sum(1 for t in items if (t.get("status") or "pending") == "pending")
+            tinfo.configure(text=f"Ожидают: {pending}" if tfilter.get() == "all"
+                            else f"Заявок: {len(rows)}")
+
+        def draw_settings(res):
+            st = res.get("settings", res) if isinstance(res, dict) else {}
+
+            def value(key):
+                v = st.get(key)
+                if isinstance(v, bool):
+                    return "1" if v else "0"
+                return "" if v is None else str(v)
+
+            enabled.set("on" if value("ai_enabled").strip().lower() in ("1", "true", "on", "yes")
+                        else "off")
+            for key in ai_vars:
+                ai_vars[key].set(value(key))
+            pay.delete("1.0", "end")
+            pay.insert("1.0", value("ai_pay_details"))
+            prompt.delete("1.0", "end")
+            prompt.insert("1.0", value("ai_system_prompt"))
+
+        def load_users():
+            get("/ai/users", query={"q": q.get().strip()}, done=draw_users)
+
+        def load_topups():
+            get("/ai/topups", query={"status": tfilter.get()}, done=draw_topups)
+
+        def refresh():
+            if state["legacy"]:
+                return
+            load_users()
+            load_topups()
+            get("/ai/settings", done=draw_settings)
+
+        tfilter.trace_add("write", lambda *a: load_topups())
+
+        # -------------------------------------------------- действия
+        def credit(sign):
+            u = users.selected()
+            if not u:
+                return app.set_status("Сначала выберите пользователя в таблице")
+            login = _pick(u, "username", "login", default="пользователь")
+            balance = _num_text(_pick(u, "balance", "tokens", default=0))
+            action = "Начислить" if sign > 0 else "Списать"
+
+            def go(v):
+                raw = str(v["tokens"]).replace(" ", "").replace("\u00a0", "")
+                try:
+                    n = int(raw)
+                except ValueError:
+                    return "Введите целое число токенов"
+                if n <= 0:
+                    return "Число токенов должно быть больше нуля"
+                post("/ai/credit", {"user_id": _pick(u, "id", "user_id"), "tokens": sign * n,
+                                    "note": str(v.get("note", "")).strip()},
+                     toast=f"{'Начислено' if sign > 0 else 'Списано'}: {_num_text(n)} токенов",
+                     done=lambda r: load_users())
+
+            dialogs.ask(app, f"{action} токены",
+                        [("tokens", "Сколько токенов", "", False),
+                         ("note", "Заметка (необязательно)", "", False)], go,
+                        text=f"{login}: сейчас на балансе {balance} токенов.", ok_text=action)
+
+        def selected_topup():
+            t = topups.selected()
+            if not t:
+                app.set_status("Сначала выберите заявку в таблице")
+                return None
+            if (t.get("status") or "pending") != "pending":
+                app.set_status("Заявка уже обработана — обновите список")
+                return None
+            return t
+
+        def approve():
+            t = selected_topup()
+            if not t:
+                return
+            # Сумму сверяет сервер: он пересчитывает токены по текущему тарифу
+            # и не начислит, если заявка не совпадает с ожидаемой. Ошибку покажем тостом.
+            login = _topup_login(t)
+            amount = _num_text(_pick(t, "amount_rub", "amount", default=0))
+            tokens = _num_text(_pick(t, "tokens", "expected_tokens", default=0))
+            dialogs.confirm(
+                app, "Подтвердить пополнение?",
+                f"{login}: {amount} ₽ → {tokens} токенов.\n"
+                "Убедитесь, что деньги пришли: токены будут начислены сразу.",
+                lambda: post(f"/ai/topup/{_pick(t, 'id')}", {"action": "approve"},
+                             toast="Токены начислены",
+                             done=lambda r: (load_topups(), load_users())),
+                ok_text="Подтвердить")
+
+        def reject():
+            t = selected_topup()
+            if not t:
+                return
+            amount = _num_text(_pick(t, "amount_rub", "amount", default=0))
+            dialogs.confirm(
+                app, "Отклонить заявку?",
+                f"Заявка {_topup_login(t)} на {amount} ₽ будет отклонена, токены не начислятся.",
+                lambda: post(f"/ai/topup/{_pick(t, 'id')}", {"action": "reject"},
+                             toast="Заявка отклонена", done=lambda r: load_topups()),
+                danger=True, ok_text="Отклонить")
+
+        def save():
+            numbers, errors = {}, []
+            # те же границы, что у сервера: тариф и лимит ответа — не меньше 1
+            for key, label, minimum in (("ai_trial_tokens", "приветственный баланс", 0),
+                                        ("ai_rub_per_million", "тариф", 1),
+                                        ("ai_max_tokens", "максимум токенов в ответе", 1),
+                                        ("ai_min_charge", "минимум для запроса", 0)):
+                raw = ai_vars[key].get().strip().replace(" ", "").replace("\u00a0", "")
+                if not raw.isdigit():
+                    errors.append(f"«{label}» — целое число не меньше {minimum}")
+                elif int(raw) < minimum:
+                    errors.append(f"«{label}» — не меньше {minimum}")
+                else:
+                    numbers[key] = int(raw)
+            if not ai_vars["ai_model"].get().strip():
+                errors.append("укажите модель")
+            if errors:
+                ai_status.configure(text="Не сохранено: " + "; ".join(errors),
+                                    fg=icons.NEON["red"])
+                app.set_status("Проверьте настройки AI")
+                return
+            body = {key: ai_vars[key].get().strip() for key in ai_vars}
+            body.update({key: str(n) for key, n in numbers.items()})
+            body["ai_enabled"] = "1" if enabled.get() == "on" else "0"
+            body["ai_pay_details"] = pay.get("1.0", "end").strip()
+            body["ai_system_prompt"] = prompt.get("1.0", "end").strip()
+
+            def done(res):
+                ai_status.configure(text="Сохранено. Новые значения уже на сервере.",
+                                    fg=icons.NEON["lime"])
+                get("/ai/settings", done=draw_settings)   # показываем то, что реально легло
+
+            post("/ai/settings", body, done=done, toast="Настройки AI сохранены")
+
+        f.ai_vars = ai_vars            # ссылки для проверок интерфейса
+        f.ai_status = ai_status
+        f.ai_filter = tfilter
+        f.ai_pay, f.ai_prompt = pay, prompt
+        f.refresh = refresh
+        return f
+
     builders = {"overview": page_overview, "users": page_users, "keys": page_keys, "logs": page_logs,
                 "library": page_library, "word": page_word, "news": page_news,
-                "server": page_server}
+                "server": page_server, "ai": page_ai}
 
     def show(*_):
         key = tab_var.get()
