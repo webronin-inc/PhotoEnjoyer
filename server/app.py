@@ -1101,6 +1101,17 @@ class App:
             con.commit()
             return {"settings": ai.settings(con)}
 
+        @r("POST", A + "/ai/ping")
+        def ai_admin_ping(req, con):
+            """Проверка подключения к DeepSeek: всегда 200, причина — в JSON.
+
+            Ошибка настройки, сети, ключа или прокси — не поломка сервера, а
+            диагностика для владельца, поэтому UI получает детали, а не 500.
+            """
+            adm(req, con)
+            s = ai.settings(con)
+            return ai.ping(s["ai_model"])
+
 
 # ---------------------------------------------------------------- пакеты
 def validate_pack(data):

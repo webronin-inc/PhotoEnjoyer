@@ -10,6 +10,7 @@ import pytest
 
 from test_account_ui import (_make_app, _session, _walk, pump, pump_until,  # noqa: F401
                              world)
+from photogrid import icons
 from photogrid.account import gate
 from photogrid.account.api import ApiClient, ApiError
 from photogrid.ui_widgets import GradientButton
@@ -41,6 +42,8 @@ class _AiStub:
                          "ai_trial_tokens": "50000", "ai_rub_per_million": "150",
                          "ai_max_tokens": "1200", "ai_min_charge": "500",
                          "ai_pay_details": "СБП: 8 900 000-00-00", "ai_system_prompt": "Ты — ассистент."}
+        # ответ /admin/ai/ping: тесты подменяют его на ошибку прокси
+        self.ping_result = {"ok": True, "model": "deepseek-flash", "latency_ms": 42}
 
     # ---- WSGI
     def __call__(self, environ, start_response):
@@ -56,6 +59,8 @@ class _AiStub:
             if length else {}
         query = parse_qs(environ.get("QUERY_STRING", ""))
         self.calls.append((method, path, body))
+        if path == "/api/v1/admin/ai/ping":
+            return self._json(start_response, 200, dict(self.ping_result))
         if path == "/api/v1/admin/ai/users":
             needle = (query.get("q", [""])[0] or "").lower()
             return self._json(start_response, 200, {"items": [
@@ -631,5 +636,47 @@ def test_ai_tab_works_with_real_server_and_approves_topup(world):
     assert statuses[0]["status"] == "approved"
     audit = world.admin_api.admin("GET", "/audit")["items"]
     assert any(a["action"] == "ai.topup.approve" for a in audit)
+    assert not world.errors, world.errors
+
+
+def test_ai_ping_button_reports_success(world, ai_server):
+    """Кнопка «Проверить подключение» показывает модель и задержку."""
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, _topups = _ai_tab(world, seg, view)
+    page = _ai_page(users)
+    _button(view, "Проверить подключение").invoke()
+    ping_path = "/api/v1/admin/ai/ping"
+    assert pump_until(world.root, lambda: any(
+        c[0] == "POST" and c[1] == ping_path for c in ai_server.calls), 6)
+    assert pump_until(world.root, lambda: "DeepSeek отвечает" in
+                      str(page.ai_ping_status.cget("text")), 6)
+    text = str(page.ai_ping_status.cget("text"))
+    assert "deepseek-flash" in text and "42" in text
+    assert page.ai_ping_status.cget("fg") == icons.NEON["lime"]
+    post = [c for c in ai_server.calls if c[0] == "POST" and c[1] == ping_path][-1]
+    assert post[2] == {}
+    assert not world.errors, world.errors
+
+
+def test_ai_ping_button_shows_proxy_error_and_hint(world, ai_server):
+    """Ошибка прокси видна в админке целиком: stage, код, текст и подсказка."""
+    ai_server.ping_result = {
+        "ok": False, "stage": "proxy", "http_status": 403,
+        "message": "Прокси хостинга заблокировал запрос к api.deepseek.com (403).",
+        "hint": "Хостинг блокирует api.deepseek.com: нужен платный тариф, "
+                "VPS или белый список прокси.",
+        "proxy": "используется",
+    }
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, _topups = _ai_tab(world, seg, view)
+    page = _ai_page(users)
+    _button(view, "Проверить подключение").invoke()
+    assert pump_until(world.root, lambda: "proxy" in
+                      str(page.ai_ping_status.cget("text")), 6)
+    text = str(page.ai_ping_status.cget("text"))
+    assert "proxy" in text and "HTTP 403" in text
+    assert "Прокси хостинга заблокировал" in text
+    assert "Подсказка:" in text and "белый список" in text
+    assert page.ai_ping_status.cget("fg") == icons.NEON["red"]
     assert not world.errors, world.errors
 

@@ -812,6 +812,21 @@ def build_admin_view(parent, app):
         ai_status.pack(fill=tk.X, pady=(8, 0))
         _btn(inner, p, "Сохранить", lambda: save(), primary=True).pack(anchor="w", pady=(8, 0))
 
+        # -------------------------------------------------- подключение
+        # Отдельный блок внутри карточки настроек: быстрая проверка ключа,
+        # сети и прокси хостинга. Результат — строкой статуса, без диалогов.
+        tk.Frame(inner, bg=p["border"], height=1).pack(fill=tk.X, pady=(12, 8))
+        tk.Label(inner, text="ПОДКЛЮЧЕНИЕ", bg=p["surface"], fg=p["text_faint"],
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 6))
+        ping_row = tk.Frame(inner, bg=p["surface"])
+        ping_row.pack(fill=tk.X)
+        ping_btn = _btn(ping_row, p, "Проверить подключение", lambda: ping())
+        ping_btn.pack(side=tk.LEFT)
+        ping_status = tk.Label(inner, text="", bg=p["surface"], fg=p["text_dim"],
+                               font=("Segoe UI", 9), justify="left", wraplength=310,
+                               anchor="w")
+        ping_status.pack(fill=tk.X, pady=(6, 0))
+
         # -------------------------------------------------- данные
         def draw_users(res):
             items = (res.get("items") if isinstance(res, dict) else res) or []
@@ -977,8 +992,49 @@ def build_admin_view(parent, app):
 
             post("/ai/settings", body, done=done, toast="Настройки AI сохранены")
 
+        # -------------------------------------------------- проверка связи
+        def show_ping(res):
+            ping_btn.configure(state="normal")
+            res = res if isinstance(res, dict) else {}
+            if res.get("ok"):
+                model = str(res.get("model") or ai_vars["ai_model"].get() or "DeepSeek")
+                latency = res.get("latency_ms")
+                ms = f"{int(latency)}" if isinstance(latency, (int, float)) else "—"
+                ping_status.configure(text=f"DeepSeek отвечает ({model}, {ms} мс)",
+                                      fg=icons.NEON["lime"])
+                return
+            stage = str(res.get("stage") or "api")
+            code = res.get("http_status")
+            head = f"Ошибка ({stage}" + (f", HTTP {code}" if code else "") + ")"
+            text = f"{head}: {res.get('message') or 'нет подробностей'}"
+            hint = str(res.get("hint") or "").strip()
+            if hint:
+                text += f"\nПодсказка: {hint}"
+            ping_status.configure(text=text, fg=icons.NEON["red"])
+
+        def fail_ping(e):
+            ping_btn.configure(state="normal")
+            if isinstance(e, ApiError) and e.status == 404:
+                show_legacy()
+                return
+            msg = e.message if isinstance(e, ApiError) else (
+                "нет связи с сервером" if isinstance(e, NetworkError) else str(e))
+            ping_status.configure(text="Проверка не удалась: " + msg, fg=icons.NEON["red"])
+
+        def ping():
+            if state["legacy"]:
+                return
+            ping_btn.configure(state="disabled")
+            ping_status.configure(text="Проверяю подключение к DeepSeek…", fg=p["text_dim"])
+            # сервер ждёт DeepSeek до 20 с — клиенту даём запас, чтобы
+            # получить диагностику, а не собственный таймаут
+            app.run_task(lambda: api.request("POST", "/admin/ai/ping", data={}, timeout=30),
+                         show_ping, fail_ping)
+
         f.ai_vars = ai_vars            # ссылки для проверок интерфейса
         f.ai_status = ai_status
+        f.ai_ping_status = ping_status
+        f.ai_ping_button = ping_btn
         f.ai_filter = tfilter
         f.ai_pay, f.ai_prompt = pay, prompt
         f.refresh = refresh

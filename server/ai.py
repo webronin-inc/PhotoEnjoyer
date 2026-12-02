@@ -11,6 +11,8 @@
 import json
 import os
 import socket
+import ssl
+import time
 import urllib.error
 import urllib.request
 
@@ -21,6 +23,17 @@ DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 # честно повторяет стоимость запроса.
 OUT_WEIGHT = 4
 TIMEOUT = 60
+# Проверка подключения должна отвечать быстро: 20 секунд хватает и сети, и
+# прокси хостинга, но владелец не ждёт минуту.
+PING_TIMEOUT = 20
+PING_MESSAGE = "ping"
+
+# Признаки ответа прокси, который блокирует сайт по белому списку. Обычный
+# 403 от самого DeepSeek (неверный ключ) этих слов не содержит, поэтому
+# стадии proxy и auth не путаются.
+PROXY_BLOCK_MARKERS = ("allowlist", "whitelist", "white list", "белый список",
+                       "not allowed", "not permitted", "blocked by proxy",
+                       "proxy", "squid", "zscaler", "fortinet", "access denied")
 
 MAX_MESSAGES = 20
 MAX_CHARS = 8000
@@ -233,6 +246,187 @@ def clamp_max_tokens(value, limit):
     return min(max(1, n), limit)
 
 
+# --------------------------------------------------------------- прокси/сеть
+def proxy_url(environ=None):
+    """URL прокси из стандартных переменных окружения ('' — без прокси).
+
+    Для HTTPS-запроса к DeepSeek важен порядок: HTTPS_PROXY, затем ALL_PROXY,
+    затем HTTP_PROXY. Регистр букв не важен — на Linux встречаются оба
+    варианта записи. NO_PROXY по-прежнему учитывает ProxyHandler при самом
+    соединении.
+    """
+    env = os.environ if environ is None else environ
+    found = {}
+    for name, value in env.items():
+        name = str(name).lower()
+        if name not in ("https_proxy", "all_proxy", "http_proxy"):
+            continue
+        value = str(value or "").strip()
+        if value:
+            found[name] = value
+    for name in ("https_proxy", "all_proxy", "http_proxy"):
+        if found.get(name):
+            return found[name]
+    return ""
+
+
+def open_request(request, timeout, proxy=""):
+    """Открывает запрос через прокси из окружения или напрямую.
+
+    Если переменные прокси заданы, он передаётся явно через ProxyHandler —
+    так понятно, используется ли прокси, и не мешает кеш глобального opener-а
+    urllib. Без переменных остаётся обычный urlopen, как было раньше.
+    """
+    if proxy:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        return urllib.request.build_opener(handler).open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def error_text(error, limit=4000):
+    """Тело HTTP-ошибки как текст — только для классификации, наружу не уходит."""
+    try:
+        raw = error.read(limit) or b""
+    except Exception:
+        raw = b""
+    try:
+        error.close()
+    except Exception:
+        pass
+    return raw[:limit].decode("utf-8", "replace")
+
+
+def looks_like_proxy_block(text):
+    """Похож ли ответ на страницу прокси, закрывшего сайт по белому списку."""
+    low = str(text or "").lower()
+    return any(marker in low for marker in PROXY_BLOCK_MARKERS)
+
+
+def error_stage(status, text):
+    """Стадия ошибки: proxy (прокси/allowlist), auth (ключ) или api."""
+    if status == 407 or (status == 403 and looks_like_proxy_block(text)):
+        return "proxy"
+    if status in (401, 403):
+        return "auth"
+    return "api"
+
+
+def ping(model):
+    """Минимальный запрос к DeepSeek для диагностики подключения.
+
+    Всегда возвращает словарь для админского эндпоинта и никогда не бросает
+    исключение: владелец должен увидеть причину (конфиг, сеть, ключ, прокси,
+    API), а не «DeepSeek не ответил». Ключ API не попадает в message/hint.
+    """
+    model = str(model or "").strip()
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    proxy = proxy_url()
+    proxy_text = "используется" if proxy else "нет"
+
+    def fail(stage, message, hint, http_status=None):
+        out = {"ok": False, "stage": stage}
+        if http_status is not None:
+            out["http_status"] = int(http_status)
+        out["message"] = message
+        out["hint"] = hint
+        out["proxy"] = proxy_text
+        return out
+
+    if not key:
+        return fail("config", "На сервере не задан ключ DeepSeek API.",
+                    "Задайте переменную окружения DEEPSEEK_API_KEY и перезапустите сервер.")
+    if not model:
+        return fail("config", "Не выбрана модель DeepSeek.",
+                    "Укажите модель во вкладке AI и сохраните настройки.")
+
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": PING_MESSAGE}],
+        "max_tokens": 1,
+        "stream": False,
+        "thinking": {"type": "disabled"},
+    }, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(DEEPSEEK_URL, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Authorization", "Bearer " + key)
+
+    started = time.monotonic()
+    try:
+        with open_request(request, PING_TIMEOUT, proxy) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        status = e.code
+        # allowlist-текст бывает и в теле, и в reason — смотрим оба, но
+        # наружу отдаём только человеческое объяснение
+        stage = error_stage(status, error_text(e) + " " + str(getattr(e, "reason", "") or ""))
+        if stage == "proxy":
+            if status == 407:
+                return fail("proxy", "Прокси хостинга требует авторизацию (407).",
+                            "Укажите логин и пароль в HTTPS_PROXY, например "
+                            "http://user:pass@proxy:3128.", status)
+            return fail("proxy",
+                        f"Прокси хостинга заблокировал запрос к api.deepseek.com ({status}).",
+                        "Хостинг блокирует api.deepseek.com: нужен платный тариф, VPS "
+                        "или добавление домена в белый список прокси.", status)
+        if stage == "auth":
+            return fail("auth", f"DeepSeek отклонил ключ API ({status}).",
+                        "Проверьте DEEPSEEK_API_KEY: ключ мог быть отозван, удалён "
+                        "или содержать лишние пробелы.", status)
+        if status == 429:
+            hint = "Слишком много запросов: подождите минуту и повторите проверку."
+        elif status >= 500:
+            hint = "Сбой на стороне DeepSeek: повторите проверку позже."
+        else:
+            hint = ("Повторите позже; если ошибка постоянная — проверьте модель "
+                    "в настройках AI.")
+        return fail("api", f"DeepSeek вернул ошибку {status}.", hint, status)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ssl.SSLError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        text = str(reason or e)
+        low = text.lower()
+        # Прокси отвечает на CONNECT кодом 403/407, и http.client сообщает об
+        # этом как об ошибке туннеля — это точно блокировка прокси, а не ответ
+        # DeepSeek с неверным ключом.
+        if "tunnel connection failed" in low and ("403" in low or "407" in low):
+            status = 407 if "407" in low else 403
+            message = ("Прокси хостинга требует авторизацию (407)." if status == 407
+                       else f"Прокси хостинга заблокировал запрос к api.deepseek.com ({status}).")
+            hint = ("Укажите логин и пароль в HTTPS_PROXY, например "
+                    "http://user:pass@proxy:3128." if status == 407 else
+                    "Хостинг блокирует api.deepseek.com: нужен платный тариф, VPS "
+                    "или добавление домена в белый список прокси.")
+            return fail("proxy", message, hint, status)
+        is_timeout = isinstance(reason, (socket.timeout, TimeoutError)) or \
+            "timed out" in low or "timeout" in low
+        is_tls = isinstance(reason, ssl.SSLError) or any(
+            word in low for word in ("ssl", "tls", "certificate"))
+        if is_timeout:
+            message = f"DeepSeek не ответил за {PING_TIMEOUT} секунд."
+        elif is_tls:
+            message = "Ошибка TLS при подключении к DeepSeek."
+        else:
+            message = "Не удалось связаться с DeepSeek."
+        hint = ("Проверьте прокси хостинга (HTTPS_PROXY/HTTP_PROXY) и доступность "
+                "api.deepseek.com." if proxy else
+                "Проверьте интернет на сервере и доступность api.deepseek.com.")
+        return fail("network", message, hint)
+    except Exception:  # noqa: BLE001 — диагностика не должна отдавать 500
+        return fail("network", "Не удалось выполнить проверку подключения.",
+                    "Посмотрите журнал сервера: возможно, ошибка в настройках "
+                    "прокси или TLS.")
+
+    latency_ms = int(round((time.monotonic() - started) * 1000))
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+        return fail("api", "DeepSeek вернул неожиданный ответ.",
+                    "Повторите проверку позже; если ошибка постоянная — проверьте "
+                    "модель в настройках AI.")
+    return {"ok": True, "model": model, "latency_ms": latency_ms}
+
+
 def chat(messages, model, max_tokens):
     """Запрос к DeepSeek. Возвращает {reply, usage:{in,out}}.
 
@@ -255,18 +449,20 @@ def chat(messages, model, max_tokens):
     request = urllib.request.Request(DEEPSEEK_URL, data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", "Bearer " + key)
+    proxy = proxy_url()
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as resp:
+        with open_request(request, TIMEOUT, proxy) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         # Тело ответа не пересказываем: в нём может быть служебная информация,
-        # а ключ не должен попасть ни в лог, ни в JSON клиенту.
+        # а ключ не должен попасть ни в лог, ни в JSON клиенту. Текст нужен
+        # только чтобы отличить блокировку прокси от отказа DeepSeek.
         code = e.code
-        try:
-            e.close()
-        except Exception:
-            pass
-        if code in (401, 403):
+        stage = error_stage(code, error_text(e) + " " + str(getattr(e, "reason", "") or ""))
+        if stage == "proxy":
+            message = ("Прокси хостинга блокирует api.deepseek.com — нужен платный "
+                       "тариф, VPS или белый список.")
+        elif code in (401, 403):
             message = "DeepSeek отклонил ключ API — проверьте DEEPSEEK_API_KEY на сервере."
         elif code == 429:
             message = "DeepSeek ограничил частоту запросов. Попробуйте позже."

@@ -1,8 +1,10 @@
 """Сервер аккаунтов и лицензий: полный набор сценариев без сети."""
 import io
 import json
+import socket
 import sys
 import time
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -804,3 +806,200 @@ def test_create_admin_gets_trial_when_ai_enabled(app):
     user = app.create_user(con, "newadmin", "password-123", role="admin", max_devices=10)
     assert ai.wallet_get(con, user["id"]) == 50000
     con.close()
+
+
+# ------------------------------------- прокси и диагностика подключения
+class _AiResponse:
+    """Минимальный ответ DeepSeek для подменного транспорта."""
+
+    def __init__(self, payload):
+        self.raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self.raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _AiTransport:
+    """Подменяет ai.open_request: запоминает запрос и отдаёт заданный ответ."""
+
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def __call__(self, request, timeout, proxy=""):
+        self.calls.append({"url": request.full_url, "timeout": timeout, "proxy": proxy,
+                           "body": json.loads(request.data.decode("utf-8")),
+                           "headers": dict(request.header_items())})
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+def _http_error(url, code, body=b""):
+    return urllib.error.HTTPError(url, code, "error", {}, io.BytesIO(body))
+
+
+def _clear_proxies(monkeypatch):
+    """Убирает прокси хоста тестов, чтобы сценарий был предсказуемым."""
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _ping(app, token):
+    return call(app, "POST", "/api/v1/admin/ai/ping", {}, token)
+
+
+def test_ai_proxy_url_comes_from_environment(monkeypatch):
+    _clear_proxies(monkeypatch)
+    assert ai.proxy_url() == ""                     # переменных нет — напрямую
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.local:3128")
+    assert ai.proxy_url() == "http://proxy.local:3128"
+    monkeypatch.setenv("HTTPS_PROXY", "http://secure.local:3128")
+    assert ai.proxy_url() == "http://secure.local:3128"    # HTTPS_PROXY важнее
+    monkeypatch.delenv("HTTPS_PROXY")
+    assert ai.proxy_url() == "http://proxy.local:3128"
+    monkeypatch.setenv("ALL_PROXY", "socks5://all.local:1080")
+    assert ai.proxy_url() == "socks5://all.local:1080"     # ALL_PROXY важнее HTTP_PROXY
+
+
+def test_ai_chat_uses_proxy_opener_from_environment(monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.local:3128")
+    seen = {}
+
+    class Opener:
+        def open(self, request, timeout=None):
+            seen.update(url=request.full_url, timeout=timeout)
+            return _AiResponse({"choices": [{"message": {"content": "ок"}}],
+                                "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    def fake_build_opener(handler):
+        seen["proxies"] = dict(handler.proxies)
+        return Opener()
+
+    monkeypatch.setattr(ai.urllib.request, "build_opener", fake_build_opener)
+    out = ai.chat([{"role": "user", "content": "привет"}], "deepseek-flash", 10)
+    assert out["reply"] == "ок"
+    assert seen["proxies"] == {"http": "http://proxy.local:3128",
+                               "https": "http://proxy.local:3128"}
+    assert seen["url"] == ai.DEEPSEEK_URL and seen["timeout"] == ai.TIMEOUT
+
+
+def test_ai_ping_without_key_is_config(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    adm = admin_token(app)
+    r = _ping(app, adm)
+    assert r.status == 200, r.json                # 200, чтобы UI показал детали
+    data = r.json
+    assert data["ok"] is False and data["stage"] == "config"
+    assert "ключ" in data["message"].lower()
+    assert "DEEPSEEK_API_KEY" in data["hint"]
+    assert data["proxy"] == "нет"
+
+
+def test_ai_ping_success_reports_model_and_latency(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    adm = admin_token(app)
+    transport = _AiTransport(_AiResponse({"choices": [{"message": {"content": "p"}}]}))
+    monkeypatch.setattr(ai, "open_request", transport)
+    r = _ping(app, adm)
+    assert r.status == 200
+    data = r.json
+    assert data["ok"] is True and data["model"] == "deepseek-flash"
+    assert isinstance(data["latency_ms"], int) and data["latency_ms"] >= 0
+    sent = transport.calls[0]
+    assert sent["timeout"] == 20 and sent["proxy"] == ""
+    assert sent["body"]["max_tokens"] == 1
+    assert sent["body"]["messages"] == [{"role": "user", "content": "ping"}]
+    assert sent["headers"]["Authorization"] == "Bearer sk-test-secret"
+    assert "sk-test-secret" not in json.dumps(data, ensure_ascii=False)
+
+
+def test_ai_ping_401_is_auth(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    adm = admin_token(app)
+    body = b'{"error":{"message":"Authentication Fails, Your api key is invalid"}}'
+    transport = _AiTransport(_http_error(ai.DEEPSEEK_URL, 401, body))
+    monkeypatch.setattr(ai, "open_request", transport)
+    data = _ping(app, adm).json
+    assert data["ok"] is False and data["stage"] == "auth"
+    assert data["http_status"] == 401
+    assert "ключ" in data["message"].lower() and "DEEPSEEK_API_KEY" in data["hint"]
+    assert "sk-test-secret" not in json.dumps(data, ensure_ascii=False)
+
+
+def test_ai_ping_allowlist_403_is_proxy(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.server:3128")
+    adm = admin_token(app)
+    page = (b"<html><head><title>403 Forbidden</title></head><body>"
+            b"api.deepseek.com is not in the allowlist for this proxy.</body></html>")
+    transport = _AiTransport(_http_error(ai.DEEPSEEK_URL, 403, page))
+    monkeypatch.setattr(ai, "open_request", transport)
+    data = _ping(app, adm).json
+    assert data["ok"] is False and data["stage"] == "proxy"
+    assert data["http_status"] == 403 and data["proxy"] == "используется"
+    assert "api.deepseek.com" in data["message"]
+    assert "платный тариф" in data["hint"] and "белый список" in data["hint"]
+    assert transport.calls[0]["proxy"] == "http://proxy.server:3128"
+
+
+def test_ai_ping_proxy_tunnel_403_is_proxy(app, monkeypatch):
+    """CONNECT через прокси отклонён: 403 приходит без тела, но это proxy."""
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.server:3128")
+    adm = admin_token(app)
+    transport = _AiTransport(
+        urllib.error.URLError(OSError("Tunnel connection failed: 403 Forbidden")))
+    monkeypatch.setattr(ai, "open_request", transport)
+    data = _ping(app, adm).json
+    assert data["ok"] is False and data["stage"] == "proxy"
+    assert data["http_status"] == 403
+    assert "белый список" in data["hint"]
+
+
+def test_ai_ping_timeout_is_network(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    adm = admin_token(app)
+    transport = _AiTransport(urllib.error.URLError(socket.timeout("timed out")))
+    monkeypatch.setattr(ai, "open_request", transport)
+    data = _ping(app, adm).json
+    assert data["ok"] is False and data["stage"] == "network"
+    assert "http_status" not in data
+    assert "20" in data["message"] and "секунд" in data["message"]
+    assert data["proxy"] == "нет" and data["hint"]
+
+
+def test_ai_ping_other_http_error_is_api(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    adm = admin_token(app)
+    transport = _AiTransport(_http_error(ai.DEEPSEEK_URL, 500, b"upstream down"))
+    monkeypatch.setattr(ai, "open_request", transport)
+    data = _ping(app, adm).json
+    assert data["ok"] is False and data["stage"] == "api" and data["http_status"] == 500
+    assert data["hint"]
+
+
+def test_ai_ping_is_admin_only(app, monkeypatch):
+    _clear_proxies(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-secret")
+    adm = admin_token(app)
+    r = register(app, make_key(app, adm))
+    monkeypatch.setattr(ai, "open_request",
+                        lambda *a, **k: pytest.fail("запрос не должен уходить"))
+    assert _ping(app, r.json["token"]).status == 403
+    assert _ping(app, None).status == 401
