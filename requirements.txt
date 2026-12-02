@@ -7,3 +7,7 @@ python-docx>=1.1
 cryptography>=41
 pywin32>=306; sys_platform == "win32"
 tkinterdnd2>=0.3
+
+# Часовые пояса для pydantic (DeepSeek Harness): на Windows без этого пакета
+# zoneinfo не находит базу зон, и агент падает при импорте SDK.
+tzdata>=2024.1

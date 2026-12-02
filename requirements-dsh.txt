@@ -13,3 +13,6 @@ deepseek-harness-sdk==0.2.3a3
 # Транзитивная зависимость SDK (pydantic>=2.12,<3) закреплена явно, чтобы
 # офлайн-сборка и колесо pydantic_core были воспроизводимыми.
 pydantic==2.14.4
+
+# База часовых поясов для zoneinfo на Windows (нужна pydantic).
+tzdata>=2024.1

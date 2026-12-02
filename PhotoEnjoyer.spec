@@ -110,6 +110,13 @@ a = Analysis(
         "win32com",
         "win32com.client",
         "pythoncom",
+        # Рантайм DeepSeek Harness лежит рядом с exe и импортируется в рантайме;
+        # PyInstaller не видит его зависимостей, поэтому stdlib-модули, которые
+        # тянет pydantic (zoneinfo), перечисляем явно. Без них агент в
+        # установленной копии падал с «No module named 'zoneinfo'».
+        "zoneinfo",
+        "_zoneinfo",
+        "tzdata",
     ],
     hookspath=[],
     hooksconfig={},

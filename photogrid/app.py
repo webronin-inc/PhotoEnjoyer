@@ -2561,7 +2561,61 @@ def _relaunch_process():
         print(f"[launcher] не удалось перезапустить: {e}")
 
 
+def _agent_selftest() -> bool:
+    """Диагностика агентского рантайма без запуска интерфейса.
+
+    Вызывается флагом ``--agent-selftest``: поднимает ``AgentEngine`` с
+    фиктивным адресом модели (сеть не нужна) и пишет отчёт в
+    ``%TEMP%\\ecoburo_agent_selftest.log``. Нужен, чтобы на установленной
+    копии понимать, что именно не загрузилось.
+    """
+    import tempfile
+    import traceback
+    from pathlib import Path
+
+    log = Path(tempfile.gettempdir()) / "ecoburo_agent_selftest.log"
+    lines = []
+    try:
+        from . import ai_engine
+        lines.append(f"dsh_dir: {ai_engine._dsh_dir()}")
+        lines.append(f"dsh_bin: {ai_engine._find_dsh_bin(ai_engine._dsh_dir())}")
+        lines.append(f"frozen: {getattr(sys, 'frozen', False)}")
+        lines.append(f"sys.path[0:3]: {sys.path[:3]}")
+        lines.append(f"load_sdk: {ai_engine._load_sdk()}")
+        lines.append(f"sdk_error: {ai_engine._sdk_error!r}")
+        events = []
+        engine = ai_engine.AgentEngine(
+            None,
+            workspace=Path(tempfile.gettempdir()) / "ecoburo-selftest-ws",
+            home=Path(tempfile.gettempdir()) / "ecoburo-selftest-home",
+            base_url="http://127.0.0.1:9/v1",
+            api_key="selftest",
+            on_event=lambda e: events.append(e),
+            on_approval=lambda req: "reject",
+            on_done=lambda r: None,
+            on_error=lambda err: events.append({"error": err}),
+        )
+        started = engine.start()
+        lines.append(f"start: {started}")
+        lines.append(f"events: {events[:5]}")
+        try:
+            engine.close()
+        except Exception:
+            lines.append("close: " + traceback.format_exc())
+    except Exception:
+        lines.append(traceback.format_exc())
+    log.write_text("\n".join(lines), encoding="utf-8")
+    try:
+        print("\n".join(lines))
+    except Exception:
+        pass
+    return True
+
+
 def run():
+    if "--agent-selftest" in sys.argv:
+        _agent_selftest()
+        return
     # DPI-awareness до создания Tk-корня: при запуске в обход sikisiki.py
     # (python -m, ярлык, тесты) окно иначе растянется битмапом на 125–150 %.
     from .window_chrome import enable_dpi_awareness

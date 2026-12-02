@@ -71,6 +71,8 @@ from pathlib import Path
 DeepSeekHarness = None
 JsonRpcError = None
 TransportClosedError = None
+# Последняя ошибка загрузки SDK — нужна для понятного сообщения и журнала.
+_sdk_error = ""
 
 APP_DIR = "PhotoEnjoyer"
 DSH_SUBDIR = "dsh"
@@ -303,6 +305,7 @@ class AgentEngine:
         base_url: str,
         api_key: str,
         max_tokens: int = 8192,
+        dsh_session_id: str | None = None,
         on_event=None,
         on_approval=None,
         on_done=None,
@@ -321,7 +324,10 @@ class AgentEngine:
         self.on_done = on_done
         self.on_error = on_error
 
-        self.session_id = _session_id(session)
+        self.session_id = (dsh_session_id or "").strip() or _session_id(session)
+        # Явно заданный id — это продолжение сохранённой сессии (история чата),
+        # поэтому сначала пробуем resume, и только потом создаём новую.
+        self._resume = bool((dsh_session_id or "").strip())
 
         self._harness = None
         self._sdk_session = None
@@ -414,7 +420,14 @@ class AgentEngine:
                 if self._is_stopping():
                     self._close_harness(harness)
                     return False
-                sdk_session = harness.start_session(self.session_id)
+                sdk_session = None
+                if self._resume:
+                    try:
+                        sdk_session = harness.resume_session(self.session_id)
+                    except Exception:      # сохранённой сессии нет — начинаем новую
+                        sdk_session = None
+                if sdk_session is None:
+                    sdk_session = harness.start_session(self.session_id)
             except Exception as exc:  # noqa: BLE001
                 self._close_harness(harness)
                 with self._state_lock:
@@ -983,7 +996,33 @@ def _ensure_dsh_path() -> tuple[Path, bool]:
     path = str(directory)
     if path not in sys.path:
         sys.path.insert(0, path)
+        # В замороженном приложении каталог появляется уже после старта
+        # импортера — без сброса кэша новые пакеты могут не найтись.
+        try:
+            import importlib
+            importlib.invalidate_caches()
+        except Exception:
+            pass
     return directory, True
+
+
+def _log_sdk_failure(text: str) -> Path | None:
+    """Записать трейсбек загрузки SDK рядом с рантаймом (или в %TEMP%)."""
+    candidates = []
+    try:
+        candidates.append(_dsh_dir() / "engine.log")
+    except Exception:
+        pass
+    candidates.append(Path(tempfile.gettempdir()) / "ecoburo_dsh_engine.log")
+    for path in candidates:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("\n=== load_sdk ===\n" + text + "\n")
+            return path
+        except Exception:
+            continue
+    return None
 
 
 def _load_sdk() -> bool:
@@ -992,7 +1031,7 @@ def _load_sdk() -> bool:
     Возвращает True, если ``DeepSeekHarness`` доступен. Не кидает: отсутствие
     рантайма — штатная ситуация, о ней сообщит start() через on_error.
     """
-    global DeepSeekHarness, JsonRpcError, TransportClosedError
+    global DeepSeekHarness, JsonRpcError, TransportClosedError, _sdk_error
     if DeepSeekHarness is not None:
         return True
     _ensure_dsh_path()
@@ -1002,9 +1041,10 @@ def _load_sdk() -> bool:
             JsonRpcError as json_rpc_error,
             TransportClosedError as transport_closed_error,
         )
-    except ImportError:
-        return False
-    except Exception:  # noqa: BLE001 - битая нативная зависимость pydantic и пр.
+    except Exception as exc:  # noqa: BLE001 - битая нативная зависимость и пр.
+        import traceback
+        _sdk_error = f"{type(exc).__name__}: {exc}"
+        _log_sdk_failure(traceback.format_exc())
         return False
     DeepSeekHarness = harness_cls
     JsonRpcError = json_rpc_error
@@ -1017,9 +1057,10 @@ def _runtime_missing_error() -> tuple[str, str]:
     directory = _dsh_dir()
     package = directory / "deepseek_harness" / "__init__.py"
     if package.is_file():
+        reason = f" Причина: {_sdk_error}." if _sdk_error else ""
         return ("not_installed",
                 f"Движок AI не установлен: не удалось загрузить runtime/dsh "
-                f"({directory}). Переустановите приложение.")
+                f"({directory}).{reason} Переустановите приложение.")
     return ("not_installed",
             f"Движок AI не установлен: не найден runtime/dsh ({directory}). "
             f"Переустановите приложение.")

@@ -1,0 +1,8 @@
+dsh_dir: C:\Users\Кирилл\Documents\deepseek-harness\default-workspace\PhotoEnjoyer\dist\EcoBuroSystem\runtime\dsh
+dsh_bin: C:\Users\Кирилл\Documents\deepseek-harness\default-workspace\PhotoEnjoyer\dist\EcoBuroSystem\runtime\dsh\deepseek_harness_runtime\runtime\deepseek-harness-sdk-runtime-win-x64.exe
+frozen: True
+sys.path[0:3]: ['C:\\Users\\Кирилл\\Documents\\deepseek-harness\\default-workspace\\PhotoEnjoyer\\dist\\EcoBuroSystem\\_internal\\base_library.zip', 'C:\\Users\\Кирилл\\Documents\\deepseek-harness\\default-workspace\\PhotoEnjoyer\\dist\\EcoBuroSystem\\_internal\\python3.13\\lib-dynload', 'C:\\Users\\Кирилл\\Documents\\deepseek-harness\\default-workspace\\PhotoEnjoyer\\dist\\EcoBuroSystem\\_internal']
+load_sdk: True
+sdk_error: ''
+start: True
+events: []

@@ -11,13 +11,20 @@
 События движка идут через очередь, подтверждения — через ``threading.Event``:
 поток движка ждёт ответа, а диалог показывает главный поток.
 
+Слева — список чатов пользователя (``photogrid.account.ai_store``): у каждого
+чата своя история, режим и ``dsh_session_id``. При переключении чата старый
+движок закрывается, а новый создаётся при следующей отправке с id сессии
+этого чата (движок сделает resume). Вложения (скрепка у поля ввода) читаются
+в текст для серверного чата или превращаются в content-блоки/пометки с путём
+для агента.
+
 Конструктор: ``AiChatPanel(parent, p, session, on_back, client=None, *,
 config=None, engine_factory=None, mode=None, mode_file=None, workspace=None,
-home_dir=None)``.
+home_dir=None, store_dir=None, store_path=None, login=None)``.
 ``client``/``engine_factory`` нужны тестам и скриншотам: подставные объекты
 не ходят в сеть. ``mode`` жёстко задаёт стартовый режим (иначе он читается
-из конфига/``ai_mode.json``), ``mode_file``/``workspace``/``home_dir``
-переопределяют пути.
+из чата/конфига/``ai_mode.json``), ``mode_file``/``workspace``/``home_dir``/
+``store_dir``/``store_path``/``login`` переопределяют пути.
 """
 import json
 import os
@@ -26,13 +33,15 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import uuid
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .. import branding, icons
+from ..account import ai_store
 from ..account.ai import (
-    HISTORY_LIMIT, MESSAGES, AiClient, AiError, format_balance, format_number,
-    tokens_for_rub, trim_history,
+    HISTORY_LIMIT, MAX_CHARS, MESSAGES, AiClient, AiError, format_balance,
+    format_number, tokens_for_rub, trim_history,
 )
 from ..theme import system_font_family
 from ..ui_widgets import GradientButton, _blend_hex, enable_mousewheel
@@ -128,6 +137,290 @@ def _short_path(path, limit=58):
     if len(text) <= limit:
         return text
     return "…" + text[-(limit - 1):]
+
+
+# --------------------------------------------------------------- вложения
+ATTACH_MAX_FILES = 5
+ATTACH_MAX_TOTAL = 25 * 1024 * 1024          # все файлы вместе
+ATTACH_TEXT_MAX = 200 * 1024                 # один текстовый файл
+ATTACH_IMAGE_MAX = 10 * 1024 * 1024          # одна картинка
+
+TEXT_SUFFIXES = frozenset({".txt", ".md", ".json", ".csv", ".py", ".log"})
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+DOC_SUFFIXES = frozenset({".docx", ".pdf"})
+SUPPORTED_SUFFIXES = TEXT_SUFFIXES | IMAGE_SUFFIXES | DOC_SUFFIXES
+
+ATTACH_FILETYPES = [
+    ("Поддерживаемые файлы",
+     "*.txt *.md *.json *.csv *.py *.log *.docx *.pdf *.png *.jpg *.jpeg *.webp"),
+    ("Тексты", "*.txt *.md *.json *.csv *.py *.log"),
+    ("Документы", "*.docx *.pdf"),
+    ("Изображения", "*.png *.jpg *.jpeg *.webp"),
+    ("Все файлы", "*.*"),
+]
+
+
+class AttachmentError(Exception):
+    """Понятная пользователю ошибка вложения (текст уже готов для ленты)."""
+
+
+def format_size(size) -> str:
+    """Размер файла для чипа: «640 Б», «12,3 КБ», «1,4 МБ»."""
+    try:
+        value = max(0, int(size))
+    except (TypeError, ValueError):
+        value = 0
+    if value < 1024:
+        return f"{value} Б"
+    kb = value / 1024.0
+    if kb < 1024:
+        return f"{kb:.1f}".replace(".", ",") + " КБ"
+    return f"{kb / 1024.0:.1f}".replace(".", ",") + " МБ"
+
+
+def attachment_chip_text(att, limit=None) -> str:
+    """Подпись вложения в ленте и в поле ввода: «📎 имя (размер)»."""
+    att = att if isinstance(att, dict) else {}
+    name = str(att.get("name") or "файл")
+    text = f"📎 {name} ({format_size(att.get('size'))})"
+    if limit and len(text) > int(limit):
+        text = text[: max(1, int(limit) - 1)].rstrip() + "…"
+    return text
+
+
+def attachment_metadata(attachments):
+    """Только метаданные для истории: имя, размер, тип (без пути и текста)."""
+    out = []
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        item = ai_store.clean_attachment(att)   # та же схема, что в хранилище
+        if item:
+            out.append(item)
+    return out
+
+
+def _read_text(path: Path) -> str:
+    """Текст в UTF-8/CP1251; ошибки декодирования заменяем, но файл читаем."""
+    data = path.read_bytes()
+    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _read_docx(path: Path) -> str:
+    try:
+        from docx import Document
+    except Exception as exc:
+        raise AttachmentError(
+            "Для файлов .docx нужен python-docx. Установите зависимость "
+            "и перезапустите программу.") from exc
+    try:
+        document = Document(str(path))
+    except Exception as exc:
+        raise AttachmentError(f"Не удалось открыть Word-документ: {exc}") from exc
+    parts = [p.text.strip() for p in document.paragraphs if p.text.strip()]
+    for table in getattr(document, "tables", []) or []:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    text = "\n".join(parts).strip()
+    if not text:
+        raise AttachmentError("В Word-документе нет текста.")
+    return text
+
+
+def _read_pdf(path: Path) -> str:
+    try:
+        from pypdf import PdfReader
+    except Exception as exc:
+        raise AttachmentError(
+            "Для файлов .pdf нужен pypdf. Установите зависимость "
+            "и перезапустите программу.") from exc
+    try:
+        reader = PdfReader(str(path))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:
+                pass
+        parts = []
+        for page in reader.pages:
+            try:
+                text = page.extract_text() or ""
+            except Exception:
+                text = ""
+            if text.strip():
+                parts.append(text.strip())
+    except AttachmentError:
+        raise
+    except Exception as exc:
+        raise AttachmentError(f"Не удалось прочитать PDF: {exc}") from exc
+    text = "\n\n".join(parts).strip()
+    if not text:
+        raise AttachmentError(
+            "В PDF нет текстового слоя (похоже, это скан) — прикрепите "
+            "документ с текстом или картинку.")
+    return text
+
+
+def load_attachment(path) -> dict:
+    """Прочитать один файл и вернуть вложение или бросить AttachmentError.
+
+    Текстовые файлы и документы отдают ``text``; картинки — путь и тип
+    ``image``. Проверки размера здесь, лимиты на количество/сумму — в
+    ``append_attachment``.
+    """
+    target = Path(path).expanduser()
+    try:
+        if not target.exists():
+            raise AttachmentError(f"Файл не найден: {target.name}")
+        if not target.is_file():
+            raise AttachmentError(f"Это не файл: {target.name}")
+        size = target.stat().st_size
+    except AttachmentError:
+        raise
+    except OSError as exc:
+        raise AttachmentError(f"Не удалось открыть файл «{target.name}»: {exc}") from exc
+
+    suffix = target.suffix.lower()
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise AttachmentError(
+            f"Формат {suffix or 'без расширения'} не поддерживается. "
+            "Можно прикрепить txt, md, json, csv, py, log, docx, pdf, "
+            "png, jpg, jpeg или webp.")
+    if size > ATTACH_MAX_TOTAL:
+        raise AttachmentError(
+            f"Файл «{target.name}» больше 25 МБ — прикрепите файл меньше.")
+    if suffix in IMAGE_SUFFIXES:
+        if size > ATTACH_IMAGE_MAX:
+            raise AttachmentError(
+                f"Изображение «{target.name}» больше 10 МБ — прикрепите "
+                "файл меньше.")
+        return {"name": target.name, "size": size, "kind": "image",
+                "path": str(target.resolve())}
+
+    if suffix in TEXT_SUFFIXES and size > ATTACH_TEXT_MAX:
+        raise AttachmentError(
+            f"Текстовый файл «{target.name}» больше 200 КБ — прикрепите "
+            "файл меньше или разбейте его на части.")
+    if suffix == ".docx":
+        kind, text = "docx", _read_docx(target)
+    elif suffix == ".pdf":
+        kind, text = "pdf", _read_pdf(target)
+    else:
+        try:
+            text = _read_text(target)
+        except OSError as exc:
+            raise AttachmentError(
+                f"Не удалось прочитать файл «{target.name}»: {exc}") from exc
+        kind = "text"
+    if not text.strip():
+        raise AttachmentError(f"Файл «{target.name}» пуст.")
+    return {"name": target.name, "size": size, "kind": kind,
+            "path": str(target.resolve()), "text": text}
+
+
+def append_attachment(current, path) -> dict:
+    """Добавить файл к списку с проверкой количества, дублей и суммы."""
+    current = current if isinstance(current, list) else []
+    if len(current) >= ATTACH_MAX_FILES:
+        raise AttachmentError(
+            f"Можно прикрепить не больше {ATTACH_MAX_FILES} файлов.")
+    target = Path(path).expanduser()
+    try:
+        resolved = str(target.resolve())
+    except OSError:
+        resolved = str(target)
+    for item in current:
+        if str(item.get("path") or "") == resolved:
+            raise AttachmentError(f"Файл «{target.name}» уже прикреплён.")
+    att = load_attachment(target)
+    total = sum(int(item.get("size") or 0) for item in current) + att["size"]
+    if total > ATTACH_MAX_TOTAL:
+        raise AttachmentError(
+            "Вложения весят больше 25 МБ. Уберите лишние файлы и попробуйте "
+            "снова.")
+    current.append(att)
+    return att
+
+
+def compose_chat_text(text, attachments, limit=MAX_CHARS) -> str:
+    """Сообщение для серверного чата: текст + блоки «Файл: имя».
+
+    Сервер принимает только текст, поэтому изображения идут пометкой
+    ``[изображение: имя]``, а содержимое файлов — обычным текстом. Длинное
+    сообщение подрезается до лимита сервера (8000 символов).
+    """
+    parts = []
+    base = str(text or "").strip()
+    if base:
+        parts.append(base)
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        name = str(att.get("name") or "файл")
+        if att.get("kind") == "image":
+            parts.append(f"[изображение: {name}]")
+            continue
+        content = str(att.get("text") or "").strip()
+        parts.append(f"Файл: {name}\n{content}")
+    result = "\n\n".join(part for part in parts if part).strip()
+    if limit and len(result) > int(limit):
+        result = result[: max(0, int(limit) - 24)].rstrip() + "\n… (сокращено)"
+    return result
+
+
+def agent_content_blocks(text, attachments):
+    """Content-блоки для агента.
+
+    SDK принимает ``contentBlocks``, но формат image-блока в нём не описан
+    явно, а ``AgentEngine.run`` ждёт строку. Поэтому картинка представлена
+    блоком ``{"type": "image", "path": ...}``: ``blocks_to_prompt`` превратит
+    её в пометку с путём, и агент сможет прочитать файл сам.
+    """
+    blocks = []
+    base = str(text or "").strip()
+    if base:
+        blocks.append({"type": "text", "text": base})
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        name = str(att.get("name") or "файл")
+        if att.get("kind") == "image":
+            blocks.append({"type": "image", "name": name,
+                           "path": str(att.get("path") or "")})
+            continue
+        content = str(att.get("text") or "")
+        blocks.append({"type": "text", "text": f"Файл: {name}\n{content}"})
+    return blocks
+
+
+def blocks_to_prompt(blocks) -> str:
+    """Content-блоки → строка для ``AgentEngine.run`` (он принимает только str)."""
+    parts = []
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image":
+            name = str(block.get("name") or "файл")
+            path = str(block.get("path") or "")
+            parts.append(f"[изображение: {name}, путь: {path}]" if path
+                         else f"[изображение: {name}]")
+        else:
+            text = str(block.get("text") or "")
+            if text:
+                parts.append(text)
+    return "\n\n".join(part for part in parts if part).strip()
+
+
+def agent_prompt(text, attachments) -> str:
+    """Итоговая строка для агента: текст, файлы и пути к картинкам."""
+    return blocks_to_prompt(agent_content_blocks(text, attachments))
 
 
 def _tool_failed(event):
@@ -326,11 +619,13 @@ class _Bubble:
     копировать его по Ctrl+C — это требование к окну чата.
     """
 
-    def __init__(self, panel, role, text, kind="normal", who=None):
+    def __init__(self, panel, role, text, kind="normal", who=None,
+                 attachments=None):
         p = panel.p
         self.panel = panel
         self.role = role
         self.text_widget = None
+        self.attachment_labels = []
         self.frame = tk.Frame(panel.feed_inner, bg=p["surface"])
         self.frame.pack(fill=tk.X, padx=panel._px(6), pady=panel._px(3))
 
@@ -347,6 +642,7 @@ class _Bubble:
             bg = p["surface_alt"]
             border = p["border"]
             who_color = icons.NEON["cyan"]
+        self.bg = bg
 
         self.bubble = tk.Frame(self.frame, bg=bg, highlightthickness=1,
                                highlightbackground=border)
@@ -381,6 +677,21 @@ class _Bubble:
         self.text_widget = widget
         panel._bubbles.append(widget)
         panel.after_idle(lambda w=widget: panel._fit_bubble(w))
+        if attachments:
+            self.add_attachments(attachments)
+
+    def add_attachments(self, attachments):
+        """Чипы «📎 имя (размер)» под текстом уже отправленного сообщения."""
+        for att in attachments or []:
+            if not isinstance(att, dict):
+                continue
+            label = tk.Label(
+                self.bubble, text=attachment_chip_text(att, 48), bg=self.bg,
+                fg=self.panel.p["text_dim"], font=self.panel._font(8),
+                anchor="e" if self.role == "user" else "w", justify="left")
+            label.pack(anchor=("e" if self.role == "user" else "w"),
+                       padx=self.panel._px(9), pady=(0, self.panel._px(3)))
+            self.attachment_labels.append(label)
 
     def append_text(self, chunk):
         """Дописать кусок потокового ответа в тот же пузырь (режим «Агент»)."""
@@ -770,7 +1081,8 @@ class AiChatPanel(tk.Frame):
 
     def __init__(self, parent, p, session, on_back, client=None, *,
                  config=None, engine_factory=None, mode=None, mode_file=None,
-                 workspace=None, home_dir=None):
+                 workspace=None, home_dir=None, store_dir=None,
+                 store_path=None, login=None):
         super().__init__(parent, bg=p["surface"], highlightthickness=1,
                          highlightbackground=p["border"])
         self.p = p
@@ -783,6 +1095,11 @@ class AiChatPanel(tk.Frame):
         self._home_dir = Path(home_dir) if home_dir is not None else None
         # Явная папка (тесты/скриншоты) важнее сохранённой в конфиге.
         self._workspace_override = Path(workspace) if workspace is not None else None
+        # Хранилище чатов: явные пути нужны тестам и скриншотам.
+        self._store_dir = Path(store_dir) if store_dir is not None else None
+        self._store_path = Path(store_path) if store_path is not None else None
+        self._store_login = (str(login) if login
+                             else (self._session_login() or ai_store.GUEST_LOGIN))
 
         try:
             top = parent.winfo_toplevel()
@@ -832,12 +1149,37 @@ class AiChatPanel(tk.Frame):
         self._pending_approvals = []
         self._last_prompt = ""
 
+        # ---- вложения и список чатов
+        self._pending_attachments = []
+        self._attachment_chip_labels = []
+        self._chat_rows = []
+        self._inflight_chat_id = None
+        self._store = {}
+
+        # ---- режим по умолчанию и хранилище
         stored = self._read_mode_state()
+        stored_mode = str(stored.get("mode") or MODE_CHAT)
+        requested_mode = (mode if mode in MODES
+                          else (stored_mode if stored_mode in MODES else MODE_CHAT))
+        store_target = self._store_path
+        if store_target is None and self._store_dir is not None:
+            store_target = self._store_dir / f"{ai_store.sanitize_login(self._store_login)}.json"
+        self._store = ai_store.load(self._store_login, path=store_target)
+        if not self._store.get("chats"):
+            # Новый пользователь: чат создаём в памяти, файл появится при
+            # первом сохранении (открытие окна не должно писать на диск).
+            ai_store.new_chat(self._store, requested_mode)
+        chat = ai_store.get_chat(self._store)
         if mode in MODES:
             self._initial_mode = mode
+            if chat is not None and chat.get("mode") != mode:
+                chat["mode"] = mode
         else:
-            stored_mode = str(stored.get("mode") or MODE_CHAT)
-            self._initial_mode = stored_mode if stored_mode in MODES else MODE_CHAT
+            self._initial_mode = (str(chat.get("mode"))
+                                  if chat is not None else requested_mode)
+            if self._initial_mode not in MODES:
+                self._initial_mode = requested_mode
+
         if self._workspace_override is not None:
             self._workspace = self._workspace_override
         else:
@@ -846,6 +1188,8 @@ class AiChatPanel(tk.Frame):
                                if saved_workspace else self._default_workspace())
 
         self._build()
+        self._render_chat_list()
+        self._render_pending_attachments()
         self._apply_mode(self._initial_mode, save=False)
         self.bind("<Destroy>", self._on_destroy, add="+")
         # Хаб тоже вызывает start(); повторный вызов безопасен.
@@ -939,10 +1283,16 @@ class AiChatPanel(tk.Frame):
             row=1, column=0, sticky="ew", padx=self._px(20),
             pady=(self._px(10), 0))
 
-        # ---- лента сообщений
-        holder = tk.Frame(self, bg=p["surface"])
-        holder.grid(row=2, column=0, sticky="nsew", padx=self._px(14),
-                    pady=(self._px(8), 0))
+        # ---- лента сообщений и панель чатов слева
+        body = tk.Frame(self, bg=p["surface"])
+        body.grid(row=2, column=0, sticky="nsew", padx=self._px(14),
+                  pady=(self._px(8), 0))
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        self.sidebar = self._build_sidebar(body)
+
+        holder = tk.Frame(body, bg=p["surface"])
+        holder.grid(row=0, column=1, sticky="nsew")
         holder.grid_columnconfigure(0, weight=1)
         holder.grid_rowconfigure(0, weight=1)
 
@@ -1047,16 +1397,22 @@ class AiChatPanel(tk.Frame):
                                pady=self._px(8))
         self.banner.grid_remove()
 
-        # ---- поле ввода и кнопка
+        # ---- вложения, поле ввода и кнопки
         area = tk.Frame(self, bg=p["surface"])
         area.grid(row=5, column=0, sticky="ew", padx=self._px(20),
                   pady=(self._px(8), 0))
         area.grid_columnconfigure(0, weight=1)
 
+        # Чипы выбранных файлов: над полем, чтобы не сжимать ввод.
+        self.attach_bar = tk.Frame(area, bg=p["surface"])
+        self.attach_bar.grid(row=0, column=0, columnspan=3, sticky="ew",
+                             pady=(0, self._px(4)))
+        self.attach_bar.grid_remove()
+
         self.input_frame = tk.Frame(
             area, bg=p["surface_alt"], highlightthickness=1,
             highlightbackground=p["border"], highlightcolor=p["accent"])
-        self.input_frame.grid(row=0, column=0, sticky="ew")
+        self.input_frame.grid(row=1, column=0, sticky="ew")
         self.input = tk.Text(
             self.input_frame, height=3, width=20, wrap="word", bd=0, relief="flat",
             bg=p["surface_alt"], fg=p["text"], insertbackground=p["text"],
@@ -1071,11 +1427,26 @@ class AiChatPanel(tk.Frame):
         self.input.bind("<Return>", self._on_return)
         self.input.bind("<Shift-Return>", lambda _e: None)
 
+        # Скрепка рядом с полем: несколько файлов за один выбор.
+        self.btn_attach = tk.Button(
+            area, text="📎", command=self.choose_attachments, bd=0,
+            relief="flat", cursor="hand2", bg=p["surface_alt"],
+            fg=p["text_dim"], activebackground=p["surface_hi"],
+            activeforeground=p["text"], font=(self._family, 12),
+            padx=self._px(11), pady=self._px(11), highlightthickness=0,
+            takefocus=0)
+        self.btn_attach.grid(row=1, column=1, sticky="se",
+                             padx=(self._px(8), 0))
+        self.btn_attach.bind("<Enter>", lambda _e: self.btn_attach.configure(
+            fg=icons.NEON["cyan"], bg=p["surface_hi"]))
+        self.btn_attach.bind("<Leave>", lambda _e: self.btn_attach.configure(
+            fg=p["text_dim"], bg=p["surface_alt"]))
+
         self.btn_send = GradientButton(
             area, p, text="Отправить", icon="wand", height=self._px(44),
             command=self.send)
-        self.btn_send.grid(row=0, column=1, sticky="se",
-                           padx=(self._px(10), 0))
+        self.btn_send.grid(row=1, column=2, sticky="se",
+                           padx=(self._px(8), 0))
 
         # ---- подсказка, мелкий шрифт и служебные сообщения
         self.notice = tk.Label(self, text="", bg=p["surface"], fg=p["warning"],
@@ -1088,6 +1459,426 @@ class AiChatPanel(tk.Frame):
             fg=p["text_faint"], font=self._font(8), anchor="w", justify="left")
         self.warning.grid(row=7, column=0, sticky="ew", padx=self._px(22),
                           pady=(0, self._px(12)))
+
+    def _build_sidebar(self, parent):
+        """Панель чатов слева от ленты: список, «Новый», «Переименовать», «Удалить»."""
+        p = self.p
+        sidebar = tk.Frame(parent, bg=p["surface_alt"], width=self._px(176),
+                           highlightthickness=1,
+                           highlightbackground=p["border"])
+        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, self._px(8)))
+        # Панель не должна раздуваться от длинных названий чатов.
+        sidebar.grid_propagate(False)
+
+        head = tk.Frame(sidebar, bg=p["surface_alt"])
+        head.pack(fill=tk.X, padx=self._px(8), pady=(self._px(7), 0))
+        tk.Label(head, text="ЧАТЫ", bg=p["surface_alt"], fg=p["text_faint"],
+                 font=self._font(8, True), anchor="w").pack(side=tk.LEFT)
+
+        self.btn_new_chat = self._ghost(
+            sidebar, "＋ Новый чат", self.new_chat, bg=p["surface_alt"],
+            size=9, padx=8, pady=5)
+        self.btn_new_chat.pack(fill=tk.X, padx=self._px(6),
+                               pady=(self._px(5), self._px(4)))
+
+        list_holder = tk.Frame(sidebar, bg=p["surface_alt"])
+        list_holder.pack(fill=tk.BOTH, expand=True, padx=self._px(4))
+        self.chat_canvas = tk.Canvas(
+            list_holder, bg=p["surface_alt"], highlightthickness=0, bd=0,
+            width=self._px(158))
+        self.chat_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.chat_scroll = ttk.Scrollbar(
+            list_holder, orient="vertical", command=self.chat_canvas.yview,
+            style="Vertical.TScrollbar")
+        self.chat_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.chat_canvas.configure(yscrollcommand=self.chat_scroll.set)
+        self.chat_list = tk.Frame(self.chat_canvas, bg=p["surface_alt"])
+        self._chat_window = self.chat_canvas.create_window(
+            (0, 0), window=self.chat_list, anchor="nw")
+        self.chat_list.bind(
+            "<Configure>", lambda _e: self.chat_canvas.configure(
+                scrollregion=self.chat_canvas.bbox("all")), add="+")
+        self.chat_canvas.bind(
+            "<Configure>", lambda e: self.chat_canvas.itemconfigure(
+                self._chat_window, width=max(1, e.width)), add="+")
+        enable_mousewheel(self.chat_canvas)
+
+        self.btn_rename_chat = self._ghost(
+            sidebar, "Переименовать", self.rename_chat_dialog,
+            bg=p["surface_alt"], size=8, padx=8, pady=5)
+        self.btn_rename_chat.pack(fill=tk.X, padx=self._px(6),
+                                  pady=(self._px(4), 0))
+        self.btn_delete_chat = self._ghost(
+            sidebar, "Удалить", self.delete_chat_dialog,
+            bg=p["surface_alt"], size=8, padx=8, pady=5, fg=p["danger"])
+        self.btn_delete_chat.pack(fill=tk.X, padx=self._px(6),
+                                  pady=(self._px(2), self._px(7)))
+        return sidebar
+
+    # -------------------------------------------------------------- чаты
+    def _active_chat(self):
+        """Активный чат из хранилища (или None, если список пуст)."""
+        return ai_store.get_chat(self._store)
+
+    def _save_store(self):
+        """Атомарно сохранить все чаты пользователя; сбой диска не критичен."""
+        target = self._store_path
+        if target is None and self._store_dir is not None:
+            target = (self._store_dir /
+                      f"{ai_store.sanitize_login(self._store_login)}.json")
+        try:
+            return ai_store.save(self._store_login, self._store, path=target)
+        except Exception:
+            return False
+
+    def _render_chat_list(self):
+        """Перерисовать список чатов: заголовок, время, подсветка активного."""
+        if not hasattr(self, "chat_list") or self._closed:
+            return
+        try:
+            for child in self.chat_list.winfo_children():
+                child.destroy()
+        except tk.TclError:
+            return
+        p = self.p
+        self._chat_rows = []
+        active = str(self._store.get("active") or "")
+        for chat in ai_store.sorted_chats(self._store):
+            chat_id = chat.get("id")
+            selected = chat_id == active
+            bg = p["accent_soft"] if selected else p["surface_alt"]
+            row = tk.Frame(self.chat_list, bg=bg, cursor="hand2",
+                           highlightthickness=1,
+                           highlightbackground=(p["accent"] if selected
+                                                else p["surface_alt"]))
+            row.pack(fill=tk.X, padx=self._px(2), pady=self._px(1))
+            title = tk.Label(
+                row, text=_one_line(chat.get("title") or ai_store.DEFAULT_TITLE, 18),
+                bg=bg, fg=(p["text"] if selected else p["text_dim"]),
+                font=self._font(8, selected), anchor="w", justify="left",
+                cursor="hand2")
+            title.pack(fill=tk.X, padx=self._px(6), pady=(self._px(3), 0))
+            mode_text = "Агент" if chat.get("mode") == MODE_AGENT else "Чат"
+            stamp = ai_store.format_chat_time(chat.get("updated"))
+            meta = f"{mode_text} · {stamp}" if stamp else mode_text
+            time_label = tk.Label(
+                row, text=meta, bg=bg, fg=p["text_faint"],
+                font=self._font(7), anchor="w", cursor="hand2")
+            time_label.pack(fill=tk.X, padx=self._px(6),
+                            pady=(0, self._px(3)))
+            for widget in (row, title, time_label):
+                widget.bind("<Button-1>",
+                            lambda _event, cid=chat_id: self.activate_chat(cid))
+                widget.bind("<MouseWheel>", self._on_chat_list_wheel)
+                widget.bind("<Button-4>", self._on_chat_list_wheel)
+                widget.bind("<Button-5>", self._on_chat_list_wheel)
+            self._chat_rows.append({"id": chat_id, "row": row,
+                                    "title": title, "time": time_label})
+        try:
+            self.chat_canvas.update_idletasks()
+            self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _on_chat_list_wheel(self, event):
+        """Колесо над строками чатов прокручивает список, а не ленту."""
+        try:
+            if getattr(event, "num", None) == 4:
+                self.chat_canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                self.chat_canvas.yview_scroll(1, "units")
+            elif event.delta:
+                self.chat_canvas.yview_scroll(int(-event.delta / 120), "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _clear_feed(self):
+        """Очистить ленту перед показом другого чата."""
+        try:
+            for child in self.feed_inner.winfo_children():
+                child.destroy()
+        except tk.TclError:
+            pass
+        self._bubbles = []
+        self._bubble_objects = []
+        self._tool_cards = []
+        self._agent_text_widget = None
+        self._agent_streamed = False
+
+    def _render_active_chat(self):
+        """Показать сообщения активного чата (или приветствие пустого)."""
+        if self._closed:
+            return
+        chat = self._active_chat()
+        if chat is None:
+            return
+        mode = str(chat.get("mode") or MODE_CHAT)
+        messages = list(chat.get("messages") or [])
+        for message in messages:
+            role = str(message.get("role") or "assistant")
+            who = "Агент" if (mode == MODE_AGENT and role == "assistant") else None
+            self._add_bubble(role, str(message.get("text") or ""), who=who,
+                             attachments=message.get("attachments") or [])
+        self._history = trim_history([
+            {"role": m.get("role"), "content": m.get("text") or ""}
+            for m in messages if str(m.get("text") or "").strip()
+        ])[-HISTORY_LIMIT:]
+        if not messages:
+            if mode == MODE_AGENT:
+                self._agent_greet()
+            else:
+                self._add_bubble("assistant", GREETING)
+        # Ширина ленты окончательно определяется после раскладки окна:
+        # пересчитываем пузыри ещё раз, иначе последняя строка может обрезаться.
+        try:
+            self.after(80, self._apply_bubble_width)
+            self.after(300, self._apply_bubble_width)
+        except tk.TclError:
+            pass
+        self._scroll_to_bottom()
+
+    def _close_engine(self):
+        """Закрыть движок текущего чата (в фоне) перед переключением."""
+        self._engine_ready = False
+        self._agent_text_widget = None
+        self._inflight_chat_id = None
+        self._last_prompt = ""
+        try:
+            self._hide_retry()
+        except (AttributeError, tk.TclError):
+            pass
+        engine, self._engine = self._engine, None
+        if engine is not None:
+            threading.Thread(target=self._shutdown_engine, args=(engine,),
+                             daemon=True, name="ai-agent-close").start()
+
+    def activate_chat(self, chat_id):
+        """Переключить активный чат: закрыть старый движок, показать историю."""
+        if self._closed:
+            return False
+        chat = ai_store.get_chat(self._store, chat_id)
+        if chat is None or chat_id == self._store.get("active"):
+            return False
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return False
+        self._close_engine()
+        self._store["active"] = chat_id
+        self._save_store()
+        self._pending_attachments = []
+        self._render_pending_attachments()
+        self._agent_greeted = False
+        self._apply_mode(str(chat.get("mode") or MODE_CHAT), save=False)
+        self._clear_feed()
+        self._render_active_chat()
+        self._render_chat_list()
+        self._save_mode_state()
+        return True
+
+    def new_chat(self):
+        """Создать чат в текущем режиме и переключиться на него."""
+        if self._closed:
+            return None
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return None
+        self._close_engine()
+        chat = ai_store.new_chat(self._store, self._mode)
+        self._save_store()
+        self._pending_attachments = []
+        self._render_pending_attachments()
+        self._agent_greeted = False
+        self._apply_mode(str(chat.get("mode") or MODE_CHAT), save=False)
+        self._clear_feed()
+        self._render_active_chat()
+        self._render_chat_list()
+        self._save_mode_state()
+        self._flash_notice("Создан новый чат.")
+        return chat
+
+    def rename_chat_dialog(self):
+        """Спросить новое имя чата и сохранить его."""
+        chat = self._active_chat()
+        if chat is None or self._closed:
+            return False
+        try:
+            title = simpledialog.askstring(
+                "Переименовать чат", "Название чата:",
+                initialvalue=str(chat.get("title") or ""),
+                parent=self.winfo_toplevel())
+        except Exception:
+            return False
+        if title is None:
+            return False
+        return self.rename_chat(title)
+
+    def rename_chat(self, title):
+        """Переименовать активный чат (без диалога — для тестов)."""
+        chat = self._active_chat()
+        if chat is None or self._closed:
+            return False
+        if not str(title or "").strip():
+            self._flash_notice("Название чата не может быть пустым.")
+            return False
+        ai_store.rename_chat(self._store, chat["id"], title)
+        self._save_store()
+        self._render_chat_list()
+        return True
+
+    def delete_chat_dialog(self):
+        """Спросить подтверждение и удалить активный чат."""
+        chat = self._active_chat()
+        if chat is None or self._closed:
+            return False
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return False
+        try:
+            confirmed = messagebox.askyesno(
+                "Удалить чат?",
+                f"Удалить чат «{chat.get('title') or ai_store.DEFAULT_TITLE}»?\n"
+                "Сообщения этого чата будут потеряны.",
+                parent=self.winfo_toplevel())
+        except Exception:
+            confirmed = False
+        return self.delete_chat() if confirmed else False
+
+    def delete_chat(self):
+        """Удалить активный чат; если чатов не осталось — создать новый."""
+        chat = self._active_chat()
+        if chat is None or self._closed:
+            return False
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return False
+        self._close_engine()
+        ai_store.delete_chat(self._store, chat["id"])
+        if not self._store.get("chats"):
+            ai_store.new_chat(self._store, self._mode)
+        self._save_store()
+        self._pending_attachments = []
+        self._render_pending_attachments()
+        self._agent_greeted = False
+        current = self._active_chat()
+        if current is not None:
+            self._apply_mode(str(current.get("mode") or MODE_CHAT), save=False)
+        self._clear_feed()
+        self._render_active_chat()
+        self._render_chat_list()
+        self._save_mode_state()
+        self._flash_notice("Чат удалён.")
+        return True
+
+    def _append_store_message(self, role, text, attachments=None,
+                              chat_id=None):
+        """Дописать сообщение в чат и сразу сохранить файл."""
+        chat = ai_store.get_chat(self._store, chat_id) if chat_id else self._active_chat()
+        if chat is None:
+            return None
+        msg = ai_store.append_message(self._store, chat["id"], {
+            "role": role, "text": text, "ts": time.time(),
+            "attachments": attachment_metadata(attachments),
+        })
+        if msg is not None:
+            self._save_store()
+            self._render_chat_list()
+        return msg
+
+    # ---------------------------------------------------------- вложения
+    def choose_attachments(self):
+        """Системный диалог: выбрать сразу несколько файлов."""
+        if self._closed:
+            return []
+        try:
+            chosen = filedialog.askopenfilenames(
+                parent=self.winfo_toplevel(),
+                title="Прикрепить файлы к сообщению",
+                filetypes=ATTACH_FILETYPES)
+        except tk.TclError:
+            chosen = ()
+        if not chosen:
+            return []
+        added, _errors = self.add_attachments(chosen)
+        return added
+
+    def add_attachments(self, paths):
+        """Добавить файлы (пути) с лимитами; вернуть (добавленные, ошибки)."""
+        added, errors = [], []
+        for path in paths or []:
+            try:
+                added.append(append_attachment(self._pending_attachments, path))
+            except AttachmentError as exc:
+                errors.append(str(exc))
+            except Exception as exc:
+                errors.append(f"Не удалось прикрепить «{Path(path).name}»: {exc}")
+        self._render_pending_attachments()
+        if errors:
+            self._flash_notice(" ".join(errors[:2]))
+        elif added:
+            self._flash_notice(f"Прикреплено файлов: {len(added)}.")
+        return added, errors
+
+    def remove_attachment(self, index):
+        """Убрать вложение по номеру (крестик на чипе)."""
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return False
+        if 0 <= index < len(self._pending_attachments):
+            self._pending_attachments.pop(index)
+            self._render_pending_attachments()
+            return True
+        return False
+
+    def _clear_attachments(self):
+        self._pending_attachments = []
+        self._render_pending_attachments()
+
+    def _render_pending_attachments(self):
+        """Чипы «📎 имя (размер)» с крестиком над полем ввода."""
+        if not hasattr(self, "attach_bar") or self._closed:
+            return
+        p = self.p
+        try:
+            for child in self.attach_bar.winfo_children():
+                child.destroy()
+        except tk.TclError:
+            return
+        self._attachment_chip_labels = []
+        if not self._pending_attachments:
+            try:
+                self.attach_bar.grid_remove()
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.attach_bar.grid()
+        except tk.TclError:
+            return
+        # Два чипа в ряд: при 5 файлах панель не растягивает окно по ширине.
+        for column in range(2):
+            self.attach_bar.grid_columnconfigure(column, weight=1,
+                                                 uniform="attach")
+        for index, att in enumerate(self._pending_attachments):
+            chip = tk.Frame(self.attach_bar, bg=p["surface_alt"],
+                            highlightthickness=1,
+                            highlightbackground=p["border"])
+            chip.grid(row=index // 2, column=index % 2, sticky="w",
+                      padx=(0, self._px(4)), pady=(0, self._px(3)))
+            label = tk.Label(
+                chip, text=attachment_chip_text(att, 30), bg=p["surface_alt"],
+                fg=p["text_dim"], font=self._font(8), anchor="w")
+            label.pack(side=tk.LEFT, padx=(self._px(6), self._px(2)),
+                       pady=self._px(2))
+            close = tk.Button(
+                chip, text="✕", command=lambda i=index: self.remove_attachment(i),
+                bd=0, relief="flat", cursor="hand2", bg=p["surface_alt"],
+                fg=p["text_faint"], activebackground=p["surface_hi"],
+                activeforeground=p["danger"], font=self._font(8),
+                padx=self._px(3), pady=0, highlightthickness=0, takefocus=0)
+            close.pack(side=tk.LEFT, padx=(0, self._px(3)))
+            self._attachment_chip_labels.append(label)
 
     # ------------------------------------------------------------- режимы
     @property
@@ -1148,18 +1939,33 @@ class AiChatPanel(tk.Frame):
         self._update_send_state()
         if save:
             self._save_mode_state()
-        if agent and self._started and not self._agent_greeted:
-            self._agent_greet()
 
     def set_mode(self, mode):
-        """Клик по сегменту «Чат»/«Агент»."""
+        """Клик по сегменту «Чат»/«Агент»: режим запоминается в текущем чате."""
         if mode not in MODES or mode == self._mode:
             return
-        if self._agent_busy:
-            self._flash_notice("Агент ещё работает — дождитесь ответа "
-                               "или нажмите «Стоп».")
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
             return
+        chat = self._active_chat()
+        if chat is not None:
+            chat["mode"] = mode
+            if mode == MODE_AGENT and not chat.get("dsh_session_id"):
+                # Сессия DSH привязывается к чату; движок создастся при отправке.
+                chat["dsh_session_id"] = uuid.uuid4().hex
+            ai_store.touch(self._store, chat["id"])
+            self._save_store()
+        self._close_engine()
         self._apply_mode(mode, save=True)
+        self._render_chat_list()
+        if chat is not None and not chat.get("messages"):
+            # Пустой чат: показываем приветствие уже нового режима, без
+            # смеси «чатового» и «агентского» приветствий.
+            self._agent_greeted = False
+            self._clear_feed()
+            self._render_active_chat()
+        else:
+            self._agent_greeted = bool(chat and chat.get("messages"))
 
     # Совместимое имя: режим переключают и из кода, и кликом по сегменту.
     switch_mode = set_mode
@@ -1219,7 +2025,8 @@ class AiChatPanel(tk.Frame):
             self._flash_notice("Рабочая папка изменена.")
 
     # ------------------------------------------------------- движок: пути
-    def _agent_login(self):
+    def _session_login(self):
+        """Логин из объекта сессии (без обрезки до «local»)."""
         session = self.session
         name = ""
         if session is not None:
@@ -1231,8 +2038,11 @@ class AiChatPanel(tk.Frame):
                 info = getattr(session, "info", None)
                 if isinstance(info, dict):
                     name = str((info.get("user") or {}).get("username") or "")
-        name = "".join(ch for ch in name if ch.isalnum() or ch in "-_.").strip()
-        return name or "local"
+        return "".join(ch for ch in name if ch.isalnum() or ch in "-_.").strip()
+
+    def _agent_login(self):
+        """Имя папки агента: текущий логин или ``local``."""
+        return self._session_login() or "local"
 
     def _agent_home(self):
         """``%APPDATA%\\PhotoEnjoyer\\dsh\\<логин>`` (или явный путь)."""
@@ -1278,6 +2088,17 @@ class AiChatPanel(tk.Frame):
         return model or DEFAULT_AGENT_MODEL
 
     # --------------------------------------------------- движок: создание
+    def _ensure_agent_session(self, chat):
+        """У агентского чата всегда есть dsh_session_id — иначе resume невозможен."""
+        if not isinstance(chat, dict):
+            return ""
+        session_id = str(chat.get("dsh_session_id") or "").strip()
+        if not session_id:
+            session_id = uuid.uuid4().hex
+            chat["dsh_session_id"] = session_id
+            self._save_store()
+        return session_id
+
     def _create_engine(self):
         """Создать и запустить движок (вызывается только из рабочего потока)."""
         workspace = Path(self._workspace)
@@ -1288,10 +2109,13 @@ class AiChatPanel(tk.Frame):
             except OSError:
                 pass                   # движок сам сообщит о недоступной папке
         factory = self._engine_factory or _default_engine_factory
+        chat = self._active_chat() or {}
+        dsh_session_id = str(chat.get("dsh_session_id") or "").strip()
         engine = factory(
             session=self.session, workspace=workspace, home=home,
             model=self._agent_model(), base_url=self._engine_base_url(),
             api_key=self._engine_api_key(), max_tokens=AGENT_MAX_TOKENS,
+            dsh_session_id=dsh_session_id or None,
             on_event=self._engine_on_event,
             on_approval=self._engine_on_approval,
             on_done=self._engine_on_done,
@@ -1347,12 +2171,13 @@ class AiChatPanel(tk.Frame):
 
     # ------------------------------------------------------ отправка
     def _agent_send(self):
-        """Отправить запрос агенту (в фоне), не меняя чат-логику."""
+        """Отправить запрос агенту (в фоне) вместе с вложениями."""
         if self._closed or self._agent_busy or self.busy or self.blocked:
             return
         text = self._input_value().strip()
-        if not text:
-            self._flash_notice("Введите сообщение.")
+        attachments = list(self._pending_attachments)
+        if not text and not attachments:
+            self._flash_notice("Введите сообщение или прикрепите файл.")
             return
         if len(text) > 8000:
             self._flash_notice("Сообщение длиннее 8000 символов — сократите его.")
@@ -1362,15 +2187,32 @@ class AiChatPanel(tk.Frame):
                         "На балансе меньше минимального запроса. Пополните "
                         "баланс, чтобы продолжить.", show_topup=True)
             return
+
+        chat = self._active_chat()
+        if chat is None:
+            return
+        self._ensure_agent_session(chat)
+        # AgentEngine.run принимает строку, поэтому content-блоки превращаем в
+        # текст: файлы — с заголовком, картинки — с путём для чтения агентом.
+        prompt = agent_prompt(text, attachments)
+        if not prompt:
+            self._flash_notice("Сообщение пустое.")
+            return
+        self._inflight_chat_id = chat["id"]
+        self._add_bubble("user", text, attachments=attachments)
+        self._append_store_message("user", text, attachments, chat_id=chat["id"])
         self._clear_input()
-        self._add_bubble("user", text)
-        self._last_prompt = text
-        self._start_agent_job(text)
+        self._clear_attachments()
+        self._last_prompt = prompt
+        self._start_agent_job(prompt)
 
     def _start_agent_job(self, prompt):
         """Запустить движок/запрос в фоне и включить опрос очереди."""
         if self._closed:
             return
+        chat = self._active_chat()
+        if chat is not None and not self._inflight_chat_id:
+            self._inflight_chat_id = chat["id"]
         self._agent_streamed = False
         self._agent_text_widget = None
         self._agent_stopping = False
@@ -1431,10 +2273,14 @@ class AiChatPanel(tk.Frame):
         self._update_send_state()
 
     def _update_send_state(self):
+        busy = self.blocked or self.busy or self._agent_busy
         try:
-            self.btn_send.set_enabled(
-                not self.blocked and not self.busy and not self._agent_busy)
+            self.btn_send.set_enabled(not busy)
         except tk.TclError:
+            pass
+        try:
+            self.btn_attach.configure(state=("disabled" if busy else "normal"))
+        except (AttributeError, tk.TclError):
             pass
 
     def _agent_set_status(self, text, color=None):
@@ -1584,8 +2430,16 @@ class AiChatPanel(tk.Frame):
             self._handle_engine_error(payload.get("error"), from_start=False)
             return
         text = ""
+        chat_id = self._inflight_chat_id
         if isinstance(payload, dict):
             text = str(payload.get("text") or payload.get("reply") or "").strip()
+            # Движок возвращает фактический id сессии DSH — храним его в чате,
+            # чтобы следующее открытие сделало resume именно этой сессии.
+            session_id = str(payload.get("session") or "").strip()
+            chat = ai_store.get_chat(self._store, chat_id) if chat_id else None
+            if chat is not None and session_id and chat.get("dsh_session_id") != session_id:
+                chat["dsh_session_id"] = session_id
+                self._save_store()
             usage = payload.get("usage")
             if isinstance(usage, dict):
                 self._track_usage(usage)
@@ -1600,11 +2454,14 @@ class AiChatPanel(tk.Frame):
             text = payload.strip()
         if text and not self._agent_streamed:
             self._add_bubble("assistant", text, who="Агент")
+        if text and not stopped:
+            self._append_store_message("assistant", text, chat_id=chat_id)
         if stopped:
             self._agent_set_status("Остановлено", self.p["warning"])
         else:
             self._agent_set_status("Готово", self.p["success"])
             self._hide_retry()
+        self._inflight_chat_id = None
         self._schedule_feed_scroll()
         # Баланс мог измениться после агентского запроса — обновляем из state.
         if not stopped:
@@ -1738,29 +2595,17 @@ class AiChatPanel(tk.Frame):
 
     # ------------------------------------------------------------- старт
     def start(self):
-        """Загружает локальную историю и баланс (повторный вызов безопасен)."""
+        """Загружает чаты пользователя и баланс (повторный вызов безопасен)."""
         if self._started or self._closed:
             return
         self._started = True
-        self._load_history()
-        if self._mode == MODE_AGENT and not self._agent_greeted:
-            self._agent_greet()
+        self._render_active_chat()
+        self._render_chat_list()
         self.refresh_state()
 
     def _load_history(self):
-        loader = getattr(self.client, "load_history", None)
-        messages = []
-        if callable(loader):
-            try:
-                messages = list(loader() or [])
-            except Exception:
-                messages = []
-        self._history = trim_history(messages)[-HISTORY_LIMIT:]
-        for message in self._history:
-            self._add_bubble(message.get("role", "assistant"),
-                             str(message.get("content", "")))
-        if not self._history:
-            self._add_bubble("assistant", GREETING)
+        """Совместимое имя: показать сообщения активного чата."""
+        self._render_active_chat()
 
     # ------------------------------------------------------------ баланс
     def refresh_state(self):
@@ -1838,7 +2683,7 @@ class AiChatPanel(tk.Frame):
             self.input.configure(state="disabled", fg=self.p["text_faint"])
         except tk.TclError:
             pass
-        self.btn_send.set_enabled(False)
+        self._update_send_state()
 
     def _unblock(self):
         self.blocked = False
@@ -1848,7 +2693,7 @@ class AiChatPanel(tk.Frame):
             self.input.configure(state="normal", fg=self.p["text"])
         except tk.TclError:
             pass
-        self.btn_send.set_enabled(not self.busy and not self._agent_busy)
+        self._update_send_state()
 
     # ------------------------------------------------------------- лента
     def _bubble_chars(self):
@@ -1859,7 +2704,9 @@ class AiChatPanel(tk.Frame):
         except tk.TclError:
             width = 0
         if width <= 1:
-            width = self._px(self.WIDTH) - self._px(70)
+            # Лента уже не на всю ширину окна: слева панель чатов.
+            width = (self._px(self.WIDTH) - self._px(70)
+                     - self._px(190))
         try:
             import tkinter.font as tkfont
             char = max(5, tkfont.Font(font=self._font(10)).measure("0"))
@@ -1867,10 +2714,12 @@ class AiChatPanel(tk.Frame):
             char = max(5, int(7 * self._scale))
         return max(22, int(width * 0.72 / char))
 
-    def _add_bubble(self, role, text, kind="normal", who=None):
+    def _add_bubble(self, role, text, kind="normal", who=None,
+                    attachments=None):
         if self._closed:
             return None
-        bubble = _Bubble(self, role, str(text), kind=kind, who=who)
+        bubble = _Bubble(self, role, str(text), kind=kind, who=who,
+                         attachments=attachments)
         self._bubble_objects.append(bubble)
         self.after_idle(self._scroll_to_bottom)
         return bubble.text_widget
@@ -2035,17 +2884,39 @@ class AiChatPanel(tk.Frame):
         if self._closed or self.busy or self.blocked:
             return
         text = self._input_value().strip()
-        if not text:
-            self._flash_notice("Введите сообщение.")
+        attachments = list(self._pending_attachments)
+        if not text and not attachments:
+            self._flash_notice("Введите сообщение или прикрепите файл.")
             return
         if len(text) > 8000:
             self._flash_notice("Сообщение длиннее 8000 символов — сократите его.")
             return
+        composed = compose_chat_text(text, attachments)
+        if not composed:
+            self._flash_notice("Сообщение пустое.")
+            return
+        chat = self._active_chat()
+        if chat is None:
+            return
+
+        self._inflight_chat_id = chat["id"]
+        self._add_bubble("user", text, attachments=attachments)
+        self._append_store_message("user", text, attachments, chat_id=chat["id"])
+        # В контекст сервера уходит текст с содержимым файлов; в истории
+        # остаются только исходный текст и метаданные вложений.
+        self._history = trim_history([
+            {"role": m.get("role"), "content": m.get("text") or ""}
+            for m in chat.get("messages") or []
+            if str(m.get("text") or "").strip()
+        ])[-HISTORY_LIMIT:]
+        if not self._history or self._history[-1].get("role") != "user":
+            self._history.append({"role": "user", "content": composed})
+        else:
+            self._history[-1]["content"] = composed
+        self._history = trim_history(self._history)[-HISTORY_LIMIT:]
 
         self._clear_input()
-        self._add_bubble("user", text)
-        self._history.append({"role": "user", "content": text})
-        self._history = trim_history(self._history)
+        self._clear_attachments()
         self._awaiting_user = True
         self._set_busy(True)
         client, messages = self.client, list(self._history)
@@ -2169,14 +3040,11 @@ class AiChatPanel(tk.Frame):
         if not reply:
             self._add_bubble("assistant", MESSAGES["server"], kind="error")
             return
+        chat_id = self._inflight_chat_id
         self._history.append({"role": "assistant", "content": reply})
         self._history = trim_history(self._history)
-        saver = getattr(self.client, "save_history", None)
-        if callable(saver):
-            try:
-                saver(list(self._history))
-            except Exception:
-                pass                    # история не критична для ответа
+        self._append_store_message("assistant", reply, chat_id=chat_id)
+        self._inflight_chat_id = None
         balance = data.get("balance")
         if balance is not None:
             try:
@@ -2198,7 +3066,17 @@ class AiChatPanel(tk.Frame):
                 and self._history[-1].get("role") == "user"):
             # Вопрос не сохраняем: после ошибки его можно отправить заново.
             self._history.pop()
+            chat_id = self._inflight_chat_id
+            chat = ai_store.get_chat(self._store, chat_id) if chat_id else None
+            if chat is not None and chat.get("messages"):
+                last = chat["messages"][-1]
+                if last.get("role") == "user":
+                    chat["messages"].pop()
+                    ai_store.touch(self._store, chat["id"])
+                    self._save_store()
+                    self._render_chat_list()
         self._awaiting_user = False
+        self._inflight_chat_id = None
         self._add_bubble("assistant", exc.message, kind="error")
         if exc.code == "no_balance":
             # Кэш баланса мог устареть, но 402 — достаточная причина блокировки.
