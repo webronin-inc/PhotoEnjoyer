@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 pytest.importorskip("cryptography")
 
-from server import ai, db, security             # noqa: E402
+from server import ai, db, openai_proxy, security     # noqa: E402
 from server.app import App, validate_pack, vtuple  # noqa: E402
 from server_client import call                     # noqa: E402
 
@@ -1003,3 +1003,413 @@ def test_ai_ping_is_admin_only(app, monkeypatch):
                         lambda *a, **k: pytest.fail("запрос не должен уходить"))
     assert _ping(app, r.json["token"]).status == 403
     assert _ping(app, None).status == 401
+
+
+# ============================================================================
+# OpenAI-совместимый прокси для DSH: /v1/chat/completions и /v1/models
+# ============================================================================
+def _json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _proxy_body(**over):
+    body = {"model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "Привет"}],
+            "max_tokens": 1200, "temperature": 0.2, "stream": False}
+    body.update(over)
+    return body
+
+
+def _proxy_user(app, monkeypatch, **settings):
+    """Включает AI, выдаёт пользователю токен и кладёт ключ DeepSeek в env."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-server-secret")
+    adm = admin_token(app)
+    enable_ai(app, adm, **settings)
+    r = register(app, make_key(app, adm))
+    return adm, r.json["token"], r.json["user"]["id"]
+
+
+def _proxy_balance(app, tok):
+    return ai_state(app, tok)["balance"]
+
+
+def _proxy_usage_row(app, uid):
+    con = db.connect(app.db_path)
+    try:
+        return con.execute("SELECT * FROM ai_usage WHERE user_id=? "
+                           "ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+    finally:
+        con.close()
+
+
+def _proxy_call_raw(app, body, token=None):
+    """WSGI-вызов без склейки чанков: нужен статус/заголовки и сам итератор."""
+    data = _json_bytes(body)
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/v1/chat/completions",
+           "QUERY_STRING": "", "CONTENT_LENGTH": str(len(data)),
+           "wsgi.input": io.BytesIO(data), "REMOTE_ADDR": "1.2.3.4",
+           "CONTENT_TYPE": "application/json"}
+    if token:
+        env["HTTP_AUTHORIZATION"] = "Bearer " + token
+    out = {}
+
+    def sr(status, headers):
+        out["status"] = int(status.split()[0])
+        out["headers"] = dict(headers)
+
+    out["iterator"] = app(env, sr)
+    return out
+
+
+class _ProxyUpstream:
+    """Подставной ответ DeepSeek: JSON для не-стрима или готовые SSE-строки."""
+
+    def __init__(self, payload=None, lines=None):
+        if payload is None:
+            payload = {}
+        self.payload = (bytes(payload) if isinstance(payload, (bytes, bytearray))
+                        else _json_bytes(payload))
+        self.lines = list(lines or [])
+        self.reads = 0
+        self.closed = False
+
+    def read(self):
+        return self.payload
+
+    def readline(self):
+        self.reads += 1
+        return self.lines.pop(0) if self.lines else b""
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class _ProxyTransport:
+    """Подмена openai_proxy.open_request: запоминает запрос и отдаёт ответ."""
+
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    def __call__(self, request, timeout, proxy=""):
+        self.calls.append({"url": request.full_url, "timeout": timeout,
+                           "proxy": proxy,
+                           "body": json.loads(request.data.decode("utf-8")),
+                           "headers": dict(request.header_items())})
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+def _forged_token(app, uid=99999):
+    """Подписанный нашим ключом токен несуществующего пользователя."""
+    now = int(time.time())
+    return security.sign_token(app.priv, {
+        "v": 1, "uid": uid, "u": "ghost", "role": "user", "dev": HW1,
+        "iat": now, "exp": now + 3600,
+        "lic": {"state": "active", "plan": "", "exp": None, "devices": 1}})
+
+
+def test_openai_proxy_requires_token_in_openai_format(app, monkeypatch):
+    """Без токена, с мусором и с чужим (несуществующим) uid — 401 OpenAI."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-server-secret")
+    adm = admin_token(app)
+    enable_ai(app, adm)
+    register(app, make_key(app, adm))
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    for token in (None, "мусор", _forged_token(app)):
+        got = call(app, "POST", "/v1/chat/completions", _proxy_body(), token)
+        assert got.status == 401, got.json
+        assert "ok" not in got.json                    # не наш обычный формат
+        err = got.json["error"]
+        assert err["type"] == "invalid_request_error"
+        assert err["code"] == "invalid_api_key"
+        assert err["message"]
+
+
+def test_openai_proxy_plain_chat_passthrough_and_charge(app, monkeypatch):
+    """Обычный запрос: тело пересылается как есть, ответ не оборачивается."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    payload = {"id": "chatcmpl-1", "object": "chat.completion",
+               "model": "deepseek-flash",
+               "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "Готово"}}],
+               "usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                         "total_tokens": 150}}
+    transport = _ProxyTransport(_ProxyUpstream(payload))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    body = _proxy_body(temperature=0.25, top_p=0.9,
+                       custom_unknown={"keep": [1, 2]})
+    before = _proxy_balance(app, tok)
+    got = call(app, "POST", "/v1/chat/completions", body, tok)
+    assert got.status == 200, got.json
+    assert got.raw == _json_bytes(payload)             # JSON как есть
+    assert got.headers["Content-Type"] == "application/json"
+    sent = transport.calls[0]
+    assert sent["url"] == ai.DEEPSEEK_URL
+    assert sent["headers"]["Authorization"] == "Bearer sk-server-secret"
+    assert "sk-server-secret" not in json.dumps(got.json, ensure_ascii=False)
+    upstream = sent["body"]
+    assert upstream["model"] == "deepseek-flash"
+    assert upstream["messages"] == body["messages"]
+    assert upstream["temperature"] == 0.25 and upstream["top_p"] == 0.9
+    assert upstream["custom_unknown"] == {"keep": [1, 2]}   # неизвестные поля целы
+    assert upstream["stream"] is False
+    charged = 100 + 4 * 50
+    assert _proxy_balance(app, tok) == before - charged
+    row = _proxy_usage_row(app, uid)
+    assert (row["model"], row["tokens_in"], row["tokens_out"], row["charged"],
+            row["ok"], row["error"]) == ("deepseek-flash", 100, 50, charged, 1, "")
+
+
+def test_openai_proxy_stream_is_incremental_and_bills_usage(app, monkeypatch):
+    """SSE: заголовки сразу, строки — по одной, usage из последнего чанка."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"id":"1","choices":[{"index":0,"delta":{"role":"assistant",'
+        b'"content":"\\u041f\\u0440\\u0438"}}]}\n',
+        b"\n",
+        b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"\\u0432\\u0435\\u0442"}}]}\n',
+        b"\n",
+        b'data: {"id":"1","choices":[],"usage":{"prompt_tokens":40,'
+        b'"completion_tokens":10}}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    upstream = _ProxyUpstream(lines=lines)
+    transport = _ProxyTransport(upstream)
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    before = _proxy_balance(app, tok)
+
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200
+    headers = res["headers"]
+    assert headers["Content-Type"] == "text/event-stream"
+    assert headers["Cache-Control"] == "no-cache"
+    assert headers["X-Accel-Buffering"] == "no"
+    assert "Content-Length" not in headers             # поток без длины
+    iterator = res["iterator"]
+    assert hasattr(iterator, "__next__")               # генератор, не список
+
+    first = next(iterator)                             # первая строка уже пришла
+    assert first == lines[0]
+    assert upstream.reads == 1                         # upstream прочитан на строку
+    chunks = [first] + list(iterator)
+    assert chunks == lines                             # SSE-строки как есть
+
+    sent = transport.calls[0]["body"]
+    assert sent["stream"] is True
+    assert sent["stream_options"] == {"include_usage": True}   # добавили сами
+    charged = 40 + 4 * 10
+    assert _proxy_balance(app, tok) == before - charged
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["charged"],
+            row["ok"], row["error"]) == (40, 10, charged, 1, "")
+
+
+def test_openai_proxy_stream_estimates_usage_when_provider_silent(app, monkeypatch):
+    """Без usage в чанках: оценка символы/4 и пометка usage_estimated."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"12345678"}}]}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    transport = _ProxyTransport(_ProxyUpstream(lines=lines))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200
+    assert list(res["iterator"])[:1] == [lines[0]]
+    row = _proxy_usage_row(app, uid)
+    # "Привет" = 6 символов → 1 токен входа, "12345678" = 8 → 2 токена выхода
+    assert row["tokens_in"] == len("Привет") // 4
+    assert row["tokens_out"] == len("12345678") // 4
+    assert row["error"] == "usage_estimated"
+    assert row["charged"] == row["tokens_in"] + 4 * row["tokens_out"]
+    assert _proxy_balance(app, tok) == before - row["charged"]
+
+
+def test_openai_proxy_no_balance_is_402(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    assert call(app, "POST", "/api/v1/admin/ai/credit",
+                {"user_id": uid, "tokens": -50000, "note": "обнулили"}, adm
+                ).json["balance"] == 0
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    got = call(app, "POST", "/v1/chat/completions", _proxy_body(), tok)
+    assert got.status == 402, got.json
+    err = got.json["error"]
+    assert err["code"] == "no_balance" and err["type"] == "insufficient_quota"
+    assert "токен" in err["message"].lower()
+    assert err["balance"] == 0 and err["min_charge"] == 500
+
+
+def test_openai_proxy_disabled_or_without_key_is_503(app, monkeypatch):
+    adm = admin_token(app)
+    r = register(app, make_key(app, adm))              # AI ещё выключен
+    got = call(app, "POST", "/v1/chat/completions", _proxy_body(), r.json["token"])
+    assert got.status == 503
+    assert got.json["error"]["code"] == "ai_disabled"
+    assert "отключ" in got.json["error"]["message"].lower()
+    # включили, но ключа DeepSeek на сервере нет
+    enable_ai(app, adm)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    got = call(app, "POST", "/v1/chat/completions", _proxy_body(), r.json["token"])
+    assert got.status == 503
+    assert got.json["error"]["code"] == "ai_disabled"
+    assert "ключ" in got.json["error"]["message"].lower()
+    assert _proxy_balance(app, r.json["token"]) == 0    # неудача не списывает
+
+
+def test_openai_proxy_tools_forwarded_and_tool_calls_returned(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    tools = [{"type": "function", "function": {
+        "name": "read_file", "description": "Прочитать файл",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"}},
+                       "required": ["path"]}}}]
+    messages = [
+        {"role": "system", "content": "Ты агент"},
+        {"role": "user", "content": "Прочитай a.txt"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "данные"},
+    ]
+    tool_calls = [{"id": "call_2", "type": "function",
+                   "function": {"name": "read_file",
+                                "arguments": "{\"path\":\"b.txt\"}"}}]
+    payload = {"choices": [{"index": 0, "finish_reason": "tool_calls",
+                            "message": {"role": "assistant", "content": None,
+                                        "tool_calls": tool_calls}}],
+               "usage": {"prompt_tokens": 30, "completion_tokens": 7}}
+    transport = _ProxyTransport(_ProxyUpstream(payload))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    body = {"model": "deepseek-flash", "messages": messages, "tools": tools,
+            "tool_choice": "auto", "max_tokens": 500}
+    got = call(app, "POST", "/v1/chat/completions", body, tok)
+    assert got.status == 200, got.json
+    assert got.json == payload                         # tool_calls вернулись как есть
+    upstream = transport.calls[0]["body"]
+    assert upstream["tools"] == tools                  # tools без изменений
+    assert upstream["tool_choice"] == "auto"
+    assert upstream["messages"] == messages
+
+
+def test_openai_proxy_upstream_error_is_502_and_not_charged(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    before = _proxy_balance(app, tok)
+    error = _http_error(ai.DEEPSEEK_URL, 500, b"upstream down, sk-server-secret")
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(error))
+    got = call(app, "POST", "/v1/chat/completions", _proxy_body(), tok)
+    assert got.status == 502, got.json
+    err = got.json["error"]
+    assert err["code"] == "upstream_error" and err["type"] == "upstream_error"
+    assert "sk-server-secret" not in json.dumps(got.json, ensure_ascii=False)
+    assert _proxy_balance(app, tok) == before
+    row = _proxy_usage_row(app, uid)
+    assert (row["charged"], row["ok"], row["error"]) == (0, 0, "upstream_error")
+    # до первого байта стрима — тоже 502 в формате OpenAI
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(error))
+    streamed = call(app, "POST", "/v1/chat/completions", _proxy_body(stream=True), tok)
+    assert streamed.status == 502 and streamed.json["error"]["code"] == "upstream_error"
+
+
+def test_openai_proxy_stream_breaks_after_upstream_failure(app, monkeypatch):
+    """Ошибка после начала стрима: чанки уже отданы, поток оборван, учёт есть."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    first = b'data: {"choices":[{"delta":{"content":"\\u043d\\u0430\\u0447"}}]}\n'
+
+    class _Broken:
+        def __init__(self):
+            self.reads, self.closed = 0, False
+
+        def readline(self):
+            self.reads += 1
+            if self.reads == 1:
+                return first
+            raise OSError("соединение оборвалось")
+
+        def close(self):
+            self.closed = True
+
+    upstream = _Broken()
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda request, timeout, proxy="": upstream)
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200                        # заголовки уже ушли
+    assert list(res["iterator"]) == [first]            # и только они
+    assert upstream.closed                             # upstream закрыт
+    assert _proxy_balance(app, tok) == before          # usage не пришёл — 0
+    row = _proxy_usage_row(app, uid)
+    assert row["ok"] == 0 and "upstream_error" in row["error"]
+
+
+def test_openai_proxy_agent_limits_and_rate_limit(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch, ai_agent_max_tokens=1000)
+    payload = {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+               "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    transport = _ProxyTransport(_ProxyUpstream(payload))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+
+    # обычный чат: 21 сообщение и 8001 символ — как у /api/v1/ai/chat
+    plain = _proxy_body(messages=[{"role": "user", "content": "x"}] * 21)
+    assert call(app, "POST", "/v1/chat/completions", plain, tok).status == 400
+    long_msg = _proxy_body(messages=[{"role": "user", "content": "x" * 8001}])
+    assert call(app, "POST", "/v1/chat/completions", long_msg, tok).status == 400
+
+    # агент: длинная история с tools допустима, max_tokens зажат ai_agent_max_tokens
+    agent_messages = ([{"role": "system", "content": "Ты агент"}] +
+                      [{"role": "user", "content": "шаг"}] * 24)
+    agent = _proxy_body(messages=agent_messages, tools=[{"type": "function",
+                        "function": {"name": "noop", "parameters": {}}}],
+                        max_tokens=999999)
+    assert call(app, "POST", "/v1/chat/completions", agent, tok).status == 200
+    assert transport.calls[-1]["body"]["max_tokens"] == 1000
+    assert len(transport.calls[-1]["body"]["messages"]) == 25
+
+    # обычный запрос всё ещё зажат ai_max_tokens (1200)
+    plain_big = _proxy_body(max_tokens=999999)
+    assert call(app, "POST", "/v1/chat/completions", plain_big, tok).status == 200
+    assert transport.calls[-1]["body"]["max_tokens"] == 1200
+
+
+def test_openai_proxy_rate_limit_30_per_minute(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    payload = {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+               "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        _ProxyTransport(_ProxyUpstream(payload)))
+    for i in range(30):
+        got = call(app, "POST", "/v1/chat/completions", _proxy_body(), tok)
+        assert got.status == 200, (i, got.json)
+    limited = call(app, "POST", "/v1/chat/completions", _proxy_body(), tok)
+    assert limited.status == 429
+    assert limited.json["error"]["code"] == "rate_limited"
+    assert limited.json["error"]["retry_after"] == 60
+
+
+
+def test_openai_proxy_models_returns_settings_model(app, monkeypatch):
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    got = call(app, "GET", "/v1/models", token=tok)
+    assert got.status == 200
+    assert got.json == {"object": "list",
+                        "data": [{"id": "deepseek-flash", "object": "model"}]}
+    # без токена — 401 в формате OpenAI
+    assert call(app, "GET", "/v1/models").status == 401
+

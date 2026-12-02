@@ -41,6 +41,12 @@ ISS_FILE  = HERE / "installer.iss"
 EXE_NAME  = f"{branding.APP_EXE_NAME}.exe" if sys.platform == "win32" \
             else branding.APP_EXE_NAME
 
+# Агентский режим: сюда tools/prepare_dsh_runtime.py ставит Python-SDK
+# DeepSeek Harness и нативный runtime (Node SEA exe). Внутрь exe/onedir эти
+# ~157 МБ не попадают — установщик кладёт папку рядом с exe как runtime\dsh.
+DSH_RUNTIME = HERE / "runtime" / "dsh"
+DSH_PREPARE = HERE / "tools" / "prepare_dsh_runtime.py"
+
 
 # ---------------------------------------------------------------- проверки
 def check_dependencies():
@@ -97,6 +103,56 @@ def check_icon():
         print(f"✓ иконка: {icon.name}")
     else:
         print(f"· иконка {branding.APP_ICON} не найдена — сборка без иконки")
+
+
+# ---------------------------------------------------------------- DSH-рантайм
+def _dsh_check() -> subprocess.CompletedProcess:
+    """`prepare_dsh_runtime.py --check`: проверяет и наличие, и версию SDK."""
+    return subprocess.run(
+        [sys.executable, str(DSH_PREPARE), "--check"],
+        cwd=HERE, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+
+
+def dsh_runtime_ready() -> bool:
+    """Готов ли runtime/dsh (версия сверяется с requirements-dsh.txt)."""
+    if DSH_PREPARE.is_file():
+        return _dsh_check().returncode == 0
+    # без скрипта проверки остаётся только наличие файлов
+    return (DSH_RUNTIME / "deepseek_harness" / "__init__.py").is_file()
+
+
+def prepare_dsh_runtime() -> bool:
+    """Готовит runtime/dsh перед PyInstaller. Возвращает True, если рантайм есть.
+
+    Отсутствие SDK/сети не должно ломать сборку: обычный чат работает и без
+    агентского режима, поэтому здесь только предупреждаем.
+    """
+    if dsh_runtime_ready():
+        print("✓ агентский рантайм DSH уже подготовлен (runtime/dsh)")
+        return True
+    if not DSH_PREPARE.is_file():
+        print(f"⚠ нет {DSH_PREPARE.relative_to(HERE)} — агентский режим будет недоступен")
+        return False
+
+    # Причина: нет установки, неполная или версия не совпадает с пиннингом.
+    reason = next((line.strip() for line in _dsh_check().stdout.splitlines()
+                   if line.strip()), "")
+    if reason:
+        print(f"· {reason}")
+    print("▶ подготовка агентского рантайма DSH (SDK + нативный бинарь, ~157 МБ)")
+    try:
+        res = subprocess.run([sys.executable, str(DSH_PREPARE)], cwd=HERE)
+    except OSError as exc:
+        print(f"⚠ не удалось запустить подготовку рантайма: {exc}")
+        return dsh_runtime_ready()
+
+    if res.returncode != 0 or not dsh_runtime_ready():
+        print("⚠ рантайм DSH не готов — сборка продолжится без агентского режима.")
+        print("  Обычный чат работает; подробности: docs/DSH-RUNTIME.md")
+        return False
+    return True
 
 
 def find_inno_setup():
@@ -280,7 +336,7 @@ def prepare_installer_assets() -> bool:
     return True
 
 
-def build_installer():
+def build_installer(has_dsh: bool = False):
     if sys.platform != "win32":
         print("· инсталлятор пропущен (только Windows)")
         return False
@@ -302,6 +358,11 @@ def build_installer():
         f"/DAppExeName={branding.APP_EXE_NAME}",
         f"/DAppIcon={HERE / branding.APP_ICON}",
         f"/DAppUrl={branding.APP_HOMEPAGE}",
+        # 1 = упаковать runtime\dsh рядом с exe, 0 = собрать установщик без
+        # агентского режима (installer.iss в этом случае не трогает runtime).
+        # ISCC подставляет значение /D строкой, поэтому installer.iss смотрит
+        # только на факт определения макроса (#ifdef), а не на его значение.
+        "/DHasDshRuntime=1" if has_dsh else "/DNoDshRuntime=1",
     ]
     cmd.append(str(ISS_FILE))
 
@@ -356,7 +417,7 @@ def print_manifest_snippet(has_installer):
     print("─" * 68)
 
 
-def final_report(has_installer):
+def final_report(has_installer, has_dsh=False):
     print()
     print("═" * 64)
     print(f"  ✅  {branding.APP_NAME} v{__version__}")
@@ -376,6 +437,14 @@ def final_report(has_installer):
         total = sum(f.stat().st_size for f in app_dir.rglob("*") if f.is_file())
         print(f"  Вся папка:         {total / (1024*1024):.1f} МБ")
 
+        # рантайм DSH лежит не в dist, а отдельно — его забирает Inno
+        if has_dsh and DSH_RUNTIME.exists():
+            dsh_size = sum(f.stat().st_size for f in DSH_RUNTIME.rglob("*")
+                           if f.is_file())
+            print(f"  DSH-рантайм:       runtime\\dsh ({dsh_size / (1024*1024):.1f} МБ, рядом с exe)")
+        elif not has_dsh:
+            print("  DSH-рантайм:       нет — установщик без агентского режима")
+
     if has_installer:
         setup = INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"
         if setup.exists():
@@ -393,16 +462,20 @@ def main():
     check_spec()
     check_icon()
     print()
+    # Рантайм DSH готовим ДО PyInstaller: в exe он не попадает, но установщик
+    # должен забрать готовую папку runtime/dsh. Ошибка здесь не критична.
+    dsh_ready = prepare_dsh_runtime()
+    print()
     clean()
     build_exe()
     cleanup_build_dir()
     # сначала подписываем сам exe (он упаковывается в установщик), затем установщик
     codesign.sign_files([DIST / EXE_NAME], description=branding.APP_NAME)
-    has_installer = build_installer()
+    has_installer = build_installer(dsh_ready)
     if has_installer:
         codesign.sign_files([INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"],
                             description=f"{branding.APP_NAME} Setup")
-    final_report(has_installer)
+    final_report(has_installer, dsh_ready)
     print_manifest_snippet(has_installer)
 
 

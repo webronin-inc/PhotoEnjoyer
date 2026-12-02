@@ -1,0 +1,15 @@
+# Нативный рантайм DeepSeek Harness (агентский режим Eco Buro System).
+#
+# Ставится НЕ в окружение сборки, а изолированно в runtime/dsh — см.
+# tools/prepare_dsh_runtime.py и docs/DSH-RUNTIME.md. Пользователю Python и
+# Node не нужны: платформенный wheel deepseek-harness-runtime-bin приносит
+# готовый Node SEA exe (Windows x64).
+#
+# Версия SDK и runtime-bin всегда совпадают (SDK требует == версии bin).
+# Меняете версию — меняйте обе строки и обновляйте wheelhouse.
+
+deepseek-harness-sdk==0.2.3a3
+
+# Транзитивная зависимость SDK (pydantic>=2.12,<3) закреплена явно, чтобы
+# офлайн-сборка и колесо pydantic_core были воспроизводимыми.
+pydantic==2.14.4

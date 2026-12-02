@@ -23,7 +23,7 @@ import traceback
 import zipfile
 from urllib.parse import parse_qs, unquote
 
-from . import ai, db, security
+from . import ai, db, openai_proxy, security
 
 API = "/api/v1"
 TOKEN_TTL = 7 * 24 * 3600                 # «льготный» срок работы без сети
@@ -171,12 +171,23 @@ class App:
             status = e.status
             payload = {"ok": False, "error": e.code, "message": e.message, **e.extra}
             headers = {}
+        except openai_proxy.OpenAiError as e:
+            # /v1/* отвечает в формате OpenAI, а не в нашем {ok, error}
+            status = e.status
+            payload = e.as_body()
+            headers = {}
         except Exception:
             traceback.print_exc(file=sys.stderr)
             status, payload, headers = 500, {"ok": False, "error": "server_error",
                                              "message": "Внутренняя ошибка сервера"}, {}
         finally:
             con.close()
+        if isinstance(payload, openai_proxy.StreamResponse):
+            # SSE: заголовки отдаём сразу, тело — ленивый генератор. Соединение
+            # с БД уже закрыто; учёт стрима открывает своё (см. openai_proxy).
+            start_response(f"{status} {_REASONS.get(status, 'OK')}",
+                           list(payload.headers))
+            return payload.iterator
         if isinstance(payload, (bytes, bytearray)):
             body = bytes(payload)
             ctype = headers.pop("Content-Type", "application/octet-stream")
@@ -573,6 +584,22 @@ class App:
 
         self._register_admin_routes()
         self._register_ai_routes()
+        self._register_openai_routes()
+
+    # ------------------------------------------- OpenAI-прокси для DSH
+    def _register_openai_routes(self):
+        """Вход для агентского движка DSH — строго без префикса /api/v1.
+
+        DSH задаёт ``DEEPSEEK_BASE_URL`` вида ``https://host/v1`` и сам
+        дописывает ``/chat/completions``, поэтому пути — ``/v1/...``.
+        """
+        @self.route("POST", "/v1/chat/completions")
+        def openai_chat(req, con):
+            return openai_proxy.chat_completions(self, req, con)
+
+        @self.route("GET", "/v1/models")
+        def openai_models(req, con):
+            return openai_proxy.models(self, req, con)
 
     # ------------------------------------------------------------ лицензии
     def _apply_key(self, con, user, key_row):
@@ -938,6 +965,7 @@ class App:
         num_limits = {"ai_trial_tokens": (0, 10 ** 9),
                       "ai_rub_per_million": (1, 10 ** 6),
                       "ai_max_tokens": (1, 393216),      # предел DeepSeek API
+                      "ai_agent_max_tokens": (1, 393216),  # предел для DSH-агента
                       "ai_min_charge": (0, 10 ** 6)}
         text_limits = {"ai_model": 60, "ai_pay_details": 500, "ai_system_prompt": 4000}
 

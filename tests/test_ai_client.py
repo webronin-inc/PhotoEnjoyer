@@ -6,6 +6,7 @@
 import gc
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -193,7 +194,7 @@ def test_broken_history_is_ignored(client):
 # -------------------------------------------------------------------- окно
 tk = pytest.importorskip("tkinter")
 
-from photogrid.screens.ai_chat import AiChatPanel                  # noqa: E402
+from photogrid.screens.ai_chat import AiChatPanel, MODE_AGENT   # noqa: E402
 from photogrid.theme import DARK                                   # noqa: E402
 
 
@@ -254,6 +255,67 @@ class FakeAiClient:
         return True
 
 
+class FakeAgentEngine:
+    """Подставной движок агента: сценарий задаётся функцией run_hook(engine).
+
+    Колбэки приходят от панели теми же словами, что у настоящего AgentEngine,
+    поэтому тест проверяет именно проводку «поток → очередь → Tk».
+    """
+
+    def __init__(self, run_hook=None):
+        self.run_hook = run_hook
+        self.started = 0
+        self.stops = 0
+        self.closed = 0
+        self.forgotten = 0
+        self.runs = []
+        self.answers = []
+        self.kwargs = {}
+        self.on_event = None
+        self.on_approval = None
+        self.on_done = None
+        self.on_error = None
+
+    def start(self):
+        self.started += 1
+
+    def run(self, prompt):
+        self.runs.append(prompt)
+        if self.run_hook is not None:
+            self.run_hook(self)
+
+    def stop(self):
+        self.stops += 1
+
+    def close(self):
+        self.closed += 1
+
+    def forget_approvals(self):
+        self.forgotten += 1
+
+
+def bind_engine(engine):
+    """Фабрика движка: панель передаёт колбэки, тест держит сам движок."""
+    def factory(**kwargs):
+        engine.kwargs = dict(kwargs)
+        engine.on_event = kwargs["on_event"]
+        engine.on_approval = kwargs["on_approval"]
+        engine.on_done = kwargs["on_done"]
+        engine.on_error = kwargs["on_error"]
+        return engine
+    return factory
+
+
+def agent_panel(root, engine, tmp_path, **kwargs):
+    """Панель сразу в режиме «Агент» с временными папками и без сети."""
+    kwargs.setdefault("mode", MODE_AGENT)
+    kwargs.setdefault("mode_file", tmp_path / "ai_mode.json")
+    kwargs.setdefault("workspace", tmp_path / "workspace")
+    kwargs.setdefault("home_dir", tmp_path / "agent-home")
+    kwargs.setdefault("engine_factory", bind_engine(engine))
+    return _panel(root, FakeAiClient(STATE), **kwargs)
+
+
 @pytest.fixture(scope="module")
 def root():
     """Один Tk-корень на весь модуль: частая пересборка Tk на Windows хрупкая."""
@@ -272,9 +334,12 @@ def root():
     gc.collect()
 
 
-def _panel(root, client, history=None):
+def _panel(root, client, history=None, **kwargs):
     client.history = list(history or [])
-    panel = AiChatPanel(root, DARK, None, lambda: None, client=client)
+    # Старые тесты проверяют именно чат: режим не должен зависеть от
+    # сохранённого у разработчика ai_mode.json.
+    kwargs.setdefault("mode", "chat")
+    panel = AiChatPanel(root, DARK, None, lambda: None, client=client, **kwargs)
     panel.pack()
     return panel
 
@@ -412,3 +477,371 @@ def test_topup_dialog_fallback_without_details(root):
     assert "Реквизиты уточняйте у администратора" in dialog.details_label.cget("text")
     dialog.close()
     panel.destroy()
+
+
+# ------------------------------------------------------------- режим «Агент»
+def test_mode_switch_is_persisted_and_swaps_agent_bar(root, tmp_path):
+    mode_file = tmp_path / "ai_mode.json"
+    panel = _panel(root, FakeAiClient(STATE), mode="chat", mode_file=mode_file,
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+    pump(root, 0.1)
+    assert panel.mode == "chat"
+    assert panel.agent_bar.winfo_manager() == ""        # строка агента скрыта
+    assert panel.typing.winfo_manager() == ""
+
+    panel.set_mode("chat")                              # повторный клик — no-op
+    assert panel.mode == "chat"
+
+    panel.set_mode(MODE_AGENT)
+    pump(root, 0.2)
+    assert panel.mode == MODE_AGENT
+    assert panel.agent_bar.winfo_manager() != ""        # строка агента показана
+    assert "Harness" in panel.subtitle_label.cget("text")
+    assert "Harness" in panel.warning.cget("text")
+    assert "Рабочая папка" in panel.workspace_label.cget("text")
+    saved = json.loads(mode_file.read_text(encoding="utf-8"))
+    assert saved["mode"] == MODE_AGENT
+    assert saved["workspace"] == str(tmp_path / "ws")
+    # приветствие агента добавилось в ту же ленту
+    assert any("Режим «Агент»" in text for text in _bubble_texts(panel))
+    panel.destroy()
+
+    # новый экземпляр без явного mode читает сохранённый режим
+    again = _panel(root, FakeAiClient(STATE), mode=None, mode_file=mode_file,
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+    pump(root, 0.15)
+    assert again.mode == MODE_AGENT
+    assert again.agent_bar.winfo_manager() != ""
+    again.set_mode("chat")
+    pump(root, 0.1)
+    assert again.mode == "chat"
+    assert again.agent_bar.winfo_manager() == ""
+    assert json.loads(mode_file.read_text(encoding="utf-8"))["mode"] == "chat"
+    again.destroy()
+
+
+def test_agent_streams_text_into_single_bubble(root, tmp_path):
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "thinking"})
+        engine.on_event({"type": "text", "text": "Сначала "})
+        gate.wait(5)
+        engine.on_event({"type": "text", "text": "потом"})
+        engine.on_done({"text": "Сначала потом"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь папку")
+    panel.send()
+
+    # первый кусок уже в пузыре, второй ещё нет — текст именно дописывается
+    assert pump_until(root, lambda: any("Сначала" in t for t in _bubble_texts(panel)))
+    assert panel._agent_busy
+    assert panel.btn_stop.winfo_manager() != ""
+    assert "Думает" in panel.agent_status.cget("text")
+    assert [t for t in _bubble_texts(panel) if "Сначала" in t] == ["Сначала "]
+    assert not any("потом" in t for t in _bubble_texts(panel))
+
+    gate.set()
+    assert pump_until(root, lambda: any("Сначала потом" in t
+                                        for t in _bubble_texts(panel)))
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert panel.agent_status.cget("text").startswith("Готово")
+    assert panel.btn_stop.winfo_manager() == ""
+    assert engine.runs == ["Проверь папку"] and engine.started == 1
+
+    kwargs = engine.kwargs
+    assert kwargs["workspace"] == tmp_path / "workspace"
+    assert kwargs["home"] == tmp_path / "agent-home"
+    assert kwargs["max_tokens"] == 8192
+    assert kwargs["model"] == "deepseek-flash"
+    assert kwargs["session"] is None
+    assert (tmp_path / "workspace").is_dir()
+    panel.destroy()
+
+
+def test_agent_tool_events_create_cards_with_status_and_short_args(root, tmp_path):
+    long_path = "C:/очень/длинный/путь/" + "x" * 120
+
+    def run(engine):
+        engine.on_event({"type": "tool", "phase": "start", "name": "read_file",
+                         "args": {"path": long_path, "offset": 1}})
+        engine.on_event({"type": "tool", "phase": "end", "name": "read_file",
+                         "args": {"path": long_path},
+                         "result": "строка 1\nстрока 2"})
+        engine.on_event({"type": "tool", "phase": "start", "name": "write_file",
+                         "args": {"path": "out.txt"}})
+        engine.on_event({"type": "tool", "phase": "end", "name": "write_file",
+                         "args": {"path": "out.txt"}, "result": "готово"})
+        engine.on_done({})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Прочитай и запиши")
+    panel.send()
+    assert pump_until(root, lambda: len(panel._tool_cards) == 2
+                      and not panel._agent_busy)
+
+    first, second = panel._tool_cards
+    assert first.name == "read_file" and second.name == "write_file"
+    assert first.title_label.cget("text") == "Прочитал файл"
+    assert first.status_label.cget("text") == "готово"
+    assert first.args_label.cget("text").startswith("Аргументы: ")
+    assert "\n" not in first.args_label.cget("text")
+    assert "…" in first.args_label.cget("text")          # длинный путь обрезан
+    assert "Результат:" in first.result_label.cget("text")
+    assert "строка 1 строка 2" in first.result_label.cget("text")
+    assert "Результат:" in second.result_label.cget("text")
+    # карточки действительно лежат в ленте
+    assert first.frame.winfo_ismapped() or first.frame.winfo_exists()
+    panel.destroy()
+
+
+def test_agent_tool_error_marks_card_failed(root, tmp_path):
+    def run(engine):
+        engine.on_event({"type": "tool", "phase": "start", "name": "write_file"})
+        engine.on_event({"type": "tool", "phase": "end", "name": "write_file",
+                         "error": "нет доступа", "result": "Ошибка: нет доступа"})
+        engine.on_done({})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Запиши")
+    panel.send()
+    assert pump_until(root, lambda: bool(panel._tool_cards)
+                      and not panel._agent_busy)
+    card = panel._tool_cards[0]
+    assert card.failed and card.status_label.cget("text") == "ошибка"
+    panel.destroy()
+
+
+@pytest.mark.parametrize("answer,needle", [
+    ("once", "Разрешено:"),
+    ("today", "Разрешено на сегодня:"),
+    ("reject", "Запрещено:"),
+])
+def test_agent_approval_dialog_returns_choice(root, tmp_path, answer, needle):
+    def run(engine):
+        value = engine.on_approval({
+            "tool": "write_file",
+            "reason": "Нужно сохранить отчёт вне рабочей папки",
+        })
+        engine.answers.append(value)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Сохрани отчёт")
+    panel.send()
+
+    assert pump_until(root, lambda: panel._approval_dialog is not None)
+    dialog = panel._approval_dialog
+    assert dialog.title().startswith("Разрешить действие?")
+    assert dialog.tool_label.cget("text") == "write_file"
+    assert "DeepSeek Harness" not in dialog.tool_label.cget("text")
+    assert "сохранить отчёт" in dialog.reason_label.cget("text")
+    assert "Доступ к файлам вне рабочей папки" in dialog.scope_label.cget("text")
+    assert dialog.outside is True
+    assert dialog.btn_allow is not None and dialog.btn_today is not None
+    assert dialog.btn_reject is not None
+
+    dialog.choose(answer)
+    assert pump_until(root, lambda: engine.answers == [answer])
+    assert pump_until(root, lambda: any(needle in text
+                                        for text in _bubble_texts(panel)))
+    assert panel._approval_dialog is None
+    assert pump_until(root, lambda: not panel._agent_busy)
+    panel.destroy()
+
+
+def test_agent_stop_button_calls_engine_stop(root, tmp_path):
+    release = threading.Event()
+
+    def run(engine):
+        release.wait(5)
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Долгая задача")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Долгая задача"])
+    assert panel.btn_stop.winfo_manager() != ""
+
+    panel.btn_stop.invoke()
+    pump(root, 0.15)
+    assert engine.stops == 1
+    assert not panel._agent_busy
+    assert "Останов" in panel.agent_status.cget("text")
+    assert panel.btn_stop.winfo_manager() == ""
+    release.set()
+    panel.destroy()
+
+
+def test_agent_stop_rejects_open_approval(root, tmp_path):
+    def run(engine):
+        engine.answers.append(engine.on_approval(
+            {"tool": "run_shell", "reason": "Нужно выполнить команду"}))
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Выполни команду")
+    panel.send()
+    assert pump_until(root, lambda: panel._approval_dialog is not None)
+
+    panel.stop_agent()
+    assert pump_until(root, lambda: engine.answers == ["reject"])
+    assert panel._approval_dialog is None
+    assert panel.agent_status.cget("text") == "Остановлено"
+    assert engine.stops == 1
+    assert any("Запрещено: run_shell" in text for text in _bubble_texts(panel))
+    panel.destroy()
+
+
+def test_agent_error_shows_human_text_and_retry(root, tmp_path):
+    def run(engine):
+        raise RuntimeError("DeepSeek API timed out")
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("не ответил вовремя" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.agent_status.cget("text") == "Ошибка"
+    assert panel.btn_retry.winfo_manager() != ""
+    assert not panel._agent_busy
+    assert panel.btn_send.is_enabled()
+
+    panel.retry_agent()                       # тот же движок, второй запуск
+    assert pump_until(root, lambda: len(engine.runs) == 2)
+    panel.destroy()
+
+
+def test_agent_401_blocks_and_hides_retry(root, tmp_path):
+    def run(engine):
+        raise RuntimeError("HTTP 401 unauthorized")
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: panel.blocked)
+    assert any("Войдите в аккаунт" in text for text in _bubble_texts(panel))
+    assert panel.agent_status.cget("text") == "Ошибка"
+    # кнопка «Повторить» показывается у любой ошибки, но при блокировке
+    # нажатие ничего не отправит (сначала вход/пополнение)
+    assert panel.btn_retry.winfo_manager() != ""
+    panel.destroy()
+
+
+def test_agent_missing_engine_shows_message_and_retry(root, tmp_path):
+    def factory(**_kwargs):
+        raise ImportError("No module named 'photogrid.ai_engine'")
+
+    panel = _panel(root, FakeAiClient(STATE), mode=MODE_AGENT,
+                   mode_file=tmp_path / "ai_mode.json",
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home",
+                   engine_factory=factory)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("Не найден движок DeepSeek Harness" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.agent_status.cget("text") == "Ошибка"
+    assert panel.btn_retry.winfo_manager() != ""
+    panel.destroy()
+
+
+def test_agent_is_blocked_when_balance_below_minimum(root, tmp_path):
+    zero = dict(STATE, balance=0)
+    engine = FakeAgentEngine(lambda _engine: None)
+    panel = _panel(root, FakeAiClient(zero), mode=MODE_AGENT,
+                   mode_file=tmp_path / "ai_mode.json",
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home",
+                   engine_factory=bind_engine(engine))
+    assert pump_until(root, lambda: panel.blocked)
+    assert panel.input.cget("state") == "disabled"
+    assert panel.banner.winfo_manager() != ""
+    panel.input.insert("1.0", "Вопрос")        # поле disabled — insert no-op
+    panel.send()
+    pump(root, 0.2)
+    assert engine.runs == []                   # движок даже не создавался
+    assert engine.started == 0
+    panel.destroy()
+
+
+def test_mode_uses_config_when_available(root, tmp_path):
+    class FakeConfig(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.saved = 0
+
+        def save(self):
+            self.saved += 1
+
+    config = FakeConfig(ai_mode=MODE_AGENT,
+                        ai_workspace=str(tmp_path / "cfg-ws"))
+    panel = _panel(root, FakeAiClient(STATE), mode=None, config=config)
+    pump(root, 0.15)
+    assert panel.mode == MODE_AGENT
+    assert panel._workspace == tmp_path / "cfg-ws"
+    panel.set_mode("chat")
+    pump(root, 0.1)
+    assert config["ai_mode"] == "chat"
+    assert config["ai_workspace"] == str(tmp_path / "cfg-ws")
+    assert config.saved >= 1
+    panel.destroy()
+
+
+def test_workspace_change_forgets_approvals_and_saves(root, tmp_path):
+    engine = FakeAgentEngine(lambda e: e.on_done({}))
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Раз")
+    panel.send()
+    assert pump_until(root, lambda: engine.started == 1)
+    pump(root, 0.2)
+
+    new_workspace = tmp_path / "new-ws"
+    panel._set_workspace(new_workspace)
+    assert panel._workspace == new_workspace
+    assert "new-ws" in panel.workspace_label.cget("text")
+    assert pump_until(root, lambda: engine.forgotten == 1 and engine.closed >= 1)
+    saved = json.loads((tmp_path / "ai_mode.json").read_text(encoding="utf-8"))
+    assert saved["workspace"] == str(new_workspace)
+    assert panel._engine is None
+    panel.destroy()
+
+
+def test_agent_start_failure_uses_engine_error_text(root, tmp_path):
+    class FailingStart(FakeAgentEngine):
+        def start(self):
+            self.started += 1
+            self.on_error({
+                "code": "not_installed",
+                "message": "Движок AI не установлен: не найден runtime/dsh.",
+            })
+            return False
+
+    engine = FailingStart(None)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("не установлен" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.agent_status.cget("text") == "Ошибка"
+    assert panel.btn_retry.winfo_manager() != ""
+    assert not panel._agent_busy
+    assert panel._engine is None                # сломанный движок выброшен
+    panel.destroy()
+

@@ -4,6 +4,8 @@ build/
 dist/
 installer/*.exe
 installer/*.log
+# нативный рантайм DeepSeek Harness (~157 МБ) готовится build.py, не коммитим
+runtime/
 .vscode/
 .idea/
 *.old

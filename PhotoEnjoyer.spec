@@ -11,6 +11,12 @@ import photogrid.app           # noqa: F401
 from photogrid import branding
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
+# ---- нативный рантайм DeepSeek Harness ----
+# runtime/dsh (~157 МБ: Python-SDK + Node SEA exe) НЕ вшивается в onedir.
+# Его готовит tools/prepare_dsh_runtime.py, а installer.iss кладёт папку
+# рядом с exe как runtime\dsh. Не добавляйте её в datas/binaries: PyInstaller
+# начнёт анализировать 143-МБ exe и раздувать _internal. См. docs/DSH-RUNTIME.md.
+
 # ---- tkinterdnd2 ----
 dnd_datas, dnd_bins, dnd_hidden = collect_all("tkinterdnd2")
 

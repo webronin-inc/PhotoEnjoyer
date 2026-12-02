@@ -2,7 +2,8 @@
 ;  Eco Buro System — установщик (Inno Setup 6)
 ;
 ;  Макросы передаёт build.py:
-;    AppVersion, AppName, AppPublisher, AppExeName, AppIcon, AppUrl
+;    AppVersion, AppName, AppPublisher, AppExeName, AppIcon, AppUrl,
+;    HasDshRuntime / NoDshRuntime (упаковать runtime\dsh или собрать без него)
 ;
 ;  Арт мастера пересобирается скриптом:
 ;    python tools/make_installer_art.py  →  installer/assets/*.png
@@ -29,6 +30,27 @@
 #endif
 #ifndef AppUrl
   #define AppUrl "https://github.com/webronin-inc/PhotoEnjoyer"
+#endif
+
+; ── нативный рантайм DeepSeek Harness (агентский режим) ─────────────
+; build.py после tools/prepare_dsh_runtime.py передаёт ровно один флаг:
+;   /DHasDshRuntime=1  — упаковать runtime\dsh;
+;   /DNoDshRuntime=1   — собрать установщик без агентского режима.
+; Без флагов (ручной запуск ISCC) наличие рантайма определяется по файлам.
+; Сравнивать значение /D-макроса нельзя (ISCC подставляет строку), поэтому
+; ниже оно превращается в числовой DshEnabled.
+#ifdef HasDshRuntime
+  #define DshEnabled 1
+#else
+  #ifdef NoDshRuntime
+    #define DshEnabled 0
+  #else
+    #if FileExists("runtime\dsh\deepseek_harness\__init__.py")
+      #define DshEnabled 1
+    #else
+      #define DshEnabled 0
+    #endif
+  #endif
 #endif
 
 ; Тёмный мастер: Inno 6.6+ умеет dark-режим. На старых 6.x остаётся
@@ -67,7 +89,9 @@ UsePreviousTasks=yes
 OutputDir=installer
 OutputBaseFilename={#AppExeName}-Setup-{#AppVersion}
 
-Compression=lzma2/max
+; 64-МБ словарь жмёт 143-МБ Node SEA exe рантайма DSH чуть лучше, чем max
+; (32 МБ): установщик остаётся одним файлом и экономит ~1 МБ.
+Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 
@@ -169,6 +193,16 @@ Name: "autostart"; Description: "{cm:StartupTask}"; \
 ; onedir-сборка PyInstaller целиком
 Source: "dist\{#AppExeName}\*"; DestDir: "{app}"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
+; ── агентский рантайм DeepSeek Harness ─────────────────────────────
+; Отдельная папка рядом с exe (НЕ внутри _internal и не внутри exe):
+; 150-МБ Node SEA бинарь не должен проходить через PyInstaller.
+; Inno сжимает её в общий solid-поток, поэтому деплой остаётся одним
+; установщиком. Source — готовый runtime\dsh из tools/prepare_dsh_runtime.py.
+#if DshEnabled == 1
+Source: "runtime\dsh\*"; DestDir: "{app}\runtime\dsh"; \
+    Excludes: "*.pyc,*.pyo,__pycache__\*"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "installer\WHATS_NEW.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -194,6 +228,12 @@ Type: files; Name: "{app}\PhotoEnjoyer.exe"
 Type: filesandordirs; Name: "{autoprograms}\PhotoEnjoyer"
 Type: files; Name: "{autodesktop}\PhotoEnjoyer.lnk"
 Type: files; Name: "{userstartup}\PhotoEnjoyer.lnk"
+; SDK глубоко вложен и обновляется только целиком: старую папку сносим перед
+; распаковкой, иначе после апгрейда останутся файлы прошлой версии и рантайм
+; «залипнет» на старом SDK. Удаляем лишь когда в новом установщике есть замена.
+#if DshEnabled == 1
+Type: filesandordirs; Name: "{app}\runtime\dsh"
+#endif
 
 [Run]
 Filename: "{app}\{#AppExeName}.exe"; Description: "{cm:LaunchApp}"; \
@@ -201,3 +241,6 @@ Filename: "{app}\{#AppExeName}.exe"; Description: "{cm:LaunchApp}"; \
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\plugins"
+; Рантайм DSH: файлы ставит установщик, но при работе приложения в папке
+; может появиться байткод (__pycache__) — удаляем папку целиком.
+Type: filesandordirs; Name: "{app}\runtime"

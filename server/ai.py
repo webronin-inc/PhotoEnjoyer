@@ -39,6 +39,10 @@ MAX_MESSAGES = 20
 MAX_CHARS = 8000
 RATE_LIMIT = 10
 RATE_WINDOW = 60
+# Агентский прокси (DSH) ходит чаще обычного чата: одна сессия — это десятки
+# шагов «модель → инструмент → модель». Считаем по токенам, но от лавины
+# запросов всё равно прикрываемся частотой.
+AGENT_RATE_LIMIT = 30
 
 TOPUP_STATUSES = ("pending", "approved", "rejected")
 MAX_AMOUNT_RUB = 100_000
@@ -115,12 +119,61 @@ def usage_log(con, user_id, model="", tokens_in=0, tokens_out=0, charged=0,
     return cur.lastrowid
 
 
-def rate_limited(con, user_id, now=None):
-    """Не больше RATE_LIMIT запросов за RATE_WINDOW секунд на пользователя."""
+def bill(con, user_id, model, tokens_in, tokens_out, ok=1, error=""):
+    """Списание + строка журнала одним вызовом; возвращает списанную сумму.
+
+    Нужен агентскому прокси: там расход известен только после ответа (а при
+    стриме — после последнего чанка), и важно записать журнал даже тогда, когда
+    провайдер не прислал ``usage``.
+    """
+    charged = charge(con, user_id, tokens_in, tokens_out)
+    usage_log(con, user_id, model, tokens_in, tokens_out, charged, ok=ok, error=error)
+    return charged
+
+
+def estimate_tokens(text):
+    """Грубая оценка токенов по длине текста: символы / 4.
+
+    Используется только когда провайдер не прислал ``usage`` (например, при
+    стриме без ``include_usage``): точность здесь не нужна, важно не оставить
+    запрос бесплатным.
+    """
+    return max(0, len(text or "") // 4)
+
+
+def estimate_messages_tokens(messages):
+    """Оценка входа по тексту сообщений (для агентских запросов с tools)."""
+    parts = []
+    for item in messages or []:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+        tool_calls = item.get("tool_calls")
+        if tool_calls:
+            parts.append(json.dumps(tool_calls, ensure_ascii=False))
+    return estimate_tokens("".join(parts))
+
+
+def rate_limited(con, user_id, now=None, limit=None, window=None):
+    """Не больше limit запросов за window секунд на пользователя.
+
+    По умолчанию — лимит обычного чата (10/мин). Агентский прокси передаёт
+    свои значения (30/мин), не заводя отдельную таблицу.
+    """
     now = now or db.now()
+    limit = RATE_LIMIT if limit is None else max(1, int(limit))
+    window = RATE_WINDOW if window is None else max(1, int(window))
     row = con.execute("SELECT COUNT(*) c FROM ai_usage WHERE user_id=? AND ts>?",
-                      (int(user_id), now - RATE_WINDOW)).fetchone()
-    return int(row["c"]) >= RATE_LIMIT
+                      (int(user_id), now - window)).fetchone()
+    return int(row["c"]) >= limit
 
 
 # ------------------------------------------------------------------ заявки

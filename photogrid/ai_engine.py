@@ -1,0 +1,1078 @@
+"""Агентский движок DeepSeek Harness (DSH) для AI-ассистента PhotoEnjoyer.
+
+Модуль — единственная точка связи окна чата с официальным Python SDK
+``deepseek-harness``. В установленной копии SDK лежит не в site-packages, а
+рядом с exe — в ``runtime\\dsh`` (контракт упаковки — ``docs/DSH-RUNTIME.md``).
+Поэтому импорт ленивый: путь добавляется в ``sys.path`` только в
+``start()``, а при отсутствии рантайма приходит понятная ошибка
+«Движок AI не установлен: не найден runtime/dsh», а не падение приложения.
+
+Контракт (его использует UI)::
+
+    engine = AgentEngine(
+        session,                 # id сессии DSH (str) или объект с id
+        workspace=Path(...),     # рабочая папка пользователя
+        home=Path(...),          # %APPDATA%\\PhotoEnjoyer\\dsh\\<логин>
+        model="deepseek-flash",
+        base_url="https://host/v1",
+        api_key="<токен сессии>",
+        max_tokens=8192,
+        on_event=fn,             # fn(dict) — события агента
+        on_approval=fn,          # fn(dict) -> "once" | "today" | "reject"
+        on_done=fn,              # fn(dict) или fn() — ход завершён
+        on_error=fn,             # fn({"code": ..., "message": ...})
+    )
+    engine.start()               # ленивый идемпотентный запуск, bool
+    thread = engine.run(prompt)  # один ход в отдельном потоке (не блокирует)
+    engine.stop()                # прервать ход, отменить висящие одобрения
+    engine.close()               # погасить рантайм
+
+События ``on_event`` (всегда из рабочего потока, не из потока Tk):
+
+* ``{"type": "text", "text": "..."}`` — кусок ответа ассистента. DSH в
+  JSON-RPC отдаёт не поток токенов, а собранное сообщение шага вместе с
+  компактной лентой дельт (``assistant/message.data.stream``); эмитим каждую
+  дельту отдельно, чтобы UI мог дописывать текст.
+* ``{"type": "tool", "phase": "start" | "end", "name": ..., "args": {...}|None,
+  "result": "..."|None}`` — вызов инструмента.
+* ``{"type": "status", "state": "thinking" | "idle"}`` — состояние агента.
+* ``{"type": "raw", "event": {...}}`` — незнакомое событие (для отладки).
+
+Одобрения инструментов обслуживает отдельный поток-дренажер: он читает
+``client.next_request()`` (блокирующий) и отвечает ``allowed-once`` или
+``rejected``. Решение «на сегодня» кэшируется в ``home/approvals.json``
+(``{tool: "YYYY-MM-DD"}``); повторный запрос того же инструмента в тот же
+день не беспокоит пользователя.
+
+``stop()`` в SDK не имеет отдельного метода отмены хода, поэтому отвечает
+``cancelled`` на все висящие одобрения и закрывает рантайм (``harness.close``):
+заблокированный ``Session.run`` разблокируется ошибкой транспорта, которую
+движок при штатной остановке не показывает пользователю. Следующий
+``start()``/``run()`` создаёт рантайм заново с тем же ``session_id``.
+"""
+from __future__ import annotations
+
+import datetime
+import inspect
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+
+# ------------------------------------------------------------------ SDK
+# SDK НЕ импортируется на уровне модуля: в установленной копии он лежит не в
+# site-packages, а рядом с exe — в ``runtime\\dsh``. Путь добавляется в
+# sys.path лениво (см. _load_sdk), чтобы ``import photogrid.ai_engine``
+# работал и без рантайма (обычный чат должен запускаться).
+DeepSeekHarness = None
+JsonRpcError = None
+TransportClosedError = None
+
+APP_DIR = "PhotoEnjoyer"
+DSH_SUBDIR = "dsh"
+APPROVALS_NAME = "approvals.json"
+RUNTIME_DIR_ENV = "ECOBURO_DSH_DIR"
+
+# Органичение на текст результата инструмента: diff/вывод shell бывают
+# огромными, а Tk-виджет не должен получать мегабайты.
+MAX_TOOL_RESULT = 8000
+
+# События сессии, которые сознательно не показываем в чате. Всё, что не
+# попало ни сюда, ни в обработчики, уходит в on_event как raw.
+_QUIET_EVENTS = frozenset({
+    "agent-preset/selected", "agent/inbox/spliced",
+    "approval/asked", "approval/decided", "approval/policy",
+    "command/done", "command/run",
+    "compaction/end", "compaction/prune", "compaction/start",
+    "compaction/summary",
+    "deliverables/presented", "developer/message",
+    "feedback/message-delete", "feedback/message-put", "feedback/record",
+    "goal/change", "hook/invoked", "hook/result", "image/offload",
+    "job/registered", "job/settled",
+    "llm/retry", "llm/retry-started",
+    "model/selection", "permission/preset", "plan/mode",
+    "request/context", "request/header", "sandbox/mode",
+    "schedule/change", "session-log-deepseek/delivery-accepted",
+    "session/end-seed", "session/title", "session/title-llm-request",
+    "step/end", "step/start",
+    "subagent/catalog", "subagent/descriptor",
+    "subagent/model-selection-policy",
+    "system/message", "team/member", "team/message/delivered",
+    "team/message/queued", "team/mode", "team/task",
+    "todo/write", "tool/ptc-dispatch", "tool/ptc-dispatch-start",
+    "tool-workflow/agent-end", "tool-workflow/agent-start",
+    "tool-workflow/run-end", "tool-workflow/run-start",
+    "turn/end", "turn/start", "user/message",
+    "web/deepseek-search-llm-request",
+    "working-directory/change", "workspace/changes",
+})
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+# ------------------------------------------------------------- утилиты
+def default_home(login: str) -> Path:
+    """``%APPDATA%\\PhotoEnjoyer\\dsh\\<логин>`` с безопасным именем папки."""
+    base = os.environ.get("APPDATA") or str(Path.home())
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(login or "")).strip(" .")
+    return Path(base) / APP_DIR / DSH_SUBDIR / (safe or "default")
+
+
+def _today() -> str:
+    """Сегодняшняя дата в локальном часовом поясе (ключ кэша одобрений)."""
+    return datetime.date.today().isoformat()
+
+
+def _session_id(session) -> str:
+    """Стабильный id сессии DSH из строки или объекта сессии приложения."""
+    if isinstance(session, str) and session.strip():
+        return session.strip()
+    if isinstance(session, dict):
+        for key in ("dsh_session_id", "session_id", "id"):
+            value = session.get(key)
+            if isinstance(value, str) and value.strip():
+                return f"photogrid-{value.strip()}"
+    for attr in ("dsh_session_id", "session_id", "id"):
+        try:
+            value = getattr(session, attr, None)
+        except Exception:  # noqa: BLE001 - чужой объект может кидать в property
+            value = None
+        if isinstance(value, str) and value.strip():
+            return f"photogrid-{value.strip()}"
+    return f"photogrid-{uuid.uuid4().hex}"
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _content_text(content) -> str:
+    """Текст из ContentBlock[]/строки; изображения и файлы пропускаем."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+def _message_text(message) -> str:
+    if not isinstance(message, dict):
+        return ""
+    return _content_text(message.get("content"))
+
+
+def _parse_arguments(arguments):
+    """Аргументы tool/call: строка JSON от модели -> dict или None."""
+    if isinstance(arguments, dict):
+        return arguments
+    if not isinstance(arguments, str) or not arguments.strip():
+        return None
+    try:
+        value = json.loads(arguments)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict):
+        return value
+    return {"value": value}
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= MAX_TOOL_RESULT:
+        return text
+    return text[:MAX_TOOL_RESULT] + "\n… (результат сокращён)"
+
+
+def _human_message(failure: dict, default: str) -> str:
+    """Сообщение прокси по-русски, иначе — наш готовый текст."""
+    text = failure.get("message")
+    if isinstance(text, str) and _CYRILLIC_RE.search(text):
+        return text.strip()
+    return default
+
+
+def _map_llm_failure(failure: dict) -> tuple[str, str]:
+    """LlmFailure из turn/end -> (код, человеческий текст)."""
+    failure = _as_dict(failure)
+    status = failure.get("status")
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    code = str(failure.get("code") or "").lower()
+
+    if status == 401 or "auth" in code or "api_key" in code or "unauthorized" in code:
+        return ("unauthorized",
+                "Сессия истекла или токен недействителен. Войдите заново.")
+    if status == 402 or code in {"no_balance", "insufficient_quota",
+                                 "insufficient_balance", "payment_required"}:
+        return ("no_balance", _human_message(
+            failure, "Закончились токены. Пополните баланс, чтобы продолжить."))
+    if status == 429 or "rate" in code:
+        return ("rate_limited",
+                "Слишком много запросов подряд. Подождите минуту и повторите.")
+    if code == "ai_disabled":
+        return ("ai_disabled", _human_message(
+            failure, "AI-ассистент отключён администратором. Попробуйте позже."))
+    if status == 503 or code in {"service_unavailable", "unavailable",
+                                 "overloaded"}:
+        return ("unavailable", _human_message(
+            failure, "Движок AI временно недоступен. Попробуйте через минуту."))
+    if status == 400:
+        return ("bad_request", _human_message(
+            failure, "Запрос не принят моделью. Сократите сообщение и повторите."))
+    return ("upstream_error", _human_message(
+        failure, "Не удалось получить ответ модели. Попробуйте ещё раз."))
+
+
+def _map_start_error(exc: BaseException) -> tuple[str, str]:
+    """Ошибка запуска SDK -> (код, текст для пользователя)."""
+    if isinstance(exc, ImportError):
+        return ("not_installed",
+                "Движок AI не установлен: не найден runtime/dsh. "
+                "Переустановите приложение.")
+    if isinstance(exc, FileNotFoundError):
+        return ("runtime_missing",
+                "Не найден исполняемый файл движка AI (DSH). "
+                "Переустановите приложение.")
+    if isinstance(exc, TimeoutError):
+        return ("start_timeout",
+                "Движок AI не запустился за отведённое время. Попробуйте ещё раз.")
+    if JsonRpcError is not None and isinstance(exc, JsonRpcError):
+        return ("start_failed",
+                "Движок AI не смог запуститься. Перезапустите приложение.")
+    if isinstance(exc, OSError):
+        return ("runtime_missing",
+                "Не удалось запустить движок AI. Переустановите приложение.")
+    return ("start_failed",
+            "Движок AI не смог запуститься. Попробуйте перезапустить приложение.")
+
+
+def _map_run_error(exc: BaseException) -> tuple[str, str]:
+    """Исключение Session.run -> (код, текст для пользователя)."""
+    if isinstance(exc, TimeoutError):
+        return ("timeout", "Модель не ответила за отведённое время. "
+                           "Попробуйте ещё раз.")
+    if TransportClosedError is not None and isinstance(exc, TransportClosedError):
+        return ("runtime_stopped",
+                "Движок AI неожиданно остановился. Попробуйте ещё раз.")
+    if JsonRpcError is not None and isinstance(exc, JsonRpcError):
+        return ("runtime_error",
+                "Движок AI не смог выполнить запрос. Попробуйте ещё раз.")
+    return ("runtime_error", "Не удалось выполнить запрос. Попробуйте ещё раз.")
+
+
+class _RunState:
+    """Состояние одного хода: имя инструмента по callId, ошибка, флаги."""
+
+    __slots__ = ("prompt", "tool_names", "error", "text", "final_text",
+                 "finish_reason", "last_status", "cancelled")
+
+    def __init__(self, prompt: str) -> None:
+        self.prompt = prompt
+        self.tool_names: dict[str, str] = {}
+        self.error: tuple[str, str] | None = None
+        self.text: list[str] = []
+        self.final_text = ""
+        self.finish_reason = None
+        self.last_status = None
+        self.cancelled = False
+
+
+class AgentEngine:
+    """Один агент DSH на окно чата. Потокобезопасен для UI-вызовов."""
+
+    def __init__(
+        self,
+        session,
+        workspace: Path,
+        home: Path,
+        *,
+        model: str = "deepseek-flash",
+        base_url: str,
+        api_key: str,
+        max_tokens: int = 8192,
+        on_event=None,
+        on_approval=None,
+        on_done=None,
+        on_error=None,
+    ) -> None:
+        self.session = session
+        self.workspace = Path(workspace).expanduser().resolve()
+        self.home = Path(home).expanduser().resolve()
+        self.model = model
+        self.base_url = base_url
+        self.api_key = api_key
+        self.max_tokens = int(max_tokens)
+
+        self.on_event = on_event
+        self.on_approval = on_approval
+        self.on_done = on_done
+        self.on_error = on_error
+
+        self.session_id = _session_id(session)
+
+        self._harness = None
+        self._sdk_session = None
+        self._started = False
+        self._epoch = 0
+        self._start_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
+
+        self._state_lock = threading.Lock()
+        self._running = False
+        self._stopping = False
+        self._active_run: _RunState | None = None
+        self._run_thread: threading.Thread | None = None
+        self._drain_thread: threading.Thread | None = None
+
+        # Одобрения: висящие запросы, уже отвеченные id и кэш «на сегодня».
+        self._approval_lock = threading.Lock()
+        self._pending: dict[object, object] = {}
+        self._answered: set[object] = set()
+        self._approvals: dict[str, str] = {}
+        self._approvals_loaded = False
+
+    # ---------------------------------------------------------- свойства
+    @property
+    def is_running(self) -> bool:
+        with self._state_lock:
+            return self._running
+
+    @property
+    def started(self) -> bool:
+        return self._started and self._harness is not None
+
+    # ------------------------------------------------------------- запуск
+    def start(self) -> bool:
+        """Лениво поднять рантайм и сессию. Идемпотентно, ошибки — в on_error."""
+        if self.started:
+            return True
+        with self._start_lock:
+            if self.started:
+                return True
+            with self._state_lock:
+                epoch = self._epoch
+
+            harness_cls = DeepSeekHarness
+            if harness_cls is None:
+                _load_sdk()
+                harness_cls = DeepSeekHarness
+            if harness_cls is None:
+                self._report_error(*_runtime_missing_error())
+                return False
+
+            try:
+                self.workspace.mkdir(parents=True, exist_ok=True)
+                self.home.mkdir(parents=True, exist_ok=True)
+                self._load_approvals()
+            except OSError:
+                self._report_error(
+                    "workspace_error",
+                    "Не удалось создать рабочую папку AI-ассистента. "
+                    "Проверьте права доступа.")
+                return False
+
+            # env намеренно пустой: base_url/api_key SDK подставляет сам
+            # (DEEPSEEK_BASE_URL/DEEPSEEK_API_KEY), а свои токены в окружение
+            # дочернего процесса мы не копируем.
+            dsh_bin = _find_dsh_bin(_dsh_dir())
+            try:
+                harness = harness_cls(
+                    provider="deepseek-official",
+                    model=self.model,
+                    max_tokens=self.max_tokens,
+                    cwd=str(self.workspace),
+                    dsh_home=str(self.home),
+                    profile="sdk",
+                    patches=(),
+                    env={},
+                    dsh_bin=None if dsh_bin is None else str(dsh_bin),
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    approval_requests=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - SDK может кидать что угодно
+                self._report_error(*_map_start_error(exc))
+                return False
+
+            with self._state_lock:
+                self._harness = harness
+            try:
+                harness.start()
+                if self._is_stopping():
+                    self._close_harness(harness)
+                    return False
+                sdk_session = harness.start_session(self.session_id)
+            except Exception as exc:  # noqa: BLE001
+                self._close_harness(harness)
+                with self._state_lock:
+                    if self._harness is harness:
+                        self._harness = None
+                if not self._is_stopping():
+                    self._report_error(*_map_start_error(exc))
+                return False
+
+            with self._state_lock:
+                if self._epoch != epoch or self._stopping:
+                    stale = True
+                else:
+                    stale = False
+                    self._sdk_session = sdk_session
+                    self._started = True
+                    self._stopping = False
+            if stale:
+                # stop() успел во время initialize — не воскрешаем рантайм.
+                self._close_harness(harness)
+                with self._state_lock:
+                    if self._harness is harness:
+                        self._harness = None
+                return False
+
+            self._start_approval_drain(harness.client, epoch)
+            return True
+
+    # --------------------------------------------------------------- ход
+    def run(self, prompt: str) -> threading.Thread:
+        """Запустить один ход в отдельном потоке; вернуть поток.
+
+        Повторный вызов, пока ход выполняется, — ошибка ``RuntimeError``:
+        UI должен блокировать кнопку отправки, а не ставить ходы в очередь.
+        """
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Пустой запрос к AI-ассистенту")
+        with self._state_lock:
+            if self._running:
+                raise RuntimeError("Ход агента уже выполняется")
+            self._running = True
+            run = _RunState(prompt)
+            self._active_run = run
+
+        thread = threading.Thread(
+            target=self._run_worker, args=(run,), name="dsh-agent-run",
+            daemon=True)
+        with self._state_lock:
+            self._run_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._state_lock:
+                self._running = False
+                if self._active_run is run:
+                    self._active_run = None
+                self._run_thread = None
+            raise
+        return thread
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Дождаться текущего хода (для тестов и аккуратного закрытия окна)."""
+        with self._state_lock:
+            thread = self._run_thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    def _run_worker(self, run: _RunState) -> None:
+        try:
+            if run.cancelled:
+                return
+            if not self.start():
+                return
+            with self._state_lock:
+                sdk_session = self._sdk_session
+            if sdk_session is None:
+                self._report_error("start_failed",
+                                   "Движок AI не смог запуститься. "
+                                   "Попробуйте перезапустить приложение.")
+                return
+
+            self._emit_status(run, "thinking")
+            result = sdk_session.run(
+                run.prompt,
+                on_notification=lambda notification: self._on_notification(
+                    notification, run),
+            )
+            run.finish_reason = getattr(result, "finish_reason", None)
+            run.final_text = (getattr(result, "final_response", "") or
+                              "".join(run.text))
+
+            if run.cancelled or self._is_stopping():
+                return
+            if run.error is None and run.finish_reason == "error":
+                run.error = ("upstream_error",
+                             "Модель не смогла ответить. Попробуйте ещё раз.")
+            if run.error is not None:
+                self._emit_status(run, "idle")
+                self._report_error(*run.error)
+                return
+
+            self._emit_status(run, "idle")
+            self._call_done({
+                "session": self.session_id,
+                "text": run.final_text,
+                "finish_reason": run.finish_reason,
+            })
+        except Exception as exc:  # noqa: BLE001 - движок не должен ронять UI
+            if run.cancelled or self._is_stopping():
+                return
+            self._emit_status(run, "idle")
+            self._report_error(*_map_run_error(exc))
+        finally:
+            with self._state_lock:
+                if self._active_run is run:
+                    self._running = False
+                    self._active_run = None
+
+    # ---------------------------------------------------------- события
+    def _on_notification(self, notification, run: _RunState) -> None:
+        """Нормализовать уведомление SDK в словари для UI."""
+        try:
+            method = getattr(notification, "method", "")
+            payload = _as_dict(getattr(notification, "payload", None))
+
+            if method == "session.event":
+                if payload.get("sessionId") != self.session_id:
+                    return
+                event = payload.get("event")
+                if isinstance(event, dict):
+                    self._handle_event(event, run)
+                return
+            if method == "session.status":
+                if payload.get("sessionId") != self.session_id:
+                    return
+                status = payload.get("status")
+                if status == "running":
+                    self._emit_status(run, "thinking")
+                elif status == "idle":
+                    self._emit_status(run, "idle")
+                return
+            if method == "session.query.completed":
+                return
+            # Неизвестный метод протокола — отдаём как есть для отладки.
+            self._emit(run, {"type": "raw",
+                             "event": {"method": method, "payload": payload}})
+        except Exception:  # noqa: BLE001 - кривое уведомление не рвёт ход
+            return
+
+    def _handle_event(self, event: dict, run: _RunState) -> None:
+        etype = event.get("type")
+        data = _as_dict(event.get("data"))
+
+        if etype == "assistant/message":
+            self._emit_assistant_text(data, run)
+            return
+        if etype == "tool/call":
+            self._handle_tool_call(data, run)
+            return
+        if etype == "tool/result":
+            self._handle_tool_result(data, run)
+            return
+        if etype == "turn/end":
+            self._handle_turn_end(data, run)
+            return
+        if etype in _QUIET_EVENTS:
+            return
+        # assistant/attempt и всё незнакомое — в raw, как просит контракт.
+        self._emit(run, {"type": "raw", "event": event})
+
+    def _emit_assistant_text(self, data: dict, run: _RunState) -> None:
+        """Текст шага: сначала дельты из stream, иначе собранное сообщение."""
+        deltas: list[str] = []
+        stream = data.get("stream")
+        if isinstance(stream, list):
+            for record in stream:
+                if not isinstance(record, dict):
+                    continue
+                rtype = record.get("type")
+                if rtype == "text-chunks":
+                    texts = record.get("texts")
+                    if isinstance(texts, list):
+                        deltas.extend(t for t in texts if isinstance(t, str) and t)
+                elif rtype == "chunk":
+                    chunk = record.get("chunk")
+                    if (isinstance(chunk, dict)
+                            and chunk.get("type") == "text-delta"
+                            and isinstance(chunk.get("text"), str)
+                            and chunk["text"]):
+                        deltas.append(chunk["text"])
+        if deltas:
+            for chunk in deltas:
+                self._emit_text(run, chunk)
+            return
+        text = _message_text(data.get("message"))
+        if not text:
+            text = _content_text(data.get("content"))
+        if text:
+            self._emit_text(run, text)
+
+    def _handle_tool_call(self, data: dict, run: _RunState) -> None:
+        call_id = data.get("callId")
+        name = data.get("name")
+        if not isinstance(name, str) or not name:
+            name = "tool"
+        if isinstance(call_id, str):
+            run.tool_names[call_id] = name
+        self._emit(run, {
+            "type": "tool", "phase": "start", "name": name,
+            "args": _parse_arguments(data.get("arguments")),
+            "result": None,
+        })
+
+    def _handle_tool_result(self, data: dict, run: _RunState) -> None:
+        message = _as_dict(data.get("message"))
+        call_id = message.get("toolCallId")
+        name = run.tool_names.pop(call_id, None) if isinstance(call_id, str) else None
+        if not name:
+            name = "tool"
+        result = _message_text(message)
+        error = _as_dict(data.get("error"))
+        if not result and error:
+            result = str(error.get("reason") or "")
+        if not result and message.get("isError"):
+            result = "Ошибка инструмента"
+        if result:
+            result = _truncate(result)
+        self._emit(run, {
+            "type": "tool", "phase": "end", "name": name,
+            "args": None, "result": result or None,
+        })
+
+    def _handle_turn_end(self, data: dict, run: _RunState) -> None:
+        reason = _as_dict(data.get("reason"))
+        kind = reason.get("kind")
+        if kind == "error":
+            run.error = _map_llm_failure(_as_dict(reason.get("error")))
+        # aborted/interrupted при штатном stop() не считаем ошибкой;
+        # max-tokens/completed завершают ход обычно.
+
+    # ---------------------------------------------------------- эмиссия
+    def _emit(self, run: _RunState, event: dict) -> None:
+        if run.cancelled:
+            return
+        callback = self.on_event
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception:  # noqa: BLE001 - ошибка UI не должна ломать агента
+            return
+
+    def _emit_text(self, run: _RunState, text: str) -> None:
+        run.text.append(text)
+        self._emit(run, {"type": "text", "text": text})
+
+    def _emit_status(self, run: _RunState, state: str) -> None:
+        if run.cancelled or run.last_status == state:
+            return
+        run.last_status = state
+        self._emit(run, {"type": "status", "state": state})
+
+    def _call_done(self, payload: dict) -> None:
+        """on_done может принимать payload или не принимать аргументов."""
+        callback = self.on_done
+        if callback is None:
+            return
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+            accepts = any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+                          for p in parameters) or any(
+                p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                for p in parameters)
+        except (TypeError, ValueError):
+            accepts = True
+        try:
+            if accepts:
+                callback(payload)
+            else:
+                callback()
+        except TypeError:
+            # Подстраховка на случай callable-объекта без читаемой подписи.
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                return
+        except Exception:  # noqa: BLE001
+            return
+
+    def _report_error(self, code: str, message: str) -> None:
+        callback = self.on_error
+        if callback is None:
+            return
+        try:
+            callback({"code": str(code), "message": str(message)})
+        except Exception:  # noqa: BLE001
+            return
+
+    # ------------------------------------------------------- одобрения
+    def _start_approval_drain(self, client, epoch: int) -> None:
+        old = self._drain_thread
+        if old is not None and old.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._approval_loop, args=(client, epoch),
+            name="dsh-approvals", daemon=True)
+        self._drain_thread = thread
+        thread.start()
+
+    def _epoch_is(self, epoch: int) -> bool:
+        with self._state_lock:
+            return self._epoch == epoch
+
+    def _approval_loop(self, client, epoch: int) -> None:
+        while True:
+            if not self._epoch_is(epoch):
+                return
+            try:
+                request = client.next_request()
+            except Exception:  # noqa: BLE001 - рантайм закрыт/сломан
+                return
+            try:
+                if not self._epoch_is(epoch):
+                    return
+                if getattr(request, "method", "") != "approval/request":
+                    # user-question и прочие запросы мы не объявляли в
+                    # initialize.capabilities, поэтому вежливо отказываем.
+                    self._respond_error(client, request, -32601,
+                                        "unsupported by PhotoEnjoyer")
+                    continue
+                self._handle_approval(client, request, epoch)
+            except Exception:  # noqa: BLE001 - один запрос не должен убить дренаж
+                continue
+
+    def _handle_approval(self, client, request, epoch: int) -> None:
+        request_id = getattr(request, "id", None)
+        payload = _as_dict(getattr(request, "payload", None))
+        tool = payload.get("toolName")
+        tool = tool.strip() if isinstance(tool, str) else ""
+        reason = payload.get("reason")
+        reason = reason if isinstance(reason, str) else ""
+        session = payload.get("sessionId")
+        session = str(session) if session is not None else ""
+
+        with self._approval_lock:
+            self._pending[request_id] = request
+
+        try:
+            # stop() мог начаться между проверкой в цикле и регистрацией.
+            if not self._epoch_is(epoch) or self._is_stopping():
+                self._send_approval(client, request_id, "cancelled")
+                return
+            if not tool:
+                # Без имени инструмента разрешать нечего — fail closed.
+                self._send_approval(client, request_id, "rejected")
+                return
+            if self._allowed_today(tool):
+                # Уже разрешали этот инструмент сегодня — не спрашиваем.
+                self._send_approval(client, request_id, "allowed-once")
+                return
+
+            decision = self._ask_approval(tool, reason, session)
+            if decision == "today":
+                self._remember_today(tool)
+                outcome = "allowed-once"
+            elif decision == "once":
+                outcome = "allowed-once"
+            else:
+                outcome = "rejected"
+            if self._is_stopping():
+                outcome = "cancelled"
+            self._send_approval(client, request_id, outcome)
+        finally:
+            with self._approval_lock:
+                self._pending.pop(request_id, None)
+
+    def _ask_approval(self, tool: str, reason: str, session: str) -> str:
+        callback = self.on_approval
+        if callback is None:
+            return "reject"
+        try:
+            decision = callback({"tool": tool, "reason": reason,
+                                 "session": session})
+        except Exception:  # noqa: BLE001 - ошибка UI = отказ (fail closed)
+            return "reject"
+        if isinstance(decision, str) and decision.strip().lower() in (
+                "once", "today", "reject"):
+            return decision.strip().lower()
+        return "reject"
+
+    def _send_approval(self, client, request_id, outcome: str) -> None:
+        """Ответить на approval один раз; stop мог уже ответить cancelled."""
+        with self._approval_lock:
+            if request_id in self._answered:
+                return
+            self._answered.add(request_id)
+            if len(self._answered) > 512:  # id уникальны, старые не нужны
+                self._answered.clear()
+                self._answered.add(request_id)
+        try:
+            client.respond(request_id, {"outcome": outcome})
+        except Exception:  # noqa: BLE001 - транспорт уже закрыт
+            return
+
+    def _respond_error(self, client, request, code: int, message: str) -> None:
+        request_id = getattr(request, "id", None)
+        try:
+            client.respond_error(request_id, code=code, message=message)
+        except Exception:  # noqa: BLE001
+            return
+
+    # ------------------------------------------------------ кэш одобрений
+    @property
+    def approvals_path(self) -> Path:
+        return self.home / APPROVALS_NAME
+
+    def _load_approvals(self) -> None:
+        with self._approval_lock:
+            if self._approvals_loaded:
+                return
+            today = _today()
+            data = {}
+            try:
+                with open(self.approvals_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    data = {str(k): str(v) for k, v in raw.items()
+                            if isinstance(k, str) and isinstance(v, str)}
+            except (OSError, ValueError):
+                data = {}
+            self._approvals = {tool: date for tool, date in data.items()
+                               if date == today}
+            self._approvals_loaded = True
+
+    def _allowed_today(self, tool: str) -> bool:
+        with self._approval_lock:
+            return self._approvals.get(tool) == _today()
+
+    def _remember_today(self, tool: str) -> None:
+        with self._approval_lock:
+            self._approvals[tool] = _today()
+            snapshot = dict(self._approvals)
+        self._save_approvals(snapshot)
+
+    def _save_approvals(self, data: dict) -> None:
+        """Атомарная запись кэша: временный файл рядом + os.replace."""
+        tmp_name = None
+        try:
+            self.home.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".approvals-", suffix=".tmp", dir=str(self.home))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+            os.replace(tmp_name, self.approvals_path)
+            tmp_name = None
+        except OSError:
+            return
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    def forget_approvals(self) -> None:
+        """Забыть все разрешения «на сегодня» (например, при выходе из аккаунта)."""
+        with self._approval_lock:
+            self._approvals.clear()
+            self._approvals_loaded = True
+        try:
+            self.approvals_path.unlink()
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------- остановка
+    def stop(self) -> None:
+        """Прервать текущий ход и погасить рантайм.
+
+        SDK не умеет отменять один ход, поэтому подход такой: ответить
+        ``cancelled`` на висящие одобрения, закрыть рантайм (``close``
+        разблокирует ``Session.run``) и дождаться рабочего потока. Ошибка
+        транспорта при штатной остановке пользователю не показывается.
+        """
+        with self._stop_lock:
+            with self._state_lock:
+                self._stopping = True
+                self._epoch += 1
+                run = self._active_run
+                if run is not None:
+                    run.cancelled = True
+                run_thread = self._run_thread
+                drain_thread = self._drain_thread
+                harness = self._harness
+            with self._approval_lock:
+                pending = list(self._pending)
+
+            for request_id in pending:
+                client = getattr(harness, "client", None)
+                if client is not None:
+                    self._send_approval(client, request_id, "cancelled")
+
+            if harness is not None:
+                self._close_harness(harness)
+
+            current = threading.current_thread()
+            if (run_thread is not None and run_thread is not current
+                    and run_thread.is_alive()):
+                run_thread.join(timeout=5.0)
+            if (drain_thread is not None and drain_thread is not current
+                    and drain_thread.is_alive()):
+                drain_thread.join(timeout=1.0)
+
+            with self._state_lock:
+                self._harness = None
+                self._sdk_session = None
+                self._started = False
+                self._active_run = None
+                self._run_thread = None
+                self._drain_thread = None
+                self._running = False
+                self._stopping = False
+
+    def close(self) -> None:
+        """Погасить рантайм; повторный start() снова поднимет его."""
+        self.stop()
+
+    # ----------------------------------------------------------- служебное
+    def _is_stopping(self) -> bool:
+        with self._state_lock:
+            return self._stopping
+
+    def _close_harness(self, harness) -> None:
+        try:
+            harness.close()
+        except Exception:  # noqa: BLE001 - закрытие не должно кидать в UI
+            return
+
+
+def _dsh_dir() -> Path:
+    """Каталог нативного рантайма DSH по контракту упаковки.
+
+    Порядок: ``ECOBURO_DSH_DIR`` (если задан и существует), затем
+    ``{папка exe}/runtime/dsh`` для frozen-сборки PyInstaller, затем
+    ``<repo>/runtime/dsh`` для запуска из исходников.
+    """
+    override = os.environ.get(RUNTIME_DIR_ENV, "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_dir():
+            return candidate.resolve()
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+        return base / "runtime" / DSH_SUBDIR
+    return Path(__file__).resolve().parents[1] / "runtime" / DSH_SUBDIR
+
+
+def _ensure_dsh_path() -> tuple[Path, bool]:
+    """Добавить ``runtime/dsh`` в sys.path, если там лежит Python-SDK."""
+    directory = _dsh_dir()
+    package = directory / "deepseek_harness" / "__init__.py"
+    if not package.is_file():
+        return directory, False
+    path = str(directory)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    return directory, True
+
+
+def _load_sdk() -> bool:
+    """Лениво импортировать SDK (сначала из runtime/dsh, потом обычно).
+
+    Возвращает True, если ``DeepSeekHarness`` доступен. Не кидает: отсутствие
+    рантайма — штатная ситуация, о ней сообщит start() через on_error.
+    """
+    global DeepSeekHarness, JsonRpcError, TransportClosedError
+    if DeepSeekHarness is not None:
+        return True
+    _ensure_dsh_path()
+    try:
+        from deepseek_harness import DeepSeekHarness as harness_cls
+        from deepseek_harness.errors import (
+            JsonRpcError as json_rpc_error,
+            TransportClosedError as transport_closed_error,
+        )
+    except ImportError:
+        return False
+    except Exception:  # noqa: BLE001 - битая нативная зависимость pydantic и пр.
+        return False
+    DeepSeekHarness = harness_cls
+    JsonRpcError = json_rpc_error
+    TransportClosedError = transport_closed_error
+    return True
+
+
+def _runtime_missing_error() -> tuple[str, str]:
+    """Понятная ошибка, когда SDK/рантайм не найден."""
+    directory = _dsh_dir()
+    package = directory / "deepseek_harness" / "__init__.py"
+    if package.is_file():
+        return ("not_installed",
+                f"Движок AI не установлен: не удалось загрузить runtime/dsh "
+                f"({directory}). Переустановите приложение.")
+    return ("not_installed",
+            f"Движок AI не установлен: не найден runtime/dsh ({directory}). "
+            f"Переустановите приложение.")
+
+
+def _find_dsh_bin(directory: Path) -> Path | None:
+    """Найти исполняемый файл настоящего рантайма DSH в ``runtime/dsh``.
+
+    Внутри каталога лежат ДВА exe: ``bin/dsh.exe`` — pip-лаунчер, вшивший
+    Python сборочной машины (у пользователя не работает), и Node SEA-рантайм
+    ``deepseek_harness_runtime/runtime/deepseek-harness-sdk-runtime-win-x64.exe``.
+    Берём только второй: сначала фиксированный путь, потом маску, потом общий
+    поиск; ``bin/dsh.exe`` и сайдкар ripgrep (``*-rg.exe``) исключаем всегда.
+    """
+    if not directory.is_dir():
+        return None
+
+    if sys.platform == "win32":
+        names = ("deepseek-harness-sdk-runtime-win-x64.exe",)
+    elif sys.platform == "darwin":
+        names = ("deepseek-harness-sdk-runtime-macos-arm64",
+                 "deepseek-harness-sdk-runtime-macos-x64")
+    else:
+        names = ("deepseek-harness-sdk-runtime-linux-x64",
+                 "deepseek-harness-sdk-runtime-linux-arm64")
+    for name in names:
+        fixed = directory / "deepseek_harness_runtime" / "runtime" / name
+        if fixed.is_file():
+            return fixed
+
+    def is_launcher_or_sidecar(path: Path) -> bool:
+        lower = path.name.lower()
+        if lower == "dsh.exe" or lower == "dsh":
+            return True
+        if path.parent.name.lower() == "bin":
+            return True
+        # Рядом с exe лежит ripgrep-сайдкар (...-rg[.exe]): маска его тоже
+        # ловит, поэтому отсекаем явно.
+        return (lower.endswith("-rg.exe") or lower.endswith("-rg")
+                or lower.endswith("-spawn-helper"))
+
+    pattern = ("deepseek-harness-sdk-runtime-*.exe"
+               if sys.platform == "win32"
+               else "deepseek-harness-sdk-runtime-*")
+    candidates = [p for p in directory.rglob(pattern)
+                  if p.is_file() and not is_launcher_or_sidecar(p)]
+    if candidates:
+        return sorted(candidates)[0]
+
+    # Запасной вариант: имя рантайма могло измениться. Любой exe, кроме
+    # лаунчера и сайдкаров; отсортированный порядок делает выбор стабильным.
+    candidates = [p for p in directory.rglob("*.exe")
+                  if p.is_file() and not is_launcher_or_sidecar(p)]
+    if candidates:
+        return sorted(candidates)[0]
+    return None

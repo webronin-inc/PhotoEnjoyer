@@ -157,6 +157,9 @@ AI_SETTINGS = {
     "ai_trial_tokens": "50000",
     "ai_rub_per_million": "150",
     "ai_max_tokens": "1200",
+    # Агентский режим (DSH) пишет длинные ответы и цепочки инструментов —
+    # для него отдельный, более высокий предел ответа.
+    "ai_agent_max_tokens": "8192",
     "ai_min_charge": "500",
     "ai_pay_details": "",
     "ai_system_prompt": AI_SYSTEM_PROMPT,
