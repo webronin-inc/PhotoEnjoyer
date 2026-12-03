@@ -118,27 +118,28 @@ jobs:
         run: python tools/sign_manifest.py manifest.json
 
       - name: Commit updated manifest
+        # Публикуем манифест через API содержимого GitHub, а не через git
+        # push: шаг идёт после сборки, дерево грязное (артефакты), а ветка
+        # могла уехать вперёд — rebase/push в таких условиях падал. API
+        # обновляет один файл атомарно и повторяется при конфликте sha.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Сборка перегенерировала installer/WHATS_NEW.txt и manifest.json —
-          # коммитим всё, иначе rebase/autostash спотыкается на грязном дереве.
-          git add -A
-          git diff --staged --quiet || git commit -m "Update manifest.json [skip ci]"
-          git status --short
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          content="$(base64 -w 0 manifest.json)"
           for attempt in 1 2 3; do
-            git fetch origin main
-            if git push origin HEAD:main; then
+            sha="$(gh api "repos/$repo/contents/manifest.json" --jq .sha)"
+            if gh api --method PUT "repos/$repo/contents/manifest.json" \
+                 -f message="Update manifest.json [skip ci]" \
+                 -f content="$content" \
+                 -f sha="$sha" \
+                 -f branch=main >/dev/null; then
+              echo "manifest.json опубликован (попытка $attempt)"
               exit 0
             fi
-            echo "push отклонён (попытка $attempt), подтягиваем main"
-            if ! git -c rebase.autoStash=true rebase origin/main; then
-              git rebase --abort || true
-              git reset --soft origin/main
-              git add -A
-              git diff --staged --quiet || git commit -m "Update manifest.json [skip ci]"
-            fi
+            echo "не удалось (попытка $attempt), обновляю sha"
             sleep 5
           done
-          echo "не удалось отправить manifest.json" >&2
+          echo "не удалось опубликовать manifest.json" >&2
           exit 1
