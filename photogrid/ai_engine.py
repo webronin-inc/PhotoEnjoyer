@@ -90,6 +90,8 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -721,6 +723,7 @@ class AgentEngine:
             patches = _profile_patches()
             _log_engine(
                 f"start: dsh_bin={dsh_bin} profile=sdk patches={list(patches)} "
+                f"base_url={self.base_url} "
                 f"workspace={self.workspace} home={self.home}", "start")
             try:
                 harness = harness_cls(
@@ -750,6 +753,7 @@ class AgentEngine:
                 if self._is_stopping():
                     self._close_harness(harness)
                     return False
+                self._probe_proxy()
                 sdk_session = None
                 if self._resume:
                     try:
@@ -1236,7 +1240,12 @@ class AgentEngine:
         reason = _as_dict(data.get("reason"))
         kind = reason.get("kind")
         if kind == "error":
-            run.error = _map_llm_failure(_as_dict(reason.get("error")))
+            failure = _as_dict(reason.get("error"))
+            try:
+                _log_engine("llm failure: " + json.dumps(failure, ensure_ascii=False)[:1200], "llm")
+            except Exception:           # noqa: BLE001 — журнал не должен ломать ход
+                pass
+            run.error = _map_llm_failure(failure)
         # aborted/interrupted при штатном stop() не считаем ошибкой;
         # max-tokens/completed завершают ход обычно.
 
@@ -1289,6 +1298,29 @@ class AgentEngine:
                 return
         except Exception:  # noqa: BLE001
             return
+
+    def _probe_proxy(self) -> None:
+        """Проверить наш прокси из клиента: GET {base}/models с токеном.
+
+        Это единственный способ отличить «запрос не дошёл до сервера»
+        от «сервер ответил ошибкой»: результат уходит в engine.log.
+        """
+        base = (self.base_url or "").rstrip("/")
+        if not base:
+            _log_engine("probe: base_url не задан", "probe")
+            return
+        url = base + "/models"
+        request = urllib.request.Request(url, method="GET")
+        request.add_header("Authorization", "Bearer " + (self.api_key or ""))
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        except Exception as exc:        # noqa: BLE001 — сеть, DNS, TLS
+            _log_engine(f"probe: {url} -> {type(exc).__name__}: {exc}", "probe")
+            return
+        _log_engine(f"probe: {url} -> {status}", "probe")
 
     def _report_error(self, code: str, message: str) -> None:
         with self._state_lock:
