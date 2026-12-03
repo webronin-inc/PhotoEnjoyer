@@ -1325,10 +1325,15 @@ def test_openai_proxy_upstream_error_is_502_and_not_charged(app, monkeypatch):
     assert _proxy_balance(app, tok) == before
     row = _proxy_usage_row(app, uid)
     assert (row["charged"], row["ok"], row["error"]) == (0, 0, "upstream_error")
-    # до первого байта стрима — тоже 502 в формате OpenAI
-    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(error))
-    streamed = call(app, "POST", "/v1/chat/completions", _proxy_body(stream=True), tok)
-    assert streamed.status == 502 and streamed.json["error"]["code"] == "upstream_error"
+    # стрим: заголовки уже 200, ошибка открытия приходит событием в потоке
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(
+        _http_error(ai.DEEPSEEK_URL, 500, b"upstream down")))
+    streamed = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert streamed["status"] == 200
+    chunks = list(streamed["iterator"])
+    payloads = [c for c in chunks if c.startswith(b"data: ")]
+    assert payloads[-1] == b"data: [DONE]\n\n"
+    assert json.loads(payloads[0][6:])["error"]["code"] == "upstream_error"
 
 
 def test_openai_proxy_stream_breaks_after_upstream_failure(app, monkeypatch):
@@ -1495,6 +1500,182 @@ def test_openai_proxy_stream_client_disconnect_keeps_billing(app, monkeypatch, c
     assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
     err = capsys.readouterr().err
     assert "status=client_disconnected" in err
+
+
+def test_openai_proxy_stream_headers_first_then_ping_while_upstream_opens(app, monkeypatch):
+    """Медленное открытие (25 с): 200 и заголовки сразу, пинг за 10–15 с, затем данные."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n',
+        b"\n",
+        b'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    upstream = _ProxyUpstream(lines=lines)
+    opened = threading.Event()
+
+    def slow_open(payload, key, stream, timeout=None):
+        assert stream is True and payload["stream"] is True
+        opened.set()
+        time.sleep(25)                     # DeepSeek «думает» перед заголовками
+        return upstream
+
+    monkeypatch.setattr(openai_proxy, "_open_upstream", slow_open)
+    before = _proxy_balance(app, tok)
+    started = time.monotonic()
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    returned = time.monotonic() - started
+    assert returned < 2.0, returned        # ответ не ждёт открытия upstream
+    assert res["status"] == 200
+    assert res["headers"]["Content-Type"] == "text/event-stream"
+    assert opened.wait(1.0)                # поток открытия уже запущен
+    iterator = res["iterator"]
+    first = next(iterator)
+    ping_at = time.monotonic() - started
+    assert first == b": ping\n\n"          # клиент не видит тишину
+    assert 9 <= ping_at <= 15, ping_at     # keepalive раньше 10–15 секунд
+    chunks = [first] + list(iterator)
+    assert [c for c in chunks if c != b": ping\n\n"] == lines
+    assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["ok"]) == (40, 10, 1)
+
+
+def test_openai_proxy_stream_open_http_error_is_sse_and_logged(app, monkeypatch, capsys):
+    """500 при открытии: статус 200, событие error и [DONE], попытка в ai_usage."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    before = _proxy_balance(app, tok)
+    attempts = []
+
+    def failing_open(payload, key, stream, timeout=None):
+        attempts.append(timeout)
+        raise _http_error(ai.DEEPSEEK_URL, 500, b"upstream down")
+
+    monkeypatch.setattr(openai_proxy, "_open_upstream", failing_open)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200
+    assert res["headers"]["Content-Type"] == "text/event-stream"
+    chunks = list(res["iterator"])
+    assert chunks[-1] == b"data: [DONE]\n\n"
+    events = [json.loads(c[6:]) for c in chunks
+              if c.startswith(b"data: ") and c != b"data: [DONE]\n\n"]
+    assert len(events) == 1
+    err = events[0]["error"]
+    assert err["type"] == "upstream_error" and err["code"] == "upstream_error"
+    assert "500" in err["message"]
+    assert len(attempts) == 2                  # один быстрый повтор
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["charged"],
+            row["ok"], row["error"]) == (0, 0, 0, 0, "upstream_error")
+    assert _proxy_balance(app, tok) == before
+    con = db.connect(app.db_path)
+    try:
+        count = con.execute("SELECT COUNT(*) FROM ai_usage WHERE user_id=?",
+                            (uid,)).fetchone()[0]
+    finally:
+        con.close()
+    assert count == 1                          # строка ровно одна, без двойного учёта
+    log = capsys.readouterr().err
+    assert "[ai-proxy] upstream http error" in log
+    assert "status=500" in log
+
+
+def test_openai_proxy_stream_open_network_error_is_sse_and_logged(app, monkeypatch, capsys):
+    """Сетевая ошибка/таймаут открытия: в потоке текст про недоступность и [DONE]."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    before = _proxy_balance(app, tok)
+    attempts = []
+
+    def offline_open(payload, key, stream, timeout=None):
+        attempts.append(timeout)
+        raise urllib.error.URLError(socket.timeout("timed out"))
+
+    monkeypatch.setattr(openai_proxy, "_open_upstream", offline_open)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200
+    chunks = list(res["iterator"])
+    assert chunks[-1] == b"data: [DONE]\n\n"
+    events = [json.loads(c[6:]) for c in chunks
+              if c.startswith(b"data: ") and c != b"data: [DONE]\n\n"]
+    assert len(events) == 1
+    err = events[0]["error"]
+    assert err["type"] == "upstream_error" and err["code"] == "upstream_error"
+    assert "недоступен" in err["message"].lower()
+    assert len(attempts) == 2
+    row = _proxy_usage_row(app, uid)
+    assert (row["charged"], row["ok"], row["error"]) == (0, 0, "upstream_error")
+    assert _proxy_balance(app, tok) == before
+    log = capsys.readouterr().err
+    assert "[ai-proxy] upstream network error" in log
+
+
+def test_openai_proxy_stream_open_timeout_is_60_seconds(app, monkeypatch):
+    """Открытие стрима ограничено отдельным OPEN_TIMEOUT, а не TIMEOUT чтения."""
+    assert openai_proxy.OPEN_TIMEOUT == 60
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [b"data: [DONE]\n", b"\n"]
+    transport = _ProxyTransport(_ProxyUpstream(lines=lines))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert list(res["iterator"]) == lines
+    sent_timeout = transport.calls[0]["timeout"]
+    assert 58 <= sent_timeout <= 60, sent_timeout
+
+
+def test_openai_proxy_stream_restores_read_timeout_after_open(app, monkeypatch):
+    """После заголовков чтение идёт с TIMEOUT (300), а не с OPEN_TIMEOUT (60)."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [b"data: [DONE]\n", b"\n"]
+
+    class _Sock:
+        def __init__(self):
+            self.timeout = None
+
+        def settimeout(self, value):
+            self.timeout = value
+
+    sock = _Sock()
+    upstream = _ProxyUpstream(lines=lines)
+    upstream.fp = type("_Fp", (), {
+        "raw": type("_Raw", (), {"_sock": sock})()})()
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        _ProxyTransport(upstream))
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert list(res["iterator"]) == lines
+    assert sock.timeout == openai_proxy.TIMEOUT
+
+
+def test_openai_proxy_stream_open_deadline_reports_error(app, monkeypatch):
+    """Дедлайн открытия: генератор сам шлёт ошибку и закрывает запоздавший ответ."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    monkeypatch.setattr(openai_proxy, "OPEN_TIMEOUT", 0.2)
+    monkeypatch.setattr(openai_proxy, "PING_INTERVAL", 0.05)
+    upstream = _ProxyUpstream(lines=[b"data: [DONE]\n", b"\n"])
+
+    def hanging_open(payload, key, stream, timeout=None):
+        time.sleep(0.5)                    # дольше дедлайна открытия
+        return upstream
+
+    monkeypatch.setattr(openai_proxy, "_open_upstream", hanging_open)
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    chunks = list(res["iterator"])
+    assert b": ping\n\n" in chunks          # тишина закрывалась пингами
+    assert chunks[-1] == b"data: [DONE]\n\n"
+    events = [json.loads(c[6:]) for c in chunks
+              if c.startswith(b"data: ") and c != b"data: [DONE]\n\n"]
+    assert len(events) == 1
+    assert "недоступен" in events[0]["error"]["message"].lower()
+    # поток открытия получил ответ уже после дедлайна и обязан его закрыть
+    deadline = time.monotonic() + 2
+    while not upstream.closed and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert upstream.closed
+    row = _proxy_usage_row(app, uid)
+    assert (row["charged"], row["ok"], row["error"]) == (0, 0, "upstream_error")
+    assert _proxy_balance(app, tok) == before
 
 
 def _thinking_payload():

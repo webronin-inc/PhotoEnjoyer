@@ -11,6 +11,10 @@ PhotoEnjoyer (``Authorization: Bearer ...``), а этот модуль пров�
 ``App``, запрос и соединение SQLite. Ошибки поднимаются как ``OpenAiError`` —
 приложение превращает их в тело ошибки в формате OpenAI (DSH его понимает).
 
+Стрим не ждёт DeepSeek: HTTP-статус и заголовки SSE отдаются сразу, соединение
+с DeepSeek открывается в фоновом потоке, а клиент до этого получает keepalive
+``: ping``. Ошибка открытия приходит отдельным SSE-событием (статус уже 200).
+
 Учёт: списание ``input + 4 × output`` и строка в ``ai_usage`` — после ответа.
 При стриме ``usage`` берётся из последнего чанка, где он есть; если провайдер
 его не прислал — оценка по длине текста (символы / 4) с пометкой
@@ -34,6 +38,11 @@ UPSTREAM_URL = ai.DEEPSEEK_URL
 _LOG_PATH = None
 # Агентский шаг бывает долгим (рассуждения + инструменты) — таймаут с запасом.
 TIMEOUT = 300
+# Отдельный предел на ОТКРЫТИЕ upstream при стриме: клиент уже получил 200 и
+# пинги, но если DeepSeek не отдал заголовки за минуту, это уже недоступность,
+# а не «думает». После заголовков чтение снова идёт с TIMEOUT (см.
+# _restore_read_timeout), поэтому долгие паузы между чанками не рвут поток.
+OPEN_TIMEOUT = 60
 RATE_LIMIT = ai.AGENT_RATE_LIMIT       # 30 запросов в минуту на пользователя
 RATE_WINDOW = ai.RATE_WINDOW
 
@@ -242,14 +251,37 @@ def _apply_thinking(body, settings, agent):
 
 
 # ------------------------------------------------------------------ upstream
-def _open_upstream(payload, key, stream):
-    """Открывает запрос к DeepSeek; ошибки соединения обрабатывает вызывающий."""
+def _open_upstream(payload, key, stream, timeout=TIMEOUT):
+    """Открывает запрос к DeepSeek; ошибки соединения обрабатывает вызывающий.
+
+    ``timeout`` ограничивает ожидание заголовков ответа. Не-стриминговый путь
+    оставляет прежний TIMEOUT, а стрим передаёт остаток OPEN_TIMEOUT, чтобы не
+    держать клиента без ответа, если DeepSeek молчит.
+    """
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(UPSTREAM_URL, data=raw, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("Accept", "text/event-stream" if stream else "application/json")
     request.add_header("Authorization", "Bearer " + key)
-    return open_request(request, TIMEOUT, ai.proxy_url())
+    return open_request(request, timeout, ai.proxy_url())
+
+
+def _restore_read_timeout(resp):
+    """Возвращает сокету upstream таймаут чтения после получения заголовков.
+
+    ``urlopen(timeout=...)`` задаёт один таймаут и на ожидание заголовков, и на
+    последующие чтения. Короткий OPEN_TIMEOUT нужен только на открытие, а
+    чтение чанков должно идти с прежним TIMEOUT: иначе долгая пауза между
+    токенами оборвала бы живой стрим. Атрибуты HTTPResponse приватные, поэтому
+    все обращения защищены — подставные ответы в тестах их просто не имеют.
+    """
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        return
+    try:
+        sock.settimeout(TIMEOUT)
+    except Exception:                   # noqa: BLE001 — это лишь оптимизация чтения
+        pass
 
 
 def _upstream_error(status=None, detail=""):
@@ -269,6 +301,22 @@ def _log_failed(con, user_id, model):
         ai.bill(con, user_id, model, 0, 0, ok=0, error="upstream_error")
         con.commit()
     except Exception:                   # noqa: BLE001 — журнал не должен ломать ответ
+        pass
+
+
+def _log_failed_db(db_path, user_id, model):
+    """То же для стрима: соединение запроса уже закрыто, открываем своё.
+
+    Стрим отдаёт заголовки сразу, поэтому ошибка открытия upstream приходит
+    в генератор уже после того, как приложение закрыло соединение с базой.
+    """
+    try:
+        con = db.connect(db_path)
+        try:
+            _log_failed(con, user_id, model)
+        finally:
+            con.close()
+    except Exception:                   # noqa: BLE001 — журнал не должен рвать поток
         pass
 
 
@@ -350,6 +398,101 @@ def _read_stream(resp, q):
         except Exception:               # noqa: BLE001 — закрытие не должно ронять поток
             pass
         q.put(_StreamEnd(error, exc))
+
+
+class _OpenState:
+    """Флаг «генератор уже закрылся» для потока фонового открытия upstream.
+
+    Генератор может уйти раньше, чем поток открытия получит ответ (обрыв
+    клиента или таймаут открытия). Тогда поток обязан сам закрыть запоздавший
+    ответ, иначе соединение с DeepSeek останется висеть.
+    """
+
+    __slots__ = ("_lock", "_abandoned")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._abandoned = False
+
+    def abandon(self):
+        with self._lock:
+            self._abandoned = True
+
+    def is_abandoned(self):
+        with self._lock:
+            return self._abandoned
+
+
+def _close_quietly(resp):
+    """Закрывает ответ upstream, не давая ошибке закрытия всплыть наружу."""
+    try:
+        resp.close()
+    except Exception:                   # noqa: BLE001
+        pass
+
+
+def _sse_error(message):
+    """SSE-событие ошибки в формате OpenAI, который понимает DSH."""
+    payload = {"error": {"message": message, "type": "upstream_error",
+                         "code": "upstream_error"}}
+    return (b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            + b"\n\n")
+
+
+def _open_upstream_stream(payload, key, q, state, user_id):
+    """Открывает upstream в фоне и кладёт результат в очередь генератора.
+
+    Генератор не должен ждать DeepSeek: пока этот поток соединяется, клиент
+    уже получил 200, заголовки SSE и пинги. В очередь попадает ровно один
+    управляющий элемент: ``("resp", response)`` при успехе либо
+    ``("error", status, detail)`` при ошибке (HTTP, сеть, таймаут).
+
+    Повтор один, как в не-стриминговом пути, но общий дедлайн — OPEN_TIMEOUT:
+    остаток времени передаётся в ``urlopen`` каждой попытки, поэтому двух
+    попыток по 60 секунд не будет.
+    """
+    status = None
+    detail = ""
+    try:
+        deadline = time.monotonic() + OPEN_TIMEOUT
+        for attempt in (1, 2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                resp = _open_upstream(payload, key, True,
+                                      timeout=max(0.5, remaining))
+            except urllib.error.HTTPError as e:
+                status = e.code
+                detail = (ai.error_text(e) or "").strip().replace("\n", " ")
+                _log_stream(f"upstream http error user={user_id} "
+                            f"status={e.code} attempt={attempt} "
+                            f"body={detail[:200]!r}")
+                if e.code < 500 or attempt == 2:
+                    break
+                continue
+            except (urllib.error.URLError, http.client.HTTPException,
+                    socket.timeout, TimeoutError, OSError) as e:
+                status = None
+                detail = type(e).__name__
+                _log_stream(f"upstream network error user={user_id} "
+                            f"attempt={attempt} error={detail}")
+                if attempt == 2:
+                    break
+                continue
+            if state.is_abandoned():
+                _close_quietly(resp)
+                return
+            _restore_read_timeout(resp)
+            q.put(("resp", resp))
+            return
+    except Exception as e:              # noqa: BLE001 — поток не должен умереть молча
+        status = None
+        detail = type(e).__name__
+        _log_stream(f"upstream network error user={user_id} "
+                    f"attempt=? error={detail}")
+    if not state.is_abandoned():
+        q.put(("error", status, detail))
 
 
 def _log_stream(message):
@@ -464,12 +607,19 @@ def _finalize_stream(db_path, user_id, model, body, usage, parts, error):
     return tokens_in, tokens_out, charged, estimated
 
 
-def _stream(resp, body, model, user_id, db_path):
-    """Генератор тела SSE: отдаёт строки по мере прихода и ведёт учёт.
+def _stream(q, state, body, model, user_id, db_path):
+    """Генератор тела SSE: сразу заголовки и пинги, затем данные upstream.
 
-    Строки upstream читает отдельный поток и складывает в очередь, а генератор
-    ждёт их не дольше ``PING_INTERVAL``: на тишине уходит keepalive
-    ``: ping``. ``usage`` — последний чанк, где он есть (при include_usage
+    Открытие upstream идёт в отдельном потоке (``_open_upstream_stream``),
+    поэтому генератор не ждёт DeepSeek: пока соединение устанавливается,
+    каждые ``PING_INTERVAL`` секунд клиент получает ``: ping``. Если открыть
+    не удалось (HTTP-ошибка, сеть, таймаут ``OPEN_TIMEOUT``), в поток уходит
+    SSE-событие ошибки и ``[DONE]``, а неудачная попытка пишется в ``ai_usage``
+    через ``_log_failed``: HTTP-статус к этому моменту уже 200, и это нормально
+    для стрима.
+
+    После открытия строки upstream читает ``_read_stream`` и складывает в ту же
+    очередь. ``usage`` — последний чанк, где он есть (при include_usage
     провайдер шлёт его в финальном чанке с пустым choices). При обрыве клиента
     WSGI-сервер вызывает close() → GeneratorExit → upstream закрывается в
     finally, а уже полученный usage всё равно списывается.
@@ -479,20 +629,50 @@ def _stream(resp, body, model, user_id, db_path):
     error = ""
     exc_type = ""
     done = False
+    open_failed = False
+    resp = None
     started = time.monotonic()
-    q = queue.Queue()
-    reader = threading.Thread(target=_read_stream, args=(resp, q),
-                              name="ai-proxy-reader", daemon=True)
-    reader.start()
+    open_deadline = started + OPEN_TIMEOUT
     _log_stream(f"stream start user={user_id} model={_log_value(model)}")
     try:
         while True:
             try:
                 item = q.get(timeout=PING_INTERVAL)
             except queue.Empty:
-                # upstream молчит — держим соединение живым
+                if resp is None and time.monotonic() >= open_deadline:
+                    # DeepSeek не отдал заголовки за OPEN_TIMEOUT: не молчим,
+                    # а сообщаем клиенту ошибку прямо в потоке.
+                    state.abandon()
+                    open_failed = True
+                    error = "upstream_error"
+                    exc_type = "open_timeout"
+                    _log_stream(f"upstream open timeout user={user_id} "
+                                f"after {OPEN_TIMEOUT:g}s")
+                    _log_failed_db(db_path, user_id, model)
+                    yield _sse_error(_upstream_error().message)
+                    yield b"data: [DONE]\n\n"
+                    done = True
+                    break
+                # upstream ещё открывается или молчит — держим соединение живым
                 yield PING
                 continue
+            if isinstance(item, tuple) and item:
+                if item[0] == "resp":
+                    # upstream открыт — дальше строки читает отдельный поток
+                    resp = item[1]
+                    threading.Thread(target=_read_stream, args=(resp, q),
+                                     name="ai-proxy-reader", daemon=True).start()
+                    continue
+                # ("error", status, detail) — открыть upstream не удалось
+                open_failed = True
+                error = "upstream_error"
+                exc_type = "upstream_error"
+                status, detail = item[1], item[2]
+                _log_failed_db(db_path, user_id, model)
+                yield _sse_error(_upstream_error(status, detail).message)
+                yield b"data: [DONE]\n\n"
+                done = True
+                break
             if isinstance(item, _StreamEnd):
                 error = error or item.error
                 exc_type = exc_type or item.exc
@@ -529,12 +709,26 @@ def _stream(resp, body, model, user_id, db_path):
         error = error or "upstream_error"
         exc_type = exc_type or type(e).__name__
     finally:
-        try:
-            resp.close()
-        except Exception:               # noqa: BLE001
-            pass
-        tokens_in, tokens_out, charged, estimated = _finalize_stream(
-            db_path, user_id, model, body, usage, parts, error)
+        if resp is None:
+            # поток открытия мог ещё не закончиться — пусть закроет ответ сам,
+            # а запоздавший ответ, уже лежащий в очереди, закроем здесь
+            state.abandon()
+            while True:
+                try:
+                    late = q.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(late, tuple) and late and late[0] == "resp":
+                    _close_quietly(late[1])
+        else:
+            _close_quietly(resp)
+        if open_failed:
+            # неудачную попытку уже записал _log_failed — повторно не списываем
+            tokens_in = tokens_out = charged = 0
+            estimated = False
+        else:
+            tokens_in, tokens_out, charged, estimated = _finalize_stream(
+                db_path, user_id, model, body, usage, parts, error)
         if error == "client_disconnected":
             status = "client_disconnected"
         elif error:
@@ -584,6 +778,18 @@ def chat_completions(app, req, con):
                 f"stream={int(bool(body.get('stream')))} agent={int(agent)} "
                 f"bytes={raw_bytes} tools={tools}")
 
+    if stream:
+        # Стрим не ждёт DeepSeek: upstream открывается в фоновом потоке, а
+        # клиент сразу получает 200, заголовки SSE и следующие за ними пинги.
+        # Ошибки открытия приходят событием уже в потоке (см. _stream).
+        q = queue.Queue()
+        state = _OpenState()
+        threading.Thread(target=_open_upstream_stream,
+                         args=(body, key, q, state, user["id"]),
+                         name="ai-proxy-opener", daemon=True).start()
+        return 200, StreamResponse(
+            _stream(q, state, body, model, user["id"], app.db_path)), {}
+
     resp = None
     last_status = None
     last_detail = ""
@@ -608,10 +814,6 @@ def chat_completions(app, req, con):
             if attempt == 2:
                 _log_failed(con, user["id"], model)
                 raise _upstream_error()
-
-    if stream:
-        # Ошибки открытия уже обработаны: дальше поток отдаём лениво.
-        return 200, StreamResponse(_stream(resp, body, model, user["id"], app.db_path)), {}
 
     # ---- не-стриминг: ответ как есть, учёт до возврата клиенту ----
     try:
