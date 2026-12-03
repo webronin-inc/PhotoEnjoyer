@@ -3,6 +3,7 @@ import io
 import json
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import zipfile
@@ -1202,7 +1203,9 @@ def test_openai_proxy_stream_is_incremental_and_bills_usage(app, monkeypatch):
 
     first = next(iterator)                             # первая строка уже пришла
     assert first == lines[0]
-    assert upstream.reads == 1                         # upstream прочитан на строку
+    # upstream читает отдельный поток и может убежать вперёд (очередь); клиенту
+    # строки всё равно отдаются по одной — это и проверяем ниже.
+    assert upstream.reads >= 1
     chunks = [first] + list(iterator)
     assert chunks == lines                             # SSE-строки как есть
 
@@ -1357,6 +1360,177 @@ def test_openai_proxy_stream_breaks_after_upstream_failure(app, monkeypatch):
     assert _proxy_balance(app, tok) == before          # usage не пришёл — 0
     row = _proxy_usage_row(app, uid)
     assert row["ok"] == 0 and "upstream_error" in row["error"]
+
+
+class _SlowProxyUpstream(_ProxyUpstream):
+    """Эмулятор «задумчивого» DeepSeek: первая строка приходит с задержкой."""
+
+    def __init__(self, lines, delay):
+        super().__init__(lines=lines)
+        self.delay = delay
+        self.release = threading.Event()
+
+    def readline(self):
+        if self.delay and self.reads == 0:
+            # ждём «раздумья» модели, но не дольше: close() разбудит сразу
+            self.release.wait(self.delay)
+        return super().readline()
+
+    def close(self):
+        self.closed = True
+        self.release.set()
+
+
+def test_openai_proxy_stream_keepalive_when_upstream_is_slow(app, monkeypatch):
+    """Пока DeepSeek молчит 25 с, клиент раз в ~10 с получает ``: ping``."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    first = b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n'
+    upstream = _SlowProxyUpstream([first, b"\n", b"data: [DONE]\n", b"\n"], delay=25)
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda request, timeout, proxy="": upstream)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert res["status"] == 200
+    iterator = res["iterator"]
+    started = time.monotonic()
+    chunk = next(iterator)
+    elapsed = time.monotonic() - started
+    assert chunk == b": ping\n\n"                       # keepalive, а не данные
+    assert 9 <= elapsed <= 15, elapsed                  # пинг раньше 10-15 секунд
+    iterator.close()                                    # клиент ушёл
+    assert upstream.closed                              # upstream закрыт
+
+
+def test_openai_proxy_stream_pings_do_not_break_data_flow(app, monkeypatch):
+    """После пингов приходят настоящие чанки и терминатор, usage учитывается."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    monkeypatch.setattr(openai_proxy, "PING_INTERVAL", 0.05)
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n',
+        b"\n",
+        b'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        _ProxyTransport(_SlowProxyUpstream(lines, delay=0.12)))
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    chunks = list(res["iterator"])
+    pings = [c for c in chunks if c == b": ping\n\n"]
+    assert pings and chunks[0] == b": ping\n\n"         # тишина закрыта пингом
+    assert [c for c in chunks if c != b": ping\n\n"] == lines
+    assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
+
+
+def test_openai_proxy_stream_adds_done_when_upstream_ends_without_it(app, monkeypatch):
+    """Upstream закрылся без [DONE] — прокси сам присылает терминатор."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n',
+        b"\n",
+        b'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n',
+        b"\n",
+    ]
+    upstream = _ProxyUpstream(lines=lines)
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(upstream))
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    chunks = list(res["iterator"])
+    assert chunks == lines + [b"data: [DONE]\n\n"]      # терминатор добавлен
+    assert upstream.closed
+    # учёт от терминатора не зависит: usage из последнего чанка, как раньше
+    assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["ok"], row["error"]) == (40, 10, 1, "")
+
+
+def test_openai_proxy_stream_logs_start_and_done(app, monkeypatch, capsys):
+    """Диагностика: start с пользователем и моделью, done с usage/статусом."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n',
+        b"\n",
+        b'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        _ProxyTransport(_ProxyUpstream(lines=lines)))
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    assert list(res["iterator"]) == lines
+    err = capsys.readouterr().err
+    assert f"[ai-proxy] stream start user={uid} model=deepseek-flash" in err
+    done = [ln for ln in err.splitlines() if ln.startswith("[ai-proxy] stream done")]
+    assert len(done) == 1
+    line = done[0]
+    assert f"user={uid}" in line and "in=40" in line and "out=10" in line
+    assert "charged=80" in line and "status=ok" in line and "dur=" in line
+    assert "sk-server-secret" not in err                 # ключ в лог не попадает
+
+
+def test_openai_proxy_stream_client_disconnect_keeps_billing(app, monkeypatch, capsys):
+    """Клиент оборвал поток после usage: списание и строка журнала сохраняются."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = [
+        b'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n',
+        b"\n",
+        b'data: {"choices":[{"delta":{"content":"\\u043f\\u0440"}}]}\n',
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    upstream = _ProxyUpstream(lines=lines)
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(upstream))
+    before = _proxy_balance(app, tok)
+    res = _proxy_call_raw(app, _proxy_body(stream=True), tok)
+    iterator = res["iterator"]
+    assert next(iterator) == lines[0]                    # usage уже получен
+    iterator.close()                                     # обрыв клиента
+    assert upstream.closed
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["ok"]) == (40, 10, 0)
+    assert "client_disconnected" in row["error"]
+    assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
+    err = capsys.readouterr().err
+    assert "status=client_disconnected" in err
+
+
+def _thinking_payload():
+    return {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+
+def test_openai_proxy_agent_thinking_is_disabled_by_default(app, monkeypatch):
+    """Агентский запрос: thinking клиента перезаписывается на disabled."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    transport = _ProxyTransport(_ProxyUpstream(_thinking_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    tools = [{"type": "function", "function": {"name": "noop", "parameters": {}}}]
+    body = _proxy_body(tools=tools, thinking={"type": "enabled"})
+    assert call(app, "POST", "/v1/chat/completions", body, tok).status == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
+    # настройка видна в админке и по умолчанию выключена
+    st = call(app, "GET", "/api/v1/admin/ai/settings", token=adm).json["settings"]
+    assert st["ai_agent_thinking"] == "0"
+    # обычный чат поле клиента не трогает
+    plain = _proxy_body(thinking={"type": "enabled"})
+    assert call(app, "POST", "/v1/chat/completions", plain, tok).status == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
+
+
+def test_openai_proxy_agent_thinking_respects_admin_setting(app, monkeypatch):
+    """ai_agent_thinking=1 — thinking клиента уходит в upstream как есть."""
+    adm, tok, uid = _proxy_user(app, monkeypatch, ai_agent_thinking="1")
+    transport = _ProxyTransport(_ProxyUpstream(_thinking_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    tools = [{"type": "function", "function": {"name": "noop", "parameters": {}}}]
+    body = _proxy_body(tools=tools, thinking={"type": "enabled"})
+    assert call(app, "POST", "/v1/chat/completions", body, tok).status == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
+    st = call(app, "GET", "/api/v1/admin/ai/settings", token=adm).json["settings"]
+    assert st["ai_agent_thinking"] == "1"
 
 
 def test_openai_proxy_agent_limits_and_rate_limit(app, monkeypatch):

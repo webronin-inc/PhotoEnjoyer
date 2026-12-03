@@ -73,6 +73,14 @@ AGENT_MAX_TOKENS = 8192
 # не прислал ни on_done, ни on_error, окно само снимает «Думает…» и
 # разблокирует ввод. Берём с запасом, чтобы не перебить штатный таймаут.
 AGENT_UI_WATCHDOG_MS = 200_000
+# Индикатор хода: секунды рядом с «Думает…» обновляются раз в секунду, а после
+# 90 с тишины в строке появляется подсказка — похоже, завис сервер/прокси.
+AGENT_TICK_MS = 1000
+AGENT_SLOW_SECONDS = 90.0
+AGENT_SLOW_HINT = "(долго — возможно, сервер не отвечает)"
+# Статус, пока движок после падения рантайма поднимает новый процесс.
+AGENT_RETRY_TEXT = "Перезапускаю движок…"
+AGENT_RETRY_LINE = "Рантайм перезапущен, повторяю запрос…"
 AGENT_HOME_FOLDER = "dsh"
 DEFAULT_WORKSPACE = ("Documents", "Eco Buro System")
 
@@ -1140,6 +1148,11 @@ class AiChatPanel(tk.Frame):
         self._agent_q = queue.Queue()
         self._agent_job = None
         self._agent_ui_job = None
+        # Фаза статуса и часы хода: «Думает… 0:37», «Перезапускаю движок…».
+        self._agent_phase = "idle"
+        self._agent_started_at = None
+        self._agent_last_event = None
+        self._agent_tick_job = None
         self._agent_stop_thread = None
         self._engine = None
         self._engine_ready = False
@@ -2231,7 +2244,9 @@ class AiChatPanel(tk.Frame):
         self._agent_cancelled = False
         self._hide_retry()
         self._agent_set_busy(True)
-        self._agent_set_status("Думает…", icons.NEON["cyan"])
+        # Новый ход — новые часы: секунды всегда считаются от отправки.
+        self._agent_started_at = None
+        self._agent_begin_phase("thinking", reset=True)
         create = self._engine is None or not self._engine_ready
         threading.Thread(target=self._agent_worker, args=(prompt, create),
                          daemon=True, name="ai-agent").start()
@@ -2285,6 +2300,11 @@ class AiChatPanel(tk.Frame):
         if self._agent_busy:
             self._arm_agent_watchdog()
         else:
+            # Ход завершён: часы и отметка последнего события больше не нужны.
+            self._agent_phase = "idle"
+            self._agent_started_at = None
+            self._agent_last_event = None
+            self._cancel_agent_tick()
             self._disarm_agent_watchdog()
         self._update_send_state()
 
@@ -2361,6 +2381,71 @@ class AiChatPanel(tk.Frame):
         except tk.TclError:
             pass
 
+    # ------------------------------------------- индикатор хода (секунды)
+    def _agent_begin_phase(self, phase, reset=False):
+        """Переключить фазу статуса агента и запустить часы хода.
+
+        Фазы: ``thinking`` — «Думает… 0:37», ``retrying`` — «Перезапускаю
+        движок…», ``approval`` — ждём человека, ``idle`` — ход завершён.
+        ``reset=True`` начинает счёт заново (новый ход); авто-повтор счёт не
+        сбрасывает, чтобы пользователь видел полное время ожидания.
+        """
+        now = time.monotonic()
+        self._agent_phase = phase
+        if reset or self._agent_started_at is None:
+            self._agent_started_at = now
+        self._agent_last_event = now
+        self._agent_status_render()
+        self._arm_agent_tick()
+
+    def _agent_status_render(self):
+        """Собрать текст статуса: секунды, повтор и подсказка о тишине."""
+        if self._agent_phase not in ("thinking", "retrying"):
+            return
+        if self._agent_phase == "retrying":
+            text = AGENT_RETRY_TEXT
+            color = self.p["warning"]
+        else:
+            started = self._agent_started_at or time.monotonic()
+            elapsed = max(0, int(time.monotonic() - started))
+            text = f"Думает… {elapsed // 60}:{elapsed % 60:02d}"
+            color = icons.NEON["cyan"]
+        last = self._agent_last_event
+        if last is not None and time.monotonic() - last >= AGENT_SLOW_SECONDS:
+            # 90 секунд без единого события — вероятно, сервер/прокси завис.
+            text += " " + AGENT_SLOW_HINT
+        self._agent_set_status(text, color)
+
+    def _arm_agent_tick(self):
+        """Завести обновление статуса раз в секунду (идемпотентно)."""
+        self._cancel_agent_tick()
+        if self._closed or not self._agent_busy:
+            return
+        if self._agent_phase not in ("thinking", "retrying"):
+            return
+        try:
+            self._agent_tick_job = self.after(AGENT_TICK_MS, self._agent_tick)
+        except tk.TclError:
+            self._agent_tick_job = None
+
+    def _cancel_agent_tick(self):
+        job, self._agent_tick_job = self._agent_tick_job, None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+
+    def _agent_tick(self):
+        """Раз в секунду обновить «Думает… 0:37» и проверить тишину."""
+        self._agent_tick_job = None
+        if self._closed or not self._agent_busy:
+            return
+        if self._agent_phase not in ("thinking", "retrying"):
+            return
+        self._agent_status_render()
+        self._arm_agent_tick()
+
     def _hide_retry(self):
         try:
             self.btn_retry.pack_forget()
@@ -2417,6 +2502,8 @@ class AiChatPanel(tk.Frame):
     def _agent_on_event(self, event):
         if not isinstance(event, dict):
             return
+        # Любое событие движка продлевает жизнь подсказке о «долгом» молчании.
+        self._agent_last_event = time.monotonic()
         kind = str(event.get("type") or event.get("kind") or "")
         if kind == "text":
             chunk = event.get("text")
@@ -2429,8 +2516,19 @@ class AiChatPanel(tk.Frame):
         elif kind == "status":
             state = str(event.get("state") or "")
             if state == "thinking" and self._agent_busy:
-                self._agent_set_status("Думает…", icons.NEON["cyan"])
+                self._agent_begin_phase("thinking")
+            elif state == "retrying" and self._agent_busy:
+                # Движок перезапускает рантайм и повторит тот же prompt.
+                # Даём повторной попытке полное окно страховки UI.
+                self._arm_agent_watchdog()
+                self._agent_begin_phase("retrying")
+                self._add_bubble("assistant", AGENT_RETRY_LINE, who="Агент")
+                self._schedule_feed_scroll()
             elif state == "idle" and self._agent_busy:
+                # Ход закончился: гасим часы, чтобы тик не вернул «Думает…»
+                # поверх «Готово» (on_done следом снимет блокировку).
+                self._agent_phase = "done"
+                self._cancel_agent_tick()
                 self._agent_set_status("Готово", self.p["success"])
 
     def _agent_on_tool(self, event):
@@ -2449,8 +2547,8 @@ class AiChatPanel(tk.Frame):
             self._agent_text_widget = None     # текст после инструмента — новый пузырь
             card = _ToolCard(self, name, args, phase="start")
             self._tool_cards.append(card)
-        if self._agent_busy:
-            self._agent_set_status("Думает…", icons.NEON["cyan"])
+        if self._agent_busy and self._agent_phase == "thinking":
+            self._agent_status_render()
         self._schedule_feed_scroll()
 
     def _find_running_card(self, name):
@@ -2640,6 +2738,7 @@ class AiChatPanel(tk.Frame):
             self._approval_dialog = None
             self._resolve_approval(item, "reject", request.get("tool", "tool"))
             return
+        self._agent_begin_phase("approval")
         self._agent_set_status("Ждёт подтверждения", self.p["warning"])
 
     def _finish_approval(self, item, answer, tool):
@@ -2668,7 +2767,9 @@ class AiChatPanel(tk.Frame):
                 "once": "Разрешено: ",
                 "reject": "Запрещено: "}.get(answer, "Запрещено: ")
         self._add_bubble("assistant", line + str(tool), who="Агент")
-        self._agent_set_status("Думает…", icons.NEON["cyan"])
+        if self._agent_busy and self._agent_phase != "retrying":
+            # Человек ответил — снова «Думает…», счётчик продолжает идти.
+            self._agent_begin_phase("thinking")
         self._schedule_feed_scroll()
 
     def _show_next_approval(self):
@@ -3215,7 +3316,7 @@ class AiChatPanel(tk.Frame):
             return
         self._closed = True
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
-                     "_agent_job", "_agent_ui_job"):
+                     "_agent_job", "_agent_ui_job", "_agent_tick_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:

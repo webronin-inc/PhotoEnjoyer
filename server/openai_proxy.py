@@ -19,7 +19,11 @@ PhotoEnjoyer (``Authorization: Bearer ...``), а этот модуль пров�
 import http.client
 import json
 import os
+import queue
 import socket
+import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -47,6 +51,12 @@ STREAM_HEADERS = [
     ("X-Accel-Buffering", "no"),
     ("X-Content-Type-Options", "nosniff"),
 ]
+
+# Пока upstream «думает», клиент не должен видеть тишину: хостинг (uWSGI) и
+# сам DSH считают простаивающее соединение оборванным. Каждые PING_INTERVAL
+# секунд отправляем комментарий SSE — он валиден и клиентами игнорируется.
+PING_INTERVAL = 10
+PING = b": ping\n\n"
 
 
 class OpenAiError(Exception):
@@ -218,6 +228,17 @@ def _apply_limits(body, settings, agent):
             body["stream_options"] = {**options, "include_usage": True}
 
 
+def _apply_thinking(body, settings, agent):
+    """Агенту по умолчанию выключаем reasoning — иначе первый токен идёт вечность.
+
+    DSH включает ``thinking`` по умолчанию, и DeepSeek может «думать» десятки
+    секунд, пока прокси и клиент считают соединение простаивающим. Значение
+    ``ai_agent_thinking=1`` возвращает поведение клиента: поле не трогаем.
+    """
+    if agent and str(settings.get("ai_agent_thinking", "0")) != "1":
+        body["thinking"] = {"type": "disabled"}
+
+
 # ------------------------------------------------------------------ upstream
 def _open_upstream(payload, key, stream):
     """Открывает запрос к DeepSeek; ошибки соединения обрабатывает вызывающий."""
@@ -294,6 +315,48 @@ def _iter_lines(resp):
             yield line
 
 
+class _StreamEnd:
+    """Сентинел конца очереди: причина обрыва и тип исключения для лога."""
+
+    __slots__ = ("error", "exc")
+
+    def __init__(self, error="", exc=""):
+        self.error = error
+        self.exc = exc
+
+
+def _read_stream(resp, q):
+    """Читает upstream в отдельном потоке и складывает строки в очередь.
+
+    Пока DeepSeek «думает», ``readline`` блокируется — основной генератор в
+    это время свободен и может слать keepalive. Поток обязан положить
+    сентинел в ``finally`` при любом исходе: иначе генератор будет ждать
+    вечно и слать пинги уже после закрытия upstream.
+    """
+    error, exc = "", ""
+    try:
+        for line in _iter_lines(resp):
+            q.put(line)
+    except Exception as e:              # noqa: BLE001 — сеть/чтение после старта
+        error, exc = "upstream_error", type(e).__name__
+    finally:
+        try:
+            resp.close()
+        except Exception:               # noqa: BLE001 — закрытие не должно ронять поток
+            pass
+        q.put(_StreamEnd(error, exc))
+
+
+def _log_stream(message):
+    """Одна строка диагностики в stderr: на PythonAnywhere это Error log."""
+    print("[ai-proxy] " + message, file=sys.stderr, flush=True)
+
+
+def _log_value(value, limit=60):
+    """Клиентское значение в лог: без переводов строк, иначе лог подделать."""
+    return str(value).replace("\r", " ").replace("\n", " ")[:limit]
+
+
 def _sse_json(payload):
     """JSON из строки SSE (после ``data:``); None для [DONE] и мусора."""
     payload = payload.strip()
@@ -327,6 +390,8 @@ def _finalize_stream(db_path, user_id, model, body, usage, parts, error):
 
     Соединение запроса к этому моменту уже закрыто (приложение закрывает его
     сразу после ``dispatch``), поэтому открываем своё и закрываем в finally.
+    Возвращает ``(tokens_in, tokens_out, charged, estimated)`` — эти числа
+    нужны диагностической строке лога.
     """
     estimated = False
     if isinstance(usage, dict):
@@ -349,10 +414,11 @@ def _finalize_stream(db_path, user_id, model, body, usage, parts, error):
     note = "usage_estimated" if estimated else ""
     if error:
         note = (note + ";" if note else "") + error
+    charged = 0
     con = db.connect(db_path)
     try:
-        ai.bill(con, user_id, model, tokens_in, tokens_out,
-                ok=0 if error else 1, error=note)
+        charged = ai.bill(con, user_id, model, tokens_in, tokens_out,
+                          ok=0 if error else 1, error=note)
         con.commit()
     except Exception:                   # noqa: BLE001 — учёт не должен рвать поток
         try:
@@ -361,31 +427,53 @@ def _finalize_stream(db_path, user_id, model, body, usage, parts, error):
             pass
     finally:
         con.close()
+    return tokens_in, tokens_out, charged, estimated
 
 
 def _stream(resp, body, model, user_id, db_path):
     """Генератор тела SSE: отдаёт строки по мере прихода и ведёт учёт.
 
-    ``usage`` — последний чанк, где он есть (при include_usage провайдер шлёт
-    его в финальном чанке с пустым choices). При обрыве клиента WSGI-сервер
-    вызывает close() → GeneratorExit → upstream закрывается в finally.
+    Строки upstream читает отдельный поток и складывает в очередь, а генератор
+    ждёт их не дольше ``PING_INTERVAL``: на тишине уходит keepalive
+    ``: ping``. ``usage`` — последний чанк, где он есть (при include_usage
+    провайдер шлёт его в финальном чанке с пустым choices). При обрыве клиента
+    WSGI-сервер вызывает close() → GeneratorExit → upstream закрывается в
+    finally, а уже полученный usage всё равно списывается.
     """
     usage = None
     parts = []
     error = ""
+    exc_type = ""
     done = False
+    started = time.monotonic()
+    q = queue.Queue()
+    reader = threading.Thread(target=_read_stream, args=(resp, q),
+                              name="ai-proxy-reader", daemon=True)
+    reader.start()
+    _log_stream(f"stream start user={user_id} model={_log_value(model)}")
     try:
-        for line in _iter_lines(resp):
-            stripped = line.strip()
+        while True:
+            try:
+                item = q.get(timeout=PING_INTERVAL)
+            except queue.Empty:
+                # upstream молчит — держим соединение живым
+                yield PING
+                continue
+            if isinstance(item, _StreamEnd):
+                error = error or item.error
+                exc_type = exc_type or item.exc
+                break
+            stripped = item.strip()
             if stripped.startswith(b"data:"):
                 data = _sse_json(stripped[5:])
                 if isinstance(data, dict):
                     if isinstance(data.get("usage"), dict) and data["usage"]:
                         usage = data["usage"]
                     if "error" in data:
-                        error = "upstream_error"
+                        error = error or "upstream_error"
+                        exc_type = exc_type or "upstream_error"
                     _collect_delta(data, parts)
-            yield line
+            yield item
             if stripped == b"data: [DONE]":
                 done = True
                 # Не рвём сразу: пустая строка после [DONE] закрывает SSE-событие,
@@ -395,18 +483,38 @@ def _stream(resp, body, model, user_id, db_path):
                 break
             if error:
                 break
+        # upstream закрылся без терминатора — добавляем сами: иначе клиент
+        # будет ждать [DONE] до собственного таймаута.
+        if not done and not error:
+            yield b"data: [DONE]\n\n"
     except GeneratorExit:
         # клиент оборвал соединение — upstream закроем ниже
         error = error or "client_disconnected"
         raise
-    except Exception:                   # noqa: BLE001 — сеть после начала стрима
-        error = "upstream_error"
+    except Exception as e:              # noqa: BLE001 — сеть после начала стрима
+        error = error or "upstream_error"
+        exc_type = exc_type or type(e).__name__
     finally:
         try:
             resp.close()
         except Exception:               # noqa: BLE001
             pass
-        _finalize_stream(db_path, user_id, model, body, usage, parts, error)
+        tokens_in, tokens_out, charged, estimated = _finalize_stream(
+            db_path, user_id, model, body, usage, parts, error)
+        if error == "client_disconnected":
+            status = "client_disconnected"
+        elif error:
+            status = "error"
+        elif estimated:
+            status = "estimated"
+        else:
+            status = "ok"
+        line = (f"stream done user={user_id} in={tokens_in} out={tokens_out} "
+                f"charged={charged} status={status} "
+                f"dur={time.monotonic() - started:.1f}")
+        if exc_type:
+            line += f" error={exc_type}"
+        _log_stream(line)
 
 
 # ------------------------------------------------------------------ роуты
@@ -419,6 +527,7 @@ def chat_completions(app, req, con):
     agent = _is_agent_request(body)
     _validate_messages(body, agent)
     _apply_limits(body, settings, agent)
+    _apply_thinking(body, settings, agent)
     stream = bool(body.get("stream"))
 
     if ai.rate_limited(con, user["id"], limit=RATE_LIMIT, window=RATE_WINDOW):

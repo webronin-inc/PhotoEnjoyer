@@ -806,6 +806,75 @@ def test_agent_stop_restores_input_state(root, tmp_path):
     panel.destroy()
 
 
+def test_agent_status_shows_elapsed_seconds_and_slow_hint(root, tmp_path):
+    """«Думает… 0:37» обновляется раз в секунду, через 90 с — подсказка."""
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "thinking"})
+        gate.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Долгая задача")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Долгая задача"])
+    assert panel._agent_busy
+
+    # «Как будто прошло 37 секунд»: не ждём полминуты в реальном времени.
+    panel._agent_started_at = time.monotonic() - 37
+    panel._agent_last_event = time.monotonic()
+    assert pump_until(root, lambda: "0:37" in panel.agent_status.cget("text"),
+                      timeout=3)
+    assert panel._agent_tick_job is not None
+
+    # 90 секунд без событий — в строке статуса появляется предупреждение.
+    panel._agent_last_event = time.monotonic() - (ai_chat.AGENT_SLOW_SECONDS + 5)
+    assert pump_until(
+        root, lambda: "возможно, сервер не отвечает"
+        in panel.agent_status.cget("text"), timeout=3)
+
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    # При завершении счётчик сбрасывается и таймер обновления снят.
+    assert panel.agent_status.cget("text").startswith("Готово")
+    assert panel._agent_tick_job is None
+    panel.destroy()
+
+
+def test_agent_retrying_shows_engine_restart(root, tmp_path):
+    """Событие retrying: «Перезапускаю движок…» и строка в ленте."""
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "thinking"})
+        engine.on_event({"type": "status", "state": "retrying", "attempt": 1})
+        gate.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь папку")
+    panel.send()
+
+    assert pump_until(root, lambda: "Перезапускаю движок"
+                      in panel.agent_status.cget("text"))
+    assert any("Рантайм перезапущен, повторяю запрос" in text
+               for text in _bubble_texts(panel))
+
+    # После перезапуска движок снова прислал thinking — счётчик вернулся.
+    engine.on_event({"type": "status", "state": "thinking"})
+    assert pump_until(root, lambda: "Думает" in panel.agent_status.cget("text"))
+
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert panel.agent_status.cget("text").startswith("Готово")
+    panel.destroy()
+
+
 def test_agent_timeout_error_unblocks_input(root, tmp_path):
     def run(engine):
         engine.on_error({"code": "timeout",

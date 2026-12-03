@@ -160,6 +160,9 @@ AI_SETTINGS = {
     # Агентский режим (DSH) пишет длинные ответы и цепочки инструментов —
     # для него отдельный, более высокий предел ответа.
     "ai_agent_max_tokens": "8192",
+    # Reasoning для агента: "0" — принудительно выключаем thinking (быстрее и
+    # дешевле), "1" — не трогаем поле клиента. Управляется из /admin/ai/settings.
+    "ai_agent_thinking": "0",
     "ai_min_charge": "500",
     "ai_pay_details": "",
     "ai_system_prompt": AI_SYSTEM_PROMPT,

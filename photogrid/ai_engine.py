@@ -59,6 +59,15 @@
   поэтому зависший прокси/рантайм держал бы поток вечно, а окно — статус
   «Думает…». Если за ``RUN_WATCHDOG_SECONDS`` (180 с) не пришло ни одного
   события, watchdog гасит рантайм и отдаёт ``on_error({"code": "timeout"})``.
+* **Диагностика stderr.** При любом исключении хода последние
+  ``STDERR_TAIL_LINES`` строк stderr дочернего рантайма (SDK складывает их в
+  приватное ``harness.client._stderr_lines``) пишутся в ``engine.log`` блоком
+  ``[stderr] ...``, а 2–3 строки коротко добавляются к тексту ``on_error``.
+* **Авто-повтор.** Если рантайм умер сам (``TransportClosedError``, а не
+  «Стоп» и не таймаут), ход один раз переживает перезапуск: движок закрывает
+  старый процесс, поднимает новый и повторяет тот же prompt. UI получает
+  ``{"type": "status", "state": "retrying", "attempt": 1}``. Вторая неудача
+  отдаётся в ``on_error`` вместе с хвостом stderr.
 * **Никакой консоли.** Приложение оконное, поэтому Windows создаёт
   консольному дочернему процессу новую консоль поверх всех окон. Патч
   ``subprocess.Popen`` (``_patch_popen_for_runtime``) добавляет
@@ -122,6 +131,20 @@ RUN_WATCHDOG_SECONDS = 180.0
 RUN_WATCHDOG_POLL = 5.0
 TIMEOUT_MESSAGE = ("Агент не ответил за 180 секунд, связь с движком прервана. "
                    "Попробуйте ещё раз.")
+
+# ------------------------------------------------- диагностика stderr рантайма
+# SDK читает stderr дочернего процесса в приватный ``client._stderr_lines``
+# (deque[str]). В оконной сборке этот поток никто не видит, поэтому при любом
+# сбое хода забираем хвост: целиком — в engine.log, коротко — в текст ошибки.
+# Полный трейсбек в UI не отдаём: пользователю нужна причина, а не стек.
+STDERR_TAIL_LINES = 10
+STDERR_MESSAGE_LINES = 3
+STDERR_LINE_LIMIT = 240
+
+# Авто-повтор хода после смерти рантайма. Ровно одна попытка лечит разовый
+# сбой процесса (например, его закрыл антивирус/обновление), но не превращает
+# ошибку в бесконечный цикл перезапусков. При «Стоп»/таймауте повтора нет.
+AUTO_RETRY_ATTEMPTS = 1
 
 # Органичение на текст результата инструмента: diff/вывод shell бывают
 # огромными, а Tk-виджет не должен получать мегабайты.
@@ -206,6 +229,74 @@ def _log_paths() -> list[Path]:
     except Exception:  # noqa: BLE001
         pass
     return paths
+
+
+# ------------------------------------- диагностика stderr дочернего рантайма
+def _runtime_stderr_tail(harness, limit: int = STDERR_TAIL_LINES) -> list[str]:
+    """Последние непустые строки stderr дочернего рантайма DSH.
+
+    SDK складывает их в приватное поле ``client._stderr_lines`` (``deque``
+    строк, не больше 400). Поле приватное, поэтому:
+
+    * доступ только через ``getattr`` и в ``try/except`` — смена внутренностей
+      SDK не должна ронять ход;
+    * длинные строки обрезаем, пустые выбрасываем: в UI уходит короткий текст.
+
+    Возвращает список строк (возможно, пустой), никогда не бросает.
+    """
+    try:
+        client = getattr(harness, "client", None)
+        lines = getattr(client, "_stderr_lines", None)
+        if not lines:
+            return []
+        raw = list(lines)
+        count = max(1, int(limit))
+    except Exception:  # noqa: BLE001 - приватное поле может отсутствовать
+        return []
+    tail: list[str] = []
+    for line in raw[-count:]:
+        try:
+            text = str(line).replace("\x00", "").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        if not text:
+            continue
+        if len(text) > STDERR_LINE_LIMIT:
+            text = text[:STDERR_LINE_LIMIT - 1].rstrip() + "…"
+        tail.append(text)
+    return tail
+
+
+def _log_runtime_stderr(harness, tag: str = "run") -> list[str]:
+    """Дописать хвост stderr рантайма в engine.log блоком ``[stderr] ...``.
+
+    Возвращает прочитанные строки, чтобы вызывающий мог добавить короткий
+    фрагмент в текст ошибки. Пустой список — stderr недоступен или пуст.
+    """
+    tail = _runtime_stderr_tail(harness)
+    if not tail:
+        return []
+    block = "\n".join(f"[stderr] {line}" for line in tail)
+    _log_engine(block, tag)
+    return tail
+
+
+def _with_stderr_hint(message: str, tail: list[str]) -> str:
+    """Коротко (2–3 строки) добавить stderr к тексту ошибки для пользователя."""
+    if not tail:
+        return message
+    lines = [line for line in tail[:STDERR_MESSAGE_LINES] if line]
+    if not lines:
+        return message
+    # Без полного трейсбека: только начало хвоста, по строке на строку.
+    excerpt = "\n".join(f"  {line}" for line in lines)
+    return f"{message}\nДвижок сообщил (stderr):\n{excerpt}"
+
+
+def _is_transport_closed(exc: BaseException) -> bool:
+    """Рантайм умер сам (транспорт закрыт), а не таймаут и не «Стоп»?"""
+    return (TransportClosedError is not None
+            and isinstance(exc, TransportClosedError))
 
 
 # ------------------------------------ Windows: консоль рантайма DSH → скрыть
@@ -468,12 +559,27 @@ def _map_run_error(exc: BaseException) -> tuple[str, str]:
     return ("runtime_error", "Не удалось выполнить запрос. Попробуйте ещё раз.")
 
 
+def _run_error_with_stderr(exc: BaseException, tail: list[str],
+                           retried: bool = False) -> tuple[str, str]:
+    """Пара для on_error: человеческий текст + короткий хвост stderr.
+
+    ``retried`` — ход уже переживал авто-перезапуск. Для ``TransportClosed``
+    это важно: пользователь должен понять, что рантайм упал повторно, а не
+    что запрос просто не выполнился.
+    """
+    code, message = _map_run_error(exc)
+    if retried and _is_transport_closed(exc):
+        message = ("Движок AI остановился даже после перезапуска. "
+                   "Попробуйте ещё раз.")
+    return code, _with_stderr_hint(message, tail)
+
+
 class _RunState:
     """Состояние одного хода: имя инструмента по callId, ошибка, флаги."""
 
     __slots__ = ("prompt", "tool_names", "error", "text", "final_text",
                  "finish_reason", "last_status", "cancelled", "finished",
-                 "timed_out", "last_activity", "watchdog")
+                 "timed_out", "last_activity", "watchdog", "stderr_tail")
 
     def __init__(self, prompt: str) -> None:
         self.prompt = prompt
@@ -492,6 +598,10 @@ class _RunState:
         # Время последнего события рантайма (monotonic) — для watchdog.
         self.last_activity = time.monotonic()
         self.watchdog: threading.Thread | None = None
+        # Объединённый хвост stderr за все попытки хода: если первый рантайм
+        # умер с понятной причиной, а второй — уже без вывода, причина не
+        # теряется при отдаче on_error.
+        self.stderr_tail: list[str] = []
 
     def touch(self) -> None:
         """Отметить активность хода (любое уведомление рантайма)."""
@@ -808,6 +918,40 @@ class AgentEngine:
         with self._state_lock:
             run.finished = True
 
+    def _emit_retrying(self, run: _RunState, attempt: int) -> None:
+        """Событие «перезапускаю движок» для UI перед повторной попыткой."""
+        run.last_status = "retrying"
+        self._emit(run, {"type": "status", "state": "retrying",
+                         "attempt": int(attempt)})
+
+    def _restart_runtime(self) -> bool:
+        """Перезапустить умерший рантайм, не отменяя текущий ход.
+
+        ``stop()`` здесь не годится: он помечает ход отменённым и снимает
+        блокировку UI. Поэтому гасим только процесс/сессию, увеличиваем epoch
+        (старый поток-дренажер одобрений завершится сам) и зовём ``start()``,
+        который создаст новый рантайм с тем же ``session_id``.
+        """
+        with self._state_lock:
+            harness = self._harness
+            self._harness = None
+            self._sdk_session = None
+            self._started = False
+            self._epoch += 1
+            self._drain_thread = None
+        # Висящие подтверждения старого процесса больше не актуальны: отвечаем
+        # «cancelled», чтобы не оставить поток-дренажер ждать вечно.
+        client = getattr(harness, "client", None) if harness is not None else None
+        if client is not None:
+            with self._approval_lock:
+                pending = list(self._pending)
+                self._pending.clear()
+            for request_id in pending:
+                self._send_approval(client, request_id, "cancelled")
+        if harness is not None:
+            self._close_harness(harness)
+        return self.start()
+
     def _run_worker(self, run: _RunState) -> None:
         try:
             if run.cancelled:
@@ -842,11 +986,79 @@ class AgentEngine:
             _log_engine(
                 f"run: старт session={self.session_id} "
                 f"prompt_chars={len(run.prompt)}", "run")
-            result = sdk_session.run(
-                run.prompt,
-                on_notification=lambda notification: self._on_notification(
-                    notification, run),
-            )
+
+            # Один ход может пережить смерть рантайма: TransportClosedError
+            # лечится перезапуском процесса и повтором того же prompt.
+            attempt = 0
+            result = None
+            while True:
+                try:
+                    result = sdk_session.run(
+                        run.prompt,
+                        on_notification=lambda notification: self._on_notification(
+                            notification, run),
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    _log_engine(
+                        f"run: исключение session={self.session_id} "
+                        f"attempt={attempt + 1}\n" + traceback.format_exc(), "run")
+                    # stderr читаем при ЛЮБОМ исключении хода: в оконной
+                    # сборке это единственный след настоящей причины.
+                    tail = _log_runtime_stderr(self._harness, "run")
+                    if tail:
+                        run.stderr_tail = (run.stderr_tail + tail)[-STDERR_TAIL_LINES:]
+                    if run.timed_out:
+                        self._terminate_run(run)
+                        return
+                    if run.cancelled or self._is_stopping():
+                        self._finish_quietly(run)
+                        return
+                    if (attempt < AUTO_RETRY_ATTEMPTS
+                            and run.error is None
+                            and _is_transport_closed(exc)):
+                        attempt += 1
+                        _log_engine(
+                            f"run: рантайм DSH закрылся сам "
+                            f"(session={self.session_id}) — перезапускаю и "
+                            f"повторяю запрос {attempt}/{AUTO_RETRY_ATTEMPTS}",
+                            "retry")
+                        self._emit_retrying(run, attempt)
+                        errors_before_retry = self._error_seq
+                        if not self._restart_runtime():
+                            if run.cancelled or self._is_stopping():
+                                self._finish_quietly(run)
+                            elif self._error_seq != errors_before_retry:
+                                # start() уже отдал on_error — второй не нужен.
+                                self._finish_quietly(run)
+                            else:
+                                self._emit_status(run, "idle")
+                                self._terminate_run(
+                                    run, error=_run_error_with_stderr(
+                                        exc, run.stderr_tail, retried=True))
+                            return
+                        if run.cancelled or self._is_stopping():
+                            self._finish_quietly(run)
+                            return
+                        with self._state_lock:
+                            sdk_session = self._sdk_session
+                        if sdk_session is None:
+                            self._emit_status(run, "idle")
+                            self._terminate_run(
+                                run, error=("start_failed",
+                                            "Движок AI не смог запуститься "
+                                            "после перезапуска. "
+                                            "Попробуйте ещё раз."))
+                            return
+                        run.touch()
+                        self._emit_status(run, "thinking")
+                        continue
+                    self._emit_status(run, "idle")
+                    self._terminate_run(
+                        run, error=_run_error_with_stderr(
+                            exc, run.stderr_tail, retried=attempt > 0))
+                    return
+
             run.touch()
             run.finish_reason = getattr(result, "finish_reason", None)
             run.final_text = (getattr(result, "final_response", "") or
@@ -876,13 +1088,17 @@ class AgentEngine:
             _log_engine(
                 f"run: исключение session={self.session_id}\n"
                 + traceback.format_exc(), "run")
+            tail = _log_runtime_stderr(self._harness, "run")
+            if tail:
+                run.stderr_tail = (run.stderr_tail + tail)[-STDERR_TAIL_LINES:]
             if run.timed_out:
                 self._terminate_run(run)
             elif run.cancelled or self._is_stopping():
                 self._finish_quietly(run)
             else:
                 self._emit_status(run, "idle")
-                self._terminate_run(run, error=_map_run_error(exc))
+                self._terminate_run(
+                    run, error=_run_error_with_stderr(exc, run.stderr_tail))
         finally:
             # Страховка: любой выход из потока обязан закрыть ход, иначе UI
             # навсегда останется в состоянии «Думает…».

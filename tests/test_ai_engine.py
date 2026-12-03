@@ -79,6 +79,8 @@ class FakeSession:
             raise RuntimeError("runtime closed during test")
         if self.harness.run_error is not None:
             raise self.harness.run_error
+        if FakeHarness.run_error_all is not None:
+            raise FakeHarness.run_error_all
         return FakeResult(self.harness.final_response,
                           self.harness.finish_reason)
 
@@ -102,10 +104,16 @@ class FakeHarness:
 
     instances = []
     start_error = None
+    # Ошибка, которую кидает ЛЮБАЯ сессия: нужна, чтобы проверить вторую
+    # неудачную попытку авто-повтора (новый harness создаётся заново).
+    run_error_all = None
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.client = FakeClient()
+        # Приватное поле настоящего SDK: хвост stderr дочернего процесса.
+        # ``ai_engine._runtime_stderr_tail`` читает именно его.
+        self.client._stderr_lines = []
         self.session = None
         self.session_id = None
         self.started = 0
@@ -167,6 +175,7 @@ def make_engine(tmp_path, monkeypatch):
     """Фабрика движка с фейковым SDK; в конце гасит все рантаймы."""
     FakeHarness.instances.clear()
     FakeHarness.start_error = None
+    FakeHarness.run_error_all = None
     monkeypatch.setattr(ai_engine, "DeepSeekHarness", FakeHarness)
     # Не сканируем настоящий runtime/dsh: путь к бинарю проверяется отдельно.
     monkeypatch.setattr(ai_engine, "_find_dsh_bin", lambda directory: None)
@@ -916,4 +925,118 @@ def test_session_run_exception_maps_to_runtime_error(make_engine):
     thread = case.engine.run("x")
     thread.join(3)
     assert case.errors and case.errors[0]["code"] == "runtime_error"
+    assert case.dones == []
+
+
+# ------------------------------------- stderr рантайма и авто-retry хода
+class _TransportClosed(Exception):
+    """Аналог ``deepseek_harness.errors.TransportClosedError``."""
+
+
+def test_runtime_stderr_tail_reads_private_sdk_field():
+    """Хвост читается из приватного поля SDK и не падает без него."""
+    assert ai_engine._runtime_stderr_tail(None) == []
+    assert ai_engine._runtime_stderr_tail(SimpleNamespace()) == []
+    lines = [f"line {index}" for index in range(15)]
+    harness = SimpleNamespace(client=SimpleNamespace(_stderr_lines=lines))
+    tail = ai_engine._runtime_stderr_tail(harness)
+    assert tail == [f"line {index}" for index in range(5, 15)]
+
+
+def test_run_error_includes_runtime_stderr_and_writes_log(make_engine):
+    """Любое исключение хода: stderr — в engine.log, 2–3 строки — в on_error."""
+    case = make_engine()
+    assert case.engine.start() is True
+    harness = FakeHarness.instances[-1]
+    harness.client._stderr_lines = [
+        "node:internal/modules/cjs/loader:1210",
+        "Error: Cannot find module './broken.js'",
+        "    at Module._resolveFilename (node:internal/modules/cjs/loader:1210:19)",
+        "runtime: exit code 1",
+    ]
+    harness.run_error = RuntimeError("boom")
+
+    thread = case.engine.run("x")
+    thread.join(3)
+
+    assert len(case.errors) == 1
+    message = case.errors[0]["message"]
+    assert "Cannot find module" in message
+    assert "node:internal/modules/cjs/loader:1210" in message
+    # Полный трейсбек и четвёртая строка в UI не уходят.
+    assert "runtime: exit code 1" not in message
+
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[stderr]" in log
+    assert "runtime: exit code 1" in log
+
+
+def test_transport_closed_is_retried_once_and_succeeds(make_engine, monkeypatch):
+    """Рантайм умер сам: новый процесс и повтор того же prompt — без ошибки."""
+    monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    case = make_engine()
+    assert case.engine.start() is True
+    first = FakeHarness.instances[-1]
+    first.client._stderr_lines = ["runtime: connection lost", "exit code 1"]
+    first.run_error = _TransportClosed(
+        "DeepSeek Harness runtime stdout closed")
+
+    thread = case.engine.run("повтори меня")
+    thread.join(5)
+    assert not thread.is_alive()
+
+    assert case.errors == []
+    assert case.dones                       # ход завершился успешно
+    assert len(FakeHarness.instances) == 2  # ровно один перезапуск
+    second = FakeHarness.instances[-1]
+    assert first.closed >= 1
+    assert second.started == 1
+    assert second.session.prompts == ["повтори меня"]
+    statuses = [event for event in case.events
+                if event["type"] == "status"
+                and event.get("state") == "retrying"]
+    assert statuses == [{"type": "status", "state": "retrying", "attempt": 1}]
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[retry]" in log and "повторяю запрос" in log
+    assert "[stderr]" in log
+
+
+def test_retry_gives_up_after_second_transport_failure(make_engine, monkeypatch):
+    """Вторая неудача: on_error с текстом и хвостом stderr, без третьей попытки."""
+    monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    FakeHarness.run_error_all = _TransportClosed("stdout closed")
+    case = make_engine()
+    assert case.engine.start() is True
+    first = FakeHarness.instances[-1]
+    first.client._stderr_lines = ["Error: spawn failed", "exit code 1"]
+
+    thread = case.engine.run("x")
+    thread.join(5)
+    assert not thread.is_alive()
+
+    assert len(FakeHarness.instances) == 2
+    assert len(case.errors) == 1
+    assert case.errors[0]["code"] == "runtime_stopped"
+    assert "после перезапуска" in case.errors[0]["message"]
+    assert "Error: spawn failed" in case.errors[0]["message"]
+    assert case.dones == []
+
+
+def test_stop_does_not_trigger_auto_retry(make_engine, monkeypatch):
+    """«Стоп» закрывает рантайм сам — авто-retry не должен воскрешать ход."""
+    monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    case = make_engine()
+    assert case.engine.start() is True
+    harness = FakeHarness.instances[-1]
+    harness.block_gate = threading.Event()
+    harness.run_error = _TransportClosed("stdout closed after stop")
+
+    thread = case.engine.run("долгий запрос")
+    assert harness.prompt_started.wait(2)
+    case.engine.stop()
+    thread.join(3)
+
+    assert not thread.is_alive()
+    assert len(FakeHarness.instances) == 1   # новый рантайм не поднимался
+    assert case.errors == []
     assert case.dones == []
