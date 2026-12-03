@@ -4,7 +4,7 @@
   "homepage": "https://github.com/webronin-inc/PhotoEnjoyer",
   "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.1.2.0/EcoBuroSystem-Setup-1.1.2.0.exe",
   "sha256": "8a4f4f7a7cf60e1e5dc46f9b5e259b7a62ac52f46034e23f2c1fd16fa0357f52",
-  "notes": "Обновление",
+  "notes": "- Исправлена чёрная консоль рантайма, которая выскакивала поверх окна при запуске агента: дочерний процесс DeepSeek Harness теперь стартует скрыто (`CREATE_NO_WINDOW`), не забирает фокус и не мешает работе.\n- Исправлено «зависание» агента на статусе «Думает…»: у хода появился таймаут (180 секунд без событий), терминальный ответ приходит ровно один раз в любом случае, поле ввода и кнопка блокируются до завершения хода или «Стоп», а «Стоп» больше не подвешивает окно.\n- Агент больше не отвечает «это вне моей темы»: вместо кодинг-персоны DeepSeek Harness он теперь универсальный ассистент Eco Buro System — экспертиза, документы, тексты, расчёты, общие вопросы, а инструменты остаются для работы с файлами и поиска.\n- Диагностика: в `runtime\\dsh\\engine.log` (или `%TEMP%`) пишутся запуск рантайма, скрытие консоли, завершение и ошибки — следующий сбой будет видно по логу.",
   "plugins": [],
-  "signature": "ncVHRQ3mJ/UaEu5QLpoNyc/aUNdiP5SAinIlrzI8EpIlGZiLoC07Dc9vLCdh4ssuUzLiyKpIAHocZ/H2qat7DA=="
+  "signature": "N+XubyJ1icYFJT7n6nTZTWQxMYORn00o12D3bzczDlFVv5CfEPrGOFmppBHc9uwG8Arh7qykRIkuBPf1A99eBA=="
 }

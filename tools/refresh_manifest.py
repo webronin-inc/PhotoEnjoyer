@@ -35,7 +35,7 @@ def changelog_notes(version: str) -> str:
     except FileNotFoundError:
         return "Обновление"
     match = re.search(
-        rf"^##\s*{re.escape(version)}\s*\n(.*?)(?=\n##\s|\Z)",
+        rf"^##\s*{re.escape(version)}\b[^\n]*\n(.*?)(?=\n##\s|\Z)",
         text, re.DOTALL | re.MULTILINE,
     )
     return match.group(1).strip() if match else "Обновление"
@@ -89,3 +89,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

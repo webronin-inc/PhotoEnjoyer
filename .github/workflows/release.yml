@@ -85,7 +85,7 @@ jobs:
           notes = 'Обновление'
           try:
               text = Path('CHANGELOG.md').read_text(encoding='utf-8')
-              m = re.search(rf'^##\s*{re.escape(ver)}\s*\n(.*?)(?=\n##\s|\Z)',
+              m = re.search(rf'^##\s*{re.escape(ver)}\b[^\n]*\n(.*?)(?=\n##\s|\Z)',
                             text, re.DOTALL | re.MULTILINE)
               if m:
                   notes = m.group(1).strip()
