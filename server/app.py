@@ -205,6 +205,11 @@ class App:
         return [body]
 
     def dispatch(self, req, con):
+        if req.path.startswith("/v1"):
+            # Любой запрос движка DSH к /v1 пишем в журнал: если он придёт на
+            # несуществующий путь, иначе мы увидим только «не найдено» и
+            # будем гадать, что именно он вызвал.
+            openai_proxy.note_request(self, req)
         path_matched = False
         for method, rx, fn in self.routes:
             m = rx.match(req.path)
@@ -219,6 +224,10 @@ class App:
             return 200, {"ok": True, **(result or {})}, {}
         if path_matched:
             raise HttpError(405, "method_not_allowed", "Метод не поддерживается")
+        if req.path.startswith("/v1"):
+            raise openai_proxy.OpenAiError(
+                404, "not_found", f"Неизвестный путь {req.path}",
+                type="invalid_request_error")
         raise HttpError(404, "not_found", "Не найдено")
 
     # ------------------------------------------------------------ лицензия/токен

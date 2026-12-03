@@ -541,6 +541,12 @@ def _set_log_path(db_path):
         _LOG_PATH = None
 
 
+def note_request(app, req):
+    """Отметить в журнале любой запрос к /v1 — включая неизвестные пути."""
+    _set_log_path(app.db_path)
+    _log_stream(f"hit {req.method} {req.path}")
+
+
 def _log_value(value, limit=60):
     """Клиентское значение в лог: без переводов строк, иначе лог подделать."""
     return str(value).replace("\r", " ").replace("\n", " ")[:limit]
