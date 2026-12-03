@@ -378,7 +378,7 @@ class _StreamEnd:
         self.exc = exc
 
 
-def _read_stream(resp, q):
+def _read_stream(resp, q, user_id=0):
     """Читает upstream в отдельном потоке и складывает строки в очередь.
 
     Пока DeepSeek «думает», ``readline`` блокируется — основной генератор в
@@ -387,8 +387,14 @@ def _read_stream(resp, q):
     вечно и слать пинги уже после закрытия upstream.
     """
     error, exc = "", ""
+    started = time.monotonic()
+    first = True
     try:
         for line in _iter_lines(resp):
+            if first and line.strip():
+                first = False
+                _log_stream(f"upstream first byte user={user_id} "
+                            f"after={time.monotonic() - started:.2f}s")
             q.put(line)
     except Exception as e:              # noqa: BLE001 — сеть/чтение после старта
         error, exc = "upstream_error", type(e).__name__
@@ -453,6 +459,7 @@ def _open_upstream_stream(payload, key, q, state, user_id):
     """
     status = None
     detail = ""
+    started = time.monotonic()
     try:
         deadline = time.monotonic() + OPEN_TIMEOUT
         for attempt in (1, 2):
@@ -467,6 +474,7 @@ def _open_upstream_stream(payload, key, q, state, user_id):
                 detail = (ai.error_text(e) or "").strip().replace("\n", " ")
                 _log_stream(f"upstream http error user={user_id} "
                             f"status={e.code} attempt={attempt} "
+                            f"after={time.monotonic() - started:.1f}s "
                             f"body={detail[:200]!r}")
                 if e.code < 500 or attempt == 2:
                     break
@@ -476,7 +484,9 @@ def _open_upstream_stream(payload, key, q, state, user_id):
                 status = None
                 detail = type(e).__name__
                 _log_stream(f"upstream network error user={user_id} "
-                            f"attempt={attempt} error={detail}")
+                            f"attempt={attempt} "
+                            f"after={time.monotonic() - started:.1f}s "
+                            f"error={detail}")
                 if attempt == 2:
                     break
                 continue
@@ -484,6 +494,8 @@ def _open_upstream_stream(payload, key, q, state, user_id):
                 _close_quietly(resp)
                 return
             _restore_read_timeout(resp)
+            _log_stream(f"upstream opened user={user_id} "
+                        f"in={time.monotonic() - started:.2f}s")
             q.put(("resp", resp))
             return
     except Exception as e:              # noqa: BLE001 — поток не должен умереть молча
@@ -660,7 +672,7 @@ def _stream(q, state, body, model, user_id, db_path):
                 if item[0] == "resp":
                     # upstream открыт — дальше строки читает отдельный поток
                     resp = item[1]
-                    threading.Thread(target=_read_stream, args=(resp, q),
+                    threading.Thread(target=_read_stream, args=(resp, q, user_id),
                                      name="ai-proxy-reader", daemon=True).start()
                     continue
                 # ("error", status, detail) — открыть upstream не удалось
