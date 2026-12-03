@@ -250,9 +250,12 @@ def _open_upstream(payload, key, stream):
     return open_request(request, TIMEOUT, ai.proxy_url())
 
 
-def _upstream_error(status=None):
+def _upstream_error(status=None, detail=""):
     if status:
-        message = f"DeepSeek вернул ошибку {status}. Попробуйте позже."
+        message = f"DeepSeek вернул ошибку {status}."
+        if detail:
+            message += f" {detail[:200]}"
+        message += " Попробуйте позже."
     else:
         message = "DeepSeek недоступен. Попробуйте позже."
     return OpenAiError(502, "upstream_error", message, type="upstream_error")
@@ -543,17 +546,37 @@ def chat_completions(app, req, con):
                           balance=balance, min_charge=min_charge)
 
     model = str(body.get("model") or settings["ai_model"])
-    try:
-        resp = _open_upstream(body, key, stream)
-    except urllib.error.HTTPError as e:
-        # Тело upstream не пересказываем: там может быть служебная информация.
-        ai.error_text(e)
-        _log_failed(con, user["id"], model)
-        raise _upstream_error(e.code)
-    except (urllib.error.URLError, http.client.HTTPException,
-            socket.timeout, TimeoutError, OSError):
-        _log_failed(con, user["id"], model)
-        raise _upstream_error()
+    raw_bytes = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    tools = len(body.get("tools") or [])
+    print(f"[ai-proxy] request user={user['id']} model={model} "
+          f"stream={int(bool(body.get('stream')))} agent={int(agent)} "
+          f"bytes={raw_bytes} tools={tools}", file=sys.stderr, flush=True)
+
+    resp = None
+    last_status = None
+    last_detail = ""
+    # Один быстрый повтор на транзиентные 5xx/сетевые ошибки DeepSeek.
+    for attempt in (1, 2):
+        try:
+            resp = _open_upstream(body, key, stream)
+            break
+        except urllib.error.HTTPError as e:
+            last_status = e.code
+            last_detail = (ai.error_text(e) or "").strip().replace("\n", " ")
+            print(f"[ai-proxy] upstream http error user={user['id']} "
+                  f"status={e.code} attempt={attempt} body={last_detail[:200]!r}",
+                  file=sys.stderr, flush=True)
+            if e.code < 500 or attempt == 2:
+                _log_failed(con, user["id"], model)
+                raise _upstream_error(e.code, last_detail)
+        except (urllib.error.URLError, http.client.HTTPException,
+                socket.timeout, TimeoutError, OSError) as e:
+            last_detail = type(e).__name__
+            print(f"[ai-proxy] upstream network error user={user['id']} "
+                  f"attempt={attempt} error={last_detail}", file=sys.stderr, flush=True)
+            if attempt == 2:
+                _log_failed(con, user["id"], model)
+                raise _upstream_error()
 
     if stream:
         # Ошибки открытия уже обработаны: дальше поток отдаём лениво.
