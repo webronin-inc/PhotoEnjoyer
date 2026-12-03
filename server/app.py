@@ -29,7 +29,7 @@ API = "/api/v1"
 
 # Метка сборки сервера: видна в /api/v1/status как "server_build".
 # Нужна, чтобы снаружи отличать развёрнутый код от старого без гаданий.
-SERVER_BUILD = "2026-12-03-proxy-keepalive"
+SERVER_BUILD = "2026-12-03-stream-open"
 TOKEN_TTL = 7 * 24 * 3600                 # «льготный» срок работы без сети
 MAX_BODY = 12 * 1024 * 1024
 LOCK_WINDOW = 15 * 60
@@ -1277,3 +1277,4 @@ def create_app(data_dir=None):
     data_dir = data_dir or os.environ.get("PE_DATA_DIR") or os.path.join(
         os.path.expanduser("~"), "photoenjoyer_data")
     return App(data_dir)
+
