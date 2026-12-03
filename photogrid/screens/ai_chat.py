@@ -1,9 +1,16 @@
 """Окно «AI-ассистент»: чат через сервер и локальный агент DeepSeek Harness.
 
-Панель открывается хабом в отдельном Toplevel (как КП/Договор) и живёт в
-тёмной палитре приложения. Сеть — только в фоновом потоке: рабочий поток
-кладёт результат в очередь, а главный поток Tk забирает его по ``after``.
-Ни один виджет здесь не трогается из потока.
+Внешний вид — тёмный киберпанк-HUD в духе DeepSeek Harness Web: верхняя
+панель 56 px (вордмарк, сегменты «ЧАТ/АГЕНТ», связь, баланс), левый рейл
+сессий 232 px, центральная лента с композером, правый инспектор «Пульт»
+264 px (сворачивается) и статус-строка 24 px. Палитра и компоненты — в
+``ai_hud.py``; здесь остаётся поведение: история, вложения, подтверждения,
+прокрутка и движок DSH.
+
+Панель открывается хабом в отдельном Toplevel (как КП/Договор). Сеть —
+только в фоновом потоке: рабочий поток кладёт результат в очередь, а
+главный поток Tk забирает его по ``after``. Ни один виджет здесь не
+трогается из потока.
 
 Два режима в шапке: «Чат» (прежний серверный чат) и «Агент» (локальный
 движок ``photogrid.ai_engine``, DSH). Движок импортируется лениво: пока
@@ -17,6 +24,10 @@
 этого чата (движок сделает resume). Вложения (скрепка у поля ввода) читаются
 в текст для серверного чата или превращаются в content-блоки/пометки с путём
 для агента.
+
+«Пульт» считает показатели: токены за ход (вход/выход из usage движка,
+«списано» — разница баланса до/после через ``AiClient.state()``), суммы за
+сессию, список вызванных инструментов и подтверждения за сегодня.
 
 Конструктор: ``AiChatPanel(parent, p, session, on_back, client=None, *,
 config=None, engine_factory=None, mode=None, mode_file=None, workspace=None,
@@ -36,21 +47,27 @@ import tkinter as tk
 import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from urllib.parse import urlparse
 
 from .. import branding, icons
 from ..account import ai_store
 from ..account.ai import (
     HISTORY_LIMIT, MAX_CHARS, MESSAGES, AiClient, AiError, format_balance,
-    format_number, tokens_for_rub, trim_history,
+    format_number, format_rub, tokens_for_rub, trim_history,
 )
 from ..theme import system_font_family
+from ..version import __version__ as APP_VERSION
 from ..ui_widgets import GradientButton, _blend_hex, enable_mousewheel
 from ..window_chrome import schedule_dark_titlebar, ui_scale
+from . import ai_hud
+from .ai_hud import HUD
 
 GREETING = ("Здравствуйте! Я AI-ассистент Eco Buro System. Спрошу по экспертизе, "
             "помогу с текстом, письмом или расчётом. Чем займёмся?")
 WARNING = ("Сообщения отправляются в DeepSeek через сервер Eco Buro System.")
 HINT = "Enter — отправить · Shift+Enter — новая строка"
+STATUS_HINT = ("Enter — отправить  ·  Shift+Enter — строка  ·  "
+               "Ctrl+K — новый чат")
 NO_DETAILS = "Реквизиты уточняйте у администратора"
 
 # ------------------------------------------------------------------ режимы
@@ -58,6 +75,51 @@ MODE_CHAT = "chat"
 MODE_AGENT = "agent"
 MODES = (MODE_CHAT, MODE_AGENT)
 CHAT_SUBTITLE = "Вопросы по экспертизе, тексты и расчёты"
+
+# Прокрутка ленты. В Tk клавиши PageUp/PageDown называются Prior/Next:
+# последовательностей «<PageDown>» в Tk нет, есть только <Next>.
+FEED_KEYS = ("<Prior>", "<Next>", "<Home>", "<End>")
+FEED_PAGE_UP = ("Prior", "Page_Up")
+FEED_PAGE_DOWN = ("Next", "Page_Down")
+WHEEL_SEQUENCES = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+# «Совсем внизу» для ручной прокрутки: 0.95 — допуск автоскролла, а это —
+# признак, что человек вернулся к концу ленты и снова можно следовать за ней.
+FEED_BOTTOM_EPS = 0.9995
+# Всё, что вешается на «all» внутри панели (колесо + клавиши ленты).
+PANEL_SEQUENCES = WHEEL_SEQUENCES + FEED_KEYS
+# bind_all живёт на всём интерпретаторе Tk. Помним, кто поставил привязки:
+# закрытие старой панели не должно снимать колесо у новой (тесты и хаб
+# создают панели подряд).
+_wheel_owner = {}
+
+
+def _bind_panel_wheel(panel):
+    """Повесить колесо и клавиши ленты на всю панель (bind_all)."""
+    for sequence in WHEEL_SEQUENCES:
+        try:
+            panel.bind_all(sequence, panel._on_wheel)
+        except tk.TclError:
+            continue
+        _wheel_owner[sequence] = panel
+    for sequence in FEED_KEYS:
+        try:
+            panel.bind_all(sequence, panel._on_feed_key_global)
+        except tk.TclError:
+            continue
+        _wheel_owner[sequence] = panel
+
+
+def _release_panel_wheel(panel):
+    """Снять привязки колеса/клавиш, если их ставила именно эта панель."""
+    for sequence in PANEL_SEQUENCES:
+        if _wheel_owner.get(sequence) is not panel:
+            continue
+        _wheel_owner.pop(sequence, None)
+        try:
+            panel.unbind_all(sequence)
+        except tk.TclError:
+            pass
+
 AGENT_SUBTITLE = "Локальный DeepSeek Harness: файлы и инструменты"
 AGENT_HINT = ("Агент работает в выбранной папке. Опасные действия он "
               "спрашивает у вас.\n" + HINT)
@@ -624,86 +686,231 @@ def _format_ts(value):
         return ""
 
 
+def _bubble_clock(value=None):
+    """Время сообщения для шапки пузыря: «15:02» (или текущее)."""
+    try:
+        stamp = float(value) if value else time.time()
+        return time.strftime("%H:%M", time.localtime(stamp))
+    except (TypeError, ValueError, OSError):
+        return time.strftime("%H:%M")
+
+
+def _duration_text(seconds):
+    """Длительность хода: «0:12»."""
+    try:
+        total = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        total = 0
+    return f"{total // 60}:{total % 60:02d}"
+
+
 class _Bubble:
-    """Одно сообщение ленты: подпись роли и read-only Text с выделением.
+    """Одно сообщение ленты: шапка роли, Text с markdown и подвал метрик.
 
     Text выбран вместо Label, потому что он умеет выделять текст мышью и
-    копировать его по Ctrl+C — это требование к окну чата.
+    копировать его по Ctrl+C — это требование к окну чата. Маркеры markdown
+    не меняют содержимое: они лишь прячутся тегом ``elide``, поэтому
+    ``get()`` возвращает исходный текст сообщения (его видит история).
     """
 
     def __init__(self, panel, role, text, kind="normal", who=None,
-                 attachments=None):
+                 attachments=None, ts=None):
         p = panel.p
         self.panel = panel
         self.role = role
+        self.kind = kind
+        self.ts = ts
         self.text_widget = None
         self.attachment_labels = []
-        self.frame = tk.Frame(panel.feed_inner, bg=p["surface"])
-        self.frame.pack(fill=tk.X, padx=panel._px(6), pady=panel._px(3))
-
+        self.metrics = {}
+        self.header_label = None
+        self.header_time = None
+        self.footer = None
+        self.footer_label = None
         user = role == "user"
-        if kind == "error":
-            bg = _blend_hex(p["danger"], p["surface"], 0.13)
-            border = p["danger"]
-            who_color = p["danger"]
+        error = kind == "error"
+        # Ошибки и разрешения — служебные строки ленты (тонкая линия с
+        # иконкой), а не полноценные панели сообщений.
+        system = kind in ("system", "error")
+        # Агентские сообщения занимают всю ширину ленты, пользовательские —
+        # компактная панель справа: так переписка читается как диалог.
+        self.full_width = not user and not system
+        if system:
+            bg = p["bg"]
+            border = bg
+            who_color = p["red"] if error else p["muted"]
         elif user:
-            bg = p["accent_soft"]
-            border = _blend_hex(p["accent"], p["border"], 0.55)
-            who_color = p["accent"]
+            bg = p["panel2"]
+            border = ai_hud.mix(p["cyan"], p["border"], 0.72)
+            who_color = p["cyan"]
         else:
-            bg = p["surface_alt"]
+            bg = p["panel"]
             border = p["border"]
-            who_color = icons.NEON["cyan"]
+            who_color = p["cyan"]
         self.bg = bg
+        self.user = user
 
-        self.bubble = tk.Frame(self.frame, bg=bg, highlightthickness=1,
-                               highlightbackground=border)
-        if user:
-            self.bubble.pack(side=tk.RIGHT, anchor="e",
-                             padx=(panel._px(60), panel._px(4)))
+        self.bubble = tk.Frame(
+            panel.feed_inner, bg=bg,
+            highlightthickness=(0 if system else 1),
+            highlightbackground=border)
+        # Внутри пузыря лежат шапка, тело и подвал; наружу — только рамка.
+        self.frame = self.bubble
+        if system:
+            self.bubble.pack(anchor="w", fill=tk.X,
+                             padx=panel._px(18), pady=panel._px(1))
+        elif user:
+            self.bubble.pack(anchor="e",
+                             padx=(panel._px(120), panel._px(14)),
+                             pady=panel._px(4))
         else:
-            self.bubble.pack(side=tk.LEFT, anchor="w",
-                             padx=(panel._px(4), panel._px(60)))
+            self.bubble.pack(anchor="w", fill=tk.X,
+                             padx=panel._px(16), pady=panel._px(5))
 
-        tk.Label(self.bubble, text=(who or ("Вы" if user else "AI-ассистент")),
-                 bg=bg, fg=who_color,
-                 font=panel._font(8, True)).pack(
-                     anchor="w", padx=panel._px(9), pady=(panel._px(5), 0))
+        if system:
+            self._build_system(panel, text, attachments, error=error)
+            return
 
+        # ---- шапка: «ВЫ · 15:01» / «● АГЕНТ · deepseek-flash · 15:02»
+        # Одна строка-подпись и, для агента, точка-индикатор: минимум виджетов
+        # на сообщение — важно для ленты в 50 пузырей.
+        self.header = tk.Frame(self.bubble, bg=bg)
+        self.header.pack(fill=tk.X, padx=panel._px(11),
+                         pady=(panel._px(7), 0))
+        if not user:
+            dot = tk.Canvas(self.header, width=panel._px(8),
+                            height=panel._px(8), bg=bg,
+                            highlightthickness=0, bd=0, takefocus=0)
+            dot.pack(side=tk.LEFT, padx=(0, panel._px(5)))
+            ai_hud.draw_dot(dot, panel._px(4), panel._px(4),
+                            p["red"] if error else p["lime"],
+                            radius=max(2, panel._px(2)))
+        if user:
+            header_text = "ВЫ · " + _bubble_clock(ts)
+        elif who == "Агент" or who == "АГЕНТ":
+            header_text = (f"АГЕНТ · {panel._agent_model()} · "
+                           f"{_bubble_clock(ts)}")
+        else:
+            header_text = (f"AI-АССИСТЕНТ · {panel._agent_model()} · "
+                           f"{_bubble_clock(ts)}")
+        self.header_label = tk.Label(
+            self.header, text=header_text, bg=bg,
+            fg=(who_color if user else p["muted"]),
+            font=ai_hud.font_mono(8), anchor="w")
+        self.header_label.pack(side=(tk.RIGHT if user else tk.LEFT))
+        self.header_time = self.header_label
+
+        # ---- тело: Text с выделением и markdown
+        chars = panel._bubble_chars(role)
         widget = tk.Text(
-            self.bubble, wrap="word", width=panel._bubble_chars(), height=1,
-            bd=0, relief="flat", bg=bg, fg=(p["text"] if kind != "error" else p["text"]),
+            self.bubble, wrap="word",
+            width=(chars if user else 1), height=1,
+            bd=0, relief="flat", bg=bg, fg=p["text"],
             insertbackground=p["text"], highlightthickness=0,
-            font=panel._font(10), padx=panel._px(9), pady=panel._px(2),
-            cursor="xterm",
+            font=ai_hud.font_text(10), padx=panel._px(11),
+            pady=panel._px(6), spacing1=panel._px(1),
+            spacing3=panel._px(1), cursor="xterm",
         )
         widget.insert("1.0", text)
         widget.configure(state="disabled")
-        widget.pack(fill=tk.X, padx=panel._px(1), pady=(0, panel._px(5)))
+        widget.pack(fill=tk.X, padx=panel._px(1), pady=(0, panel._px(4)))
+        self._bind_text(widget)
+        self.text_widget = widget
+        panel._bubbles.append(widget)
+        panel._bubble_objects.append(self)
+        if not user:
+            ai_hud.configure_markdown(widget, panel._scale)
+            if str(text or "").strip():
+                ai_hud.apply_markdown(widget, panel._scale)
+        # Высоту прикидываем сразу по ширине ленты: иначе при открытии
+        # 50 пузырей Tk пересчитывает раскладку 50 раз ещё до первой отрисовки.
+        panel._prime_bubble_height(widget, role, text)
+        if attachments:
+            self.add_attachments(attachments)
+
+    # ------------------------------------------------------------ системная строка
+    def _build_system(self, panel, text, attachments, error=False):
+        """Тонкая служебная строка: иконка, dim/красный текст, без панели."""
+        p = panel.p
+        color = ai_hud.mix(p["red"], p["text"], 0.35) if error else p["dim"]
+        row = tk.Frame(self.bubble, bg=p["bg"])
+        row.pack(fill=tk.X)
+        icon = tk.Canvas(row, width=panel._px(16), height=panel._px(16),
+                         bg=p["bg"], highlightthickness=0, bd=0, takefocus=0)
+        icon.pack(side=tk.LEFT, padx=(0, panel._px(6)),
+                  pady=(panel._px(2), 0))
+        icons.draw(icon, "alert" if error else "info",
+                   panel._px(8), panel._px(8),
+                   size=panel._px(12), color=(p["red"] if error else p["dim"]))
+        widget = tk.Text(
+            row, wrap="word", width=1, height=1, bd=0, relief="flat",
+            bg=p["bg"], fg=color, insertbackground=color,
+            highlightthickness=0, font=ai_hud.font_mono(9),
+            padx=0, pady=0, cursor="xterm",
+        )
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+        widget.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._bind_text(widget)
+        self.text_widget = widget
+        panel._bubbles.append(widget)
+        panel._bubble_objects.append(self)
+        # Высоту прикидываем сразу по ширине ленты: иначе при открытии
+        # 50 пузырей Tk пересчитывает раскладку 50 раз ещё до первой отрисовки.
+        panel._prime_bubble_height(widget, "assistant", text)
+        if attachments:
+            self.add_attachments(attachments)
+
+    def _bind_text(self, widget):
+        panel = self.panel
         widget.bind("<Control-c>", lambda _e, w=widget: panel._copy_selection(w))
         widget.bind("<Control-C>", lambda _e, w=widget: panel._copy_selection(w))
         widget.bind("<Control-a>", lambda _e, w=widget: panel._select_all(w))
         widget.bind("<MouseWheel>", panel._on_wheel)
         widget.bind("<Button-4>", panel._on_wheel)
         widget.bind("<Button-5>", panel._on_wheel)
-        self.text_widget = widget
-        panel._bubbles.append(widget)
-        panel.after_idle(lambda w=widget: panel._fit_bubble(w))
-        if attachments:
-            self.add_attachments(attachments)
+        for sequence in FEED_KEYS:
+            widget.bind(sequence, panel._on_feed_key)
 
     def add_attachments(self, attachments):
         """Чипы «📎 имя (размер)» под текстом уже отправленного сообщения."""
+        p = self.panel.p
         for att in attachments or []:
             if not isinstance(att, dict):
                 continue
             label = tk.Label(
-                self.bubble, text=attachment_chip_text(att, 48), bg=self.bg,
-                fg=self.panel.p["text_dim"], font=self.panel._font(8),
+                self.bubble, text=attachment_chip_text(att, 44),
+                bg=self.bg, fg=p["muted"], font=ai_hud.font_mono(8),
                 anchor="e" if self.role == "user" else "w", justify="left")
             label.pack(anchor=("e" if self.role == "user" else "w"),
-                       padx=self.panel._px(9), pady=(0, self.panel._px(3)))
+                       padx=self.panel._px(11),
+                       pady=(0, self.panel._px(3)))
             self.attachment_labels.append(label)
+
+    def set_metrics(self, tokens=None, seconds=None):
+        """Подвал агентского пузыря: «1 230 t · 0:12» после хода."""
+        if self.role == "user" or self.kind == "system":
+            return
+        parts = []
+        if tokens:
+            parts.append(f"{format_number(int(tokens))} t")
+        if seconds is not None:
+            parts.append(_duration_text(seconds))
+        if not parts:
+            return
+        try:
+            if self.footer is None:
+                self.footer = tk.Frame(self.bubble, bg=self.bg)
+                self.footer_label = tk.Label(
+                    self.footer, text="", bg=self.bg,
+                    fg=self.panel.p["dim"], font=ai_hud.font_mono(7))
+                self.footer_label.pack(side=tk.RIGHT)
+            self.footer_label.configure(text="  ·  ".join(parts))
+            self.footer.pack(fill=tk.X, padx=self.panel._px(11),
+                             pady=(0, self.panel._px(6)))
+            self.metrics = {"tokens": tokens, "seconds": seconds}
+        except tk.TclError:
+            pass
 
     def append_text(self, chunk):
         """Дописать кусок потокового ответа в тот же пузырь (режим «Агент»)."""
@@ -714,15 +921,30 @@ class _Bubble:
         try:
             if not widget.winfo_exists():
                 return
+            # Позицию проверяем до дописывания текста, иначе доля уже уедет.
+            self.panel._clear_follow_if_at_bottom()
             widget.configure(state="normal")
             widget.insert("end-1c", chunk)
             widget.configure(state="disabled")
+            widget._fitted_width = None
         except tk.TclError:
             return
         try:
             self.panel.after_idle(lambda w=widget: self.panel._fit_bubble(w))
             self.panel.after_idle(self.panel._scroll_to_bottom)
         except tk.TclError:
+            pass
+
+    def finish_stream(self):
+        """Поток закончился: разметить markdown и пересчитать высоту."""
+        widget = self.text_widget
+        if widget is None or self.user or self.kind == "system":
+            return
+        try:
+            ai_hud.apply_markdown(widget, self.panel._scale)
+            widget._fitted_width = None
+            self.panel._fit_bubble(widget)
+        except (tk.TclError, AttributeError):
             pass
 
     def get_text(self):
@@ -733,25 +955,31 @@ class _Bubble:
 
 
 class _ModeSwitch(tk.Frame):
-    """Сегменты «Чат» / «Агент» в шапке окна."""
+    """Сегменты «ЧАТ | АГЕНТ» в верхней панели.
+
+    Активный сегмент получает неоновую подложку и бордер своего режима,
+    неактивный остаётся приглушённым — как сегмент-контрол в DSH Web.
+    """
 
     def __init__(self, parent, panel, command):
         p = panel.p
-        super().__init__(parent, bg=p["surface_alt"], highlightthickness=1,
+        super().__init__(parent, bg=p["panel"], highlightthickness=1,
                          highlightbackground=p["border"])
         self.panel = panel
         self.command = command
         self._buttons = {}
-        for key, title in ((MODE_CHAT, "Чат"), (MODE_AGENT, "Агент")):
+        for key, title in ((MODE_CHAT, "ЧАТ"), (MODE_AGENT, "АГЕНТ")):
             button = tk.Button(
                 self, text=title, bd=0, relief="flat", cursor="hand2",
-                bg=p["surface_alt"], fg=p["text_dim"],
-                activebackground=p["surface_hi"], activeforeground=p["text"],
-                font=panel._font(9), padx=panel._px(9), pady=panel._px(2),
-                highlightthickness=0, takefocus=0,
+                bg=p["panel"], fg=p["muted"],
+                activebackground=p["panel2"], activeforeground=p["text"],
+                font=ai_hud.font_head(9, True), padx=panel._px(14),
+                pady=panel._px(3), highlightthickness=1,
+                highlightbackground=p["border"], takefocus=0,
                 command=lambda k=key: self.command(k),
             )
-            button.pack(side=tk.LEFT, padx=panel._px(2), pady=panel._px(2))
+            button.pack(side=tk.LEFT, padx=panel._px(2),
+                        pady=panel._px(2))
             self._buttons[key] = button
         self.set_mode(MODE_CHAT)
 
@@ -759,20 +987,29 @@ class _ModeSwitch(tk.Frame):
         p = self.panel.p
         for key, button in self._buttons.items():
             active = key == mode
+            color = ai_hud.mode_color(key)
             try:
                 button.configure(
-                    bg=p["accent"] if active else p["surface_alt"],
-                    fg="#ffffff" if active else p["text_dim"],
-                    activebackground=(p["accent_hi"] if active else p["surface_hi"]),
-                    activeforeground="#ffffff" if active else p["text"],
-                    font=self.panel._font(9, active),
+                    bg=(ai_hud.tint(color, 0.18) if active else p["panel"]),
+                    fg=(color if active else p["muted"]),
+                    activebackground=ai_hud.tint(color, 0.26),
+                    activeforeground=p["text"],
+                    highlightbackground=(color if active else p["border"]),
+                    highlightcolor=(color if active else p["border"]),
+                    font=ai_hud.font_head(9, True),
                 )
             except tk.TclError:
                 pass
 
 
 class _ToolCard:
-    """Карточка вызова инструмента в ленте: действие, аргументы, результат."""
+    """Компактная карточка вызова инструмента в ленте.
+
+    Слева — иконка по типу инструмента (папка/файл/терминал/глобус), дальше
+    название, аргументы одной строкой моно и статус-чип: ВЫПОЛНЯЕТСЯ,
+    ГОТОВО или ОШИБКА. Результат показывается отдельной строкой после
+    завершения — как в HUD-журнале DSH.
+    """
 
     def __init__(self, panel, name, args=None, phase="start"):
         self.panel = panel
@@ -781,49 +1018,61 @@ class _ToolCard:
         self.finished = False
         self.failed = False
         self.args_text = _short_args(args)
-        self._start_title, self._done_title, icon = _tool_action(self.name)
+        self._start_title, self._done_title, _icon = _tool_action(self.name)
+        self.started_at = time.time()
         p = panel.p
         self.frame = tk.Frame(
-            panel.feed_inner, bg=p["surface_alt"], highlightthickness=1,
+            panel.feed_inner, bg=p["panel2"], highlightthickness=1,
             highlightbackground=p["border"])
-        self.frame.pack(fill=tk.X, padx=panel._px(18), pady=panel._px(3))
+        self.frame.pack(fill=tk.X, padx=panel._px(26), pady=panel._px(3))
 
+        icon_kind = ai_hud.tool_icon(self.name)
+        icon_color = ai_hud.tool_icon_color(self.name)
         self._icon = tk.Canvas(
-            self.frame, width=panel._px(30), height=panel._px(30),
-            bg=p["surface_alt"], highlightthickness=0, bd=0)
-        self._icon.pack(side=tk.LEFT, padx=(panel._px(8), panel._px(4)),
-                        pady=panel._px(6))
-        icons.draw_neon(self._icon, icon, panel._px(15), panel._px(15),
-                        size=panel._px(16), color=icons.NEON["cyan"])
+            self.frame, width=panel._px(28), height=panel._px(28),
+            bg=p["panel2"], highlightthickness=0, bd=0, takefocus=0)
+        self._icon.pack(side=tk.LEFT, padx=(panel._px(8), panel._px(6)),
+                        pady=panel._px(7))
+        icons.draw_neon(self._icon, icon_kind, panel._px(14), panel._px(14),
+                        size=panel._px(15), color=icon_color)
 
-        body = tk.Frame(self.frame, bg=p["surface_alt"])
+        body = tk.Frame(self.frame, bg=p["panel2"])
         body.pack(side=tk.LEFT, fill=tk.X, expand=True,
                   padx=(0, panel._px(9)), pady=panel._px(5))
 
-        top = tk.Frame(body, bg=p["surface_alt"])
+        top = tk.Frame(body, bg=p["panel2"])
         top.pack(fill=tk.X)
         self.title_label = tk.Label(
-            top, text=self._start_title, bg=p["surface_alt"], fg=p["text"],
-            font=panel._font(9, True), anchor="w")
+            top, text=self._start_title, bg=p["panel2"], fg=p["text"],
+            font=ai_hud.font_text(9, True), anchor="w")
         self.title_label.pack(side=tk.LEFT)
-        self.status_label = tk.Label(
-            top, text="выполняется", bg=p["surface_alt"], fg=p["warning"],
-            font=panel._font(8, True), anchor="e")
-        self.status_label.pack(side=tk.RIGHT)
+        self.status_chip = ai_hud.Chip(
+            top, panel._scale, "ВЫПОЛНЯЕТСЯ", fg=p["amber"],
+            bg=ai_hud.tint(p["amber"], 0.12),
+            border=ai_hud.mix(p["amber"], p["panel2"], 0.45),
+            font=ai_hud.font_mono(7, True), padx=6, pady=1)
+        self.status_chip.pack(side=tk.RIGHT)
+        self.status_label = self.status_chip.label
+        self.time_label = tk.Label(
+            top, text=_bubble_clock(self.started_at), bg=p["panel2"],
+            fg=p["dim"], font=ai_hud.font_mono(7), anchor="e")
+        self.time_label.pack(side=tk.RIGHT, padx=(0, panel._px(8)))
 
+        name_row = tk.Frame(body, bg=p["panel2"])
+        name_row.pack(fill=tk.X, pady=(panel._px(1), 0))
         self.name_label = tk.Label(
-            body, text=self.name, bg=p["surface_alt"], fg=icons.NEON["cyan"],
-            font=panel._font(8), anchor="w")
-        self.name_label.pack(fill=tk.X, pady=(panel._px(1), 0))
+            name_row, text=self.name, bg=p["panel2"], fg=icon_color,
+            font=ai_hud.font_mono(8), anchor="w")
+        self.name_label.pack(side=tk.LEFT)
         self.args_label = tk.Label(
             body, text=("Аргументы: " + self.args_text) if self.args_text
             else "Без аргументов",
-            bg=p["surface_alt"], fg=p["text_dim"], font=panel._font(8),
-            anchor="w")
+            bg=p["panel2"], fg=p["muted"], font=ai_hud.font_mono(8),
+            anchor="w", justify="left")
         self.args_label.pack(fill=tk.X)
         self.result_label = tk.Label(
-            body, text="", bg=p["surface_alt"], fg=p["success"],
-            font=panel._font(8), anchor="w")
+            body, text="", bg=p["panel2"], fg=p["lime"],
+            font=ai_hud.font_mono(8), anchor="w", justify="left")
         self.result_label.pack(fill=tk.X)
         self.result_label.pack_forget()
 
@@ -832,20 +1081,22 @@ class _ToolCard:
         self.finished = True
         self.failed = bool(error)
         p = self.panel.p
+        color = p["red"] if error else p["lime"]
         try:
             self.title_label.configure(
                 text=self._tool_title_done() if not error else "Инструмент не выполнился")
-            self.status_label.configure(
-                text="ошибка" if error else "готово",
-                fg=p["danger"] if error else p["success"])
+            self.status_chip.set_text("ОШИБКА" if error else "ГОТОВО", color)
+            self.status_chip.set_colors(
+                border=ai_hud.mix(color, p["panel2"], 0.45),
+                bg=ai_hud.tint(color, 0.10))
             self.frame.configure(
-                highlightbackground=p["danger"] if error else p["border"])
+                highlightbackground=(p["red"] if error else p["border"]))
             text = _one_line(result, 110)
             if not text:
                 text = "Ошибка" if error else "Готово"
             self.result_label.configure(
                 text=("Ошибка: " + text) if error else ("Результат: " + text),
-                fg=p["danger"] if error else p["success"])
+                fg=color)
             self.result_label.pack(fill=tk.X)
         except tk.TclError:
             pass
@@ -1087,17 +1338,26 @@ def _short_args(args, limit=90):
 
 
 class AiChatPanel(tk.Frame):
-    """Раздел «AI-ассистент»: лента сообщений, ввод, баланс и пополнение."""
+    """Окно «AI-ассистент» в стиле тёмного киберпанк-HUD.
 
-    WIDTH, HEIGHT = 700, 560
+    Каркас: верхняя панель 56 px, левый рейл сессий 232 px, центральная
+    лента с композером, правый инспектор «Пульт» 264 px и статус-строка
+    24 px. Вся логика чата (движок DSH, история, вложения, подтверждения,
+    прокрутка) осталась прежней — перерисован только слой представления.
+    """
+
+    WIDTH, HEIGHT = 1120, 780
+    MIN_WIDTH, MIN_HEIGHT = 980, 680
 
     def __init__(self, parent, p, session, on_back, client=None, *,
                  config=None, engine_factory=None, mode=None, mode_file=None,
                  workspace=None, home_dir=None, store_dir=None,
                  store_path=None, login=None):
-        super().__init__(parent, bg=p["surface"], highlightthickness=1,
-                         highlightbackground=p["border"])
-        self.p = p
+        # Окно живёт в собственной фиксированной HUD-палитре: p приходит из
+        # темы приложения, но киберпанк-стиль не должен зависеть от темы.
+        super().__init__(parent, bg=HUD["bg"], highlightthickness=0, bd=0)
+        self._theme = p
+        self.p = HUD
         self.session = session
         self.on_back = on_back
         self.client = client if client is not None else AiClient(session=session)
@@ -1133,6 +1393,9 @@ class AiChatPanel(tk.Frame):
         self._history = []
         self._bubbles = []
         self._bubble_objects = []
+        # Пользователь сам прокрутил ленту вверх: автоскролл новых сообщений
+        # не должен возвращать его вниз, даже если до низа меньше 5 %.
+        self._feed_user_scrolled = False
         self._q = queue.Queue()
         self._job = None
         self._pending = 0
@@ -1142,6 +1405,31 @@ class AiChatPanel(tk.Frame):
         self._notice_job = None
         self._awaiting_user = False
         self._topup_dialog = None
+        self._grid_job = None
+        self._grid_size = (0, 0)
+        self._geometry_job = None
+        self._window_fitted = False
+        self._inspector_open = True
+        self._inspector_job = None
+
+        # ---- показатели инспектора «Пульт»
+        # За ход: вход/выход берём из usage движка, «списано» — по разнице
+        # баланса до/после (AiClient.state() после хода). За сессию копим.
+        self._turn_usage = {"in": 0, "out": 0, "charged": 0,
+                            "tokens": 0, "seconds": 0.0}
+        self._session_usage = {"in": 0, "out": 0, "charged": 0}
+        self._balance_before_turn = None
+        self._turn_started = None
+        self._turn_pending_state = False
+        self._tool_stats = {}
+        self._approvals = {"date": time.strftime("%d.%m.%Y"),
+                           "allowed": 0, "denied": 0, "today": 0,
+                           "last": ""}
+        self._online = False
+        self._state_latency_ms = None
+        self._submit_times = {}
+        # Рантайм DSH считается живым, пока движок не пожаловался.
+        self._runtime_state = "OK"
 
         # ---- режим «Агент»: движок, очередь событий, подтверждения
         self._mode = MODE_CHAT
@@ -1206,13 +1494,53 @@ class AiChatPanel(tk.Frame):
             self._workspace = (Path(saved_workspace).expanduser()
                                if saved_workspace else self._default_workspace())
 
+        # Счётчик подтверждений «за сегодня» переживает перезапуск окна.
+        saved_approvals = stored.get("approvals")
+        if isinstance(saved_approvals, dict):
+            today = time.strftime("%d.%m.%Y")
+            if str(saved_approvals.get("date") or "") == today:
+                for key in ("allowed", "denied", "today"):
+                    try:
+                        self._approvals[key] = int(saved_approvals.get(key) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                self._approvals["date"] = today
+                self._approvals["last"] = str(saved_approvals.get("last") or "")
+
         self._build()
-        self._render_chat_list()
+        # Список чатов нарисует start() — второй проход здесь только тормозит.
         self._render_pending_attachments()
         self._apply_mode(self._initial_mode, save=False)
         self.bind("<Destroy>", self._on_destroy, add="+")
+        # Ctrl+K — новый чат: подсказка в статус-строке не должна врать.
+        # bind_all не годится: у Text уже есть <Control-k> (удалить строку),
+        # поэтому поле перехватывает клавишу первым, а окно — всё остальное.
+        self._hotkey_window = self.winfo_toplevel()
+        self._hotkey_ids = []
+        for sequence in ("<Control-k>", "<Control-K>"):
+            try:
+                funcid = self._hotkey_window.bind(
+                    sequence, self._on_new_chat_hotkey, add="+")
+                self._hotkey_ids.append((sequence, funcid))
+            except tk.TclError:
+                pass
+            try:
+                self.input.bind(sequence, self._on_new_chat_hotkey)
+            except (tk.TclError, AttributeError):
+                pass
         # Хаб тоже вызывает start(); повторный вызов безопасен.
         self.start()
+
+    def _on_new_chat_hotkey(self, event=None):
+        """Ctrl+K: новый чат в активном режиме (только в своём окне)."""
+        try:
+            widget = getattr(event, "widget", None)
+            if widget is not None and widget.winfo_toplevel() is not self.winfo_toplevel():
+                return None
+        except (tk.TclError, AttributeError):
+            pass
+        self.new_chat()
+        return "break"
 
     # ------------------------------------------------------------- размеры
     def _px(self, value):
@@ -1222,296 +1550,499 @@ class AiChatPanel(tk.Frame):
         return ((self._family, size, "bold") if bold
                 else (self._family, size))
 
+    def _mono(self, size=8, bold=False):
+        return ai_hud.font_mono(size, bold)
+
+    def _head(self, size=12, bold=True):
+        return ai_hud.font_head(size, bold)
+
     def _ghost(self, parent, text, command, bg=None, size=9, padx=10, pady=6,
                fg=None):
-        base = bg or self.p["surface_alt"]
-        color = fg or self.p["text_dim"]
-        button = tk.Button(
-            parent, text=text, command=command, bd=0, relief="flat",
-            cursor="hand2", bg=base, fg=color,
-            activebackground=self.p["surface_hi"], activeforeground=self.p["text"],
-            font=self._font(size), padx=self._px(padx), pady=self._px(pady),
-            highlightthickness=0, takefocus=0,
-        )
-        button.bind("<Enter>", lambda _e: button.configure(
-            bg=self.p["surface_hi"], fg=self.p["text"]))
-        button.bind("<Leave>", lambda _e: button.configure(
-            bg=base, fg=color))
-        return button
+        """Плоская ghost-кнопка HUD (совместимость со старыми вызовами)."""
+        return ai_hud.HudButton(
+            parent, self._scale, text, command, variant="ghost",
+            height=self._px(pady * 2 + size + 8), padx=padx,
+            font=self._mono(size, True), fg=fg, bg=bg or self.p["panel"])
 
     # ---------------------------------------------------------------- вид
     def _build(self):
+        """Собрать каркас: топбар, рейл, лента, композер, пульт, статус."""
         p = self.p
+        self.configure(bg=p["bg"])
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(1, weight=1)
 
-        # ---- шапка: назад, иконка, название, баланс, «Пополнить»
-        head = tk.Frame(self, bg=p["surface"])
-        head.grid(row=0, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(14), 0))
-        head.grid_columnconfigure(2, weight=1)
+        self._build_topbar()
 
-        back = self._ghost(head, "←  Назад", self._back, bg=p["surface"])
-        back.grid(row=0, column=0, rowspan=2, sticky="w",
-                  padx=(0, self._px(10)))
-
-        self._icon = tk.Canvas(head, width=self._px(46), height=self._px(46),
-                               bg=p["surface"], highlightthickness=0, bd=0)
-        self._icon.grid(row=0, column=1, rowspan=2, sticky="w")
-        icons.draw_neon(self._icon, "wand", self._px(23), self._px(23),
-                        size=self._px(27), color=icons.NEON["cyan"])
-
-        title_box = tk.Frame(head, bg=p["surface"])
-        title_box.grid(row=0, column=2, rowspan=2, sticky="w",
-                       padx=(self._px(8), 0))
-        title_row = tk.Frame(title_box, bg=p["surface"])
-        title_row.pack(anchor="w")
-        self.title_label = tk.Label(
-            title_row, text="AI-ассистент", bg=p["surface"], fg=p["text"],
-            font=self._font(19, True))
-        self.title_label.pack(side=tk.LEFT)
-        self.mode_switch = _ModeSwitch(title_row, self, self.set_mode)
-        self.mode_switch.pack(side=tk.LEFT, padx=(self._px(12), 0))
-        self.subtitle_label = tk.Label(
-            title_box, text=CHAT_SUBTITLE, bg=p["surface"], fg=p["text_dim"],
-            font=self._font(10))
-        self.subtitle_label.pack(anchor="w")
-
-        right = tk.Frame(head, bg=p["surface"])
-        right.grid(row=0, column=3, rowspan=2, sticky="e",
-                   padx=(self._px(12), 0))
-        self.balance_chip = tk.Frame(right, bg=p["surface_alt"],
-                                     highlightthickness=1,
-                                     highlightbackground=p["border"])
-        self.balance_chip.pack(anchor="e")
-        self.balance_label = tk.Label(
-            self.balance_chip, text="Баланс загружается…",
-            bg=p["surface_alt"], fg=p["text"], font=self._font(10, True))
-        self.balance_label.pack(padx=self._px(10), pady=(self._px(4), 0))
-        self.balance_hint = tk.Label(
-            self.balance_chip, text="токены на счёте", bg=p["surface_alt"],
-            fg=p["text_faint"], font=self._font(8))
-        self.balance_hint.pack(padx=self._px(10), pady=(0, self._px(4)))
-
-        self.btn_topup = GradientButton(
-            right, p, text="Пополнить", icon="plus", height=self._px(32),
-            command=self.open_topup)
-        self.btn_topup.pack(anchor="e", pady=(self._px(6), 0))
-
-        tk.Frame(self, bg=p["border"], height=1).grid(
-            row=1, column=0, sticky="ew", padx=self._px(20),
-            pady=(self._px(10), 0))
-
-        # ---- лента сообщений и панель чатов слева
-        body = tk.Frame(self, bg=p["surface"])
-        body.grid(row=2, column=0, sticky="nsew", padx=self._px(14),
-                  pady=(self._px(8), 0))
-        body.grid_columnconfigure(1, weight=1)
+        body = tk.Frame(self, bg=p["bg"])
+        body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
+        self.body = body
+
         self.sidebar = self._build_sidebar(body)
 
-        holder = tk.Frame(body, bg=p["surface"])
-        holder.grid(row=0, column=1, sticky="nsew")
-        holder.grid_columnconfigure(0, weight=1)
-        holder.grid_rowconfigure(0, weight=1)
+        center = tk.Frame(body, bg=p["bg"])
+        center.grid(row=0, column=1, sticky="nsew")
+        center.grid_rowconfigure(1, weight=1)          # тянется лента
+        center.grid_columnconfigure(0, weight=1)
+        center.bind("<Configure>", self._on_center_configure, add="+")
+        self.center = center
 
-        self.feed_canvas = tk.Canvas(holder, bg=p["surface"],
-                                     highlightthickness=0, bd=0,
-                                     height=self._px(170))
-        self.feed_canvas.grid(row=0, column=0, sticky="nsew")
-        self.feed_scroll = ttk.Scrollbar(
-            holder, orient="vertical", command=self.feed_canvas.yview,
-            style="Vertical.TScrollbar")
-        self.feed_scroll.grid(row=0, column=1, sticky="ns",
-                              padx=(self._px(2), 0))
-        self.feed_canvas.configure(yscrollcommand=self.feed_scroll.set)
+        self._build_banner(center)
+        self._build_feed(center)
 
-        self.feed_inner = tk.Frame(self.feed_canvas, bg=p["surface"])
-        self._feed_window = self.feed_canvas.create_window(
-            (0, 0), window=self.feed_inner, anchor="nw")
-        self.feed_inner.bind("<Configure>", self._on_feed_inner_configure, add="+")
-        self.feed_canvas.bind("<Configure>", self._on_feed_canvas_configure, add="+")
-        enable_mousewheel(self.feed_canvas)
-
-        # ---- «Печатает…»
-        self.typing = tk.Label(self, text="Печатает…", bg=p["surface"],
-                               fg=icons.NEON["cyan"], font=self._font(9),
-                               anchor="w")
-        self.typing.grid(row=3, column=0, sticky="w",
-                         padx=self._px(22), pady=(self._px(2), 0))
+        # «Печатает…»: тонкая строка между лентой и композером.
+        self.typing = tk.Label(
+            center, text="Печатает…", bg=p["bg"], fg=p["cyan"],
+            font=self._mono(8), anchor="w")
+        self.typing.grid(row=2, column=0, sticky="w", padx=self._px(24),
+                         pady=(self._px(1), 0))
         self.typing.grid_remove()
 
-        # ---- строка агента: рабочая папка, статус, «Стоп»/«Повторить»
-        # Занимает ту же строку, что «Печатает…»: режимы взаимоисключающие.
-        self.agent_bar = tk.Frame(self, bg=p["surface"])
-        self.agent_bar.grid(row=3, column=0, sticky="ew", padx=self._px(20),
-                            pady=(self._px(4), 0))
-        self.agent_bar.grid_columnconfigure(1, weight=1)
+        self._build_composer(center)
 
-        self._ws_icon = tk.Canvas(
-            self.agent_bar, width=self._px(18), height=self._px(18),
-            bg=p["surface"], highlightthickness=0, bd=0)
-        self._ws_icon.grid(row=0, column=0, sticky="w", padx=(0, self._px(4)))
-        icons.draw(self._ws_icon, "folder", self._px(9), self._px(9),
-                   size=self._px(14), color=icons.NEON["cyan"])
-        self.workspace_label = tk.Label(
-            self.agent_bar, text="", bg=p["surface"], fg=p["text_dim"],
-            font=self._font(8), anchor="w")
-        self.workspace_label.grid(row=0, column=1, sticky="ew")
-        self.btn_workspace = self._ghost(
-            self.agent_bar, "Сменить папку", self.change_workspace,
-            bg=p["surface"], size=8, padx=8, pady=3)
-        self.btn_workspace.grid(row=0, column=2, sticky="e",
-                                padx=(self._px(6), 0))
-        self.btn_change_folder = self.btn_workspace
+        # Правовой дисклеймер: короткой строкой под композером.
+        self.warning = tk.Label(
+            center, text=WARNING, bg=p["bg"], fg=p["dim"],
+            font=self._mono(7), anchor="w", justify="left",
+            wraplength=self._px(560))
+        self.warning.grid(row=4, column=0, sticky="ew", padx=self._px(18),
+                          pady=(self._px(3), self._px(7)))
 
-        status_row = tk.Frame(self.agent_bar, bg=p["surface"])
-        status_row.grid(row=1, column=0, columnspan=3, sticky="ew",
-                        pady=(self._px(2), 0))
-        self.agent_status = tk.Label(
-            status_row, text="Готов", bg=p["surface"], fg=p["text_dim"],
-            font=self._font(9), anchor="w")
-        self.agent_status.pack(side=tk.LEFT)
-        self.btn_stop = self._ghost(
-            status_row, "Стоп", self.stop_agent, bg=p["surface"], size=8,
-            padx=12, pady=3, fg=p["danger"])
-        self.btn_stop.pack(side=tk.RIGHT)
-        self.btn_stop.pack_forget()
-        self.btn_retry = self._ghost(
-            status_row, "Повторить", self.retry_agent, bg=p["surface"],
-            size=8, padx=10, pady=3, fg=p["accent"])
-        self.btn_retry.pack(side=tk.RIGHT, padx=(0, self._px(6)))
-        self.btn_retry.pack_forget()
-        self._update_workspace_label()
-        self.agent_bar.grid_remove()
+        self._build_inspector(body)
+        self._build_statusbar()
 
-        # ---- баннер блокировки (по умолчанию скрыт)
+        # Колесо мыши на всей панели. bind_all нужен потому, что лента — Canvas
+        # с внутренним Frame и Text-пузырями: события приходят то в дочерний
+        # виджет, то в Canvas, и привязка только к Canvas их не ловит.
+        self._install_wheel()
+        self._sync_feed_scrollbar()
+        self._refresh_inspector()
+        self._set_online(False)
+
+    # ------------------------------------------------------------- верхняя панель
+    def _build_topbar(self):
+        p = self.p
+        self.topbar = tk.Frame(self, bg=p["panel"], height=self._px(56),
+                               highlightthickness=0, bd=0)
+        self.topbar.grid(row=0, column=0, sticky="ew")
+        self.topbar.grid_propagate(False)
+        self.topbar.grid_columnconfigure(1, weight=1)
+        self.topbar.grid_rowconfigure(0, weight=1)
+
+        left = tk.Frame(self.topbar, bg=p["panel"])
+        left.grid(row=0, column=0, sticky="w", padx=(self._px(10), 0))
+
+        self.btn_back = ai_hud.HudButton(
+            left, self._scale, "←", self._back, variant="subtle",
+            width=self._px(26), height=self._px(26),
+            font=self._head(11), fg=p["muted"], bg=p["panel"])
+        self.btn_back.pack(side=tk.LEFT)
+
+        self._icon = tk.Canvas(left, width=self._px(34), height=self._px(34),
+                               bg=p["panel"], highlightthickness=0, bd=0,
+                               takefocus=0)
+        self._icon.pack(side=tk.LEFT, padx=(self._px(4), self._px(8)))
+        icons.draw_neon(self._icon, "shield", self._px(17), self._px(17),
+                        size=self._px(21), color=p["cyan"])
+
+        titles = tk.Frame(left, bg=p["panel"])
+        titles.pack(side=tk.LEFT)
+        self.title_label = tk.Label(
+            titles, text="ECO BURO · AI", bg=p["panel"], fg=p["text"],
+            font=self._head(13), anchor="w")
+        self.title_label.pack(anchor="w")
+        # Вордмарк и есть заголовок окна; алиас оставлен для старых тестов.
+        self.brand_label = self.title_label
+        self.subtitle_label = tk.Label(
+            titles, text=CHAT_SUBTITLE, bg=p["panel"], fg=p["muted"],
+            font=self._mono(7), anchor="w")
+        self.subtitle_label.pack(anchor="w")
+
+        self.mode_switch = _ModeSwitch(self.topbar, self, self.set_mode)
+        self.mode_switch.grid(row=0, column=1)
+
+        right = tk.Frame(self.topbar, bg=p["panel"])
+        right.grid(row=0, column=2, sticky="e", padx=(0, self._px(10)))
+
+        self.btn_inspector = ai_hud.HudButton(
+            right, self._scale, "ПУЛЬТ ▸", self.toggle_inspector,
+            variant="subtle", height=self._px(26),
+            font=self._mono(7, True), fg=p["muted"], bg=p["panel"])
+        self.btn_inspector.pack(side=tk.RIGHT, padx=(self._px(6), 0))
+
+        self.btn_topup = ai_hud.HudButton(
+            right, self._scale, "ПОПОЛНИТЬ", self.open_topup,
+            variant="ghost", height=self._px(28), padx=10,
+            font=self._mono(7, True), fg=p["cyan"], bg=p["panel"])
+        self.btn_topup.pack(side=tk.RIGHT, padx=(self._px(8), 0))
+
+        # Чип баланса: моно-цифры «1 952 130 t · 3,9 ₽».
+        self.balance_chip = ai_hud.Chip(
+            right, self._scale, "—", fg=p["text"], bg=p["panel2"],
+            border=p["border"], font=self._mono(9), padx=10, pady=4)
+        self.balance_chip.pack(side=tk.RIGHT, padx=(self._px(8), 0))
+        self.balance_label = self.balance_chip.label
+
+        conn = tk.Frame(right, bg=p["panel"])
+        conn.pack(side=tk.RIGHT, padx=(self._px(12), 0))
+        self._conn_dot = tk.Canvas(conn, width=self._px(10),
+                                   height=self._px(10), bg=p["panel"],
+                                   highlightthickness=0, bd=0, takefocus=0)
+        self._conn_dot.pack(side=tk.LEFT, padx=(0, self._px(5)))
+        ai_hud.draw_dot(self._conn_dot, self._px(5), self._px(5), p["red"],
+                        radius=max(2, self._px(2)))
+        self.conn_label = tk.Label(
+            conn, text="OFFLINE", bg=p["panel"], fg=p["red"],
+            font=self._mono(7, True))
+        self.conn_label.pack(side=tk.LEFT)
+
+        # Тонкая линия под топбаром — граница панели.
+        tk.Frame(self.topbar, bg=p["border"], height=1).place(
+            relx=0, rely=1.0, y=-1, relwidth=1)
+
+    # ------------------------------------------------------------------ лента
+    def _build_banner(self, center):
+        """Баннер блокировки (нулевой баланс, отключённый AI)."""
+        p = self.p
         self.banner = tk.Frame(
-            self, bg=_blend_hex(p["danger"], p["surface"], 0.14),
-            highlightthickness=1, highlightbackground=p["danger"])
-        self.banner.grid(row=4, column=0, sticky="ew", padx=self._px(20),
-                         pady=(self._px(8), 0))
+            center, bg=ai_hud.mix(p["red"], p["panel"], 0.12),
+            highlightthickness=1, highlightbackground=p["red"])
+        self.banner.grid(row=0, column=0, sticky="ew", padx=self._px(16),
+                         pady=(self._px(10), 0))
         self.banner.grid_columnconfigure(0, weight=1)
         self.banner_title = tk.Label(
             self.banner, text="Закончились токены",
-            bg=self.banner["bg"], fg=p["danger"], font=self._font(10, True),
+            bg=self.banner["bg"], fg=p["red"], font=self._head(10),
             anchor="w")
         self.banner_title.grid(row=0, column=0, sticky="w",
-                               padx=(self._px(12), self._px(8)),
-                               pady=(self._px(7), 0))
+                              padx=(self._px(12), self._px(8)),
+                              pady=(self._px(7), 0))
         self.banner_text = tk.Label(
-            self.banner, text="", bg=self.banner["bg"], fg=p["text_dim"],
-            font=self._font(9), anchor="w", justify="left",
-            wraplength=self._px(470))
+            self.banner, text="", bg=self.banner["bg"], fg=p["muted"],
+            font=self._mono(8), anchor="w", justify="left",
+            wraplength=self._px(420))
         self.banner_text.grid(row=1, column=0, sticky="w",
                               padx=(self._px(12), self._px(8)),
                               pady=(0, self._px(7)))
-        self.banner_topup = self._ghost(
-            self.banner, "Пополнить", self.open_topup,
-            bg=self.banner["bg"], size=9, padx=12, pady=6)
-        self.banner_topup.configure(fg=p["danger"], activeforeground="#ffffff",
-                                    activebackground=p["danger"])
+        self.banner_topup = ai_hud.HudButton(
+            self.banner, self._scale, "ПОПОЛНИТЬ", self.open_topup,
+            variant="danger", height=self._px(28), padx=12,
+            font=self._mono(8, True), bg=self.banner["bg"])
         self.banner_topup.grid(row=0, column=1, rowspan=2,
                                padx=(self._px(8), self._px(12)),
                                pady=self._px(8))
         self.banner.grid_remove()
 
-        # ---- вложения, поле ввода и кнопки
-        area = tk.Frame(self, bg=p["surface"])
-        area.grid(row=5, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(8), 0))
-        area.grid_columnconfigure(0, weight=1)
+    def _build_feed(self, center):
+        """Лента: Canvas с фоном-сеткой, прокруткой и пузырями сообщений."""
+        p = self.p
+        holder = tk.Frame(center, bg=p["bg"])
+        holder.grid(row=1, column=0, sticky="nsew")
+        holder.grid_columnconfigure(0, weight=1)
+        holder.grid_rowconfigure(0, weight=1)
+        self.feed_holder = holder
 
-        # Чипы выбранных файлов: над полем, чтобы не сжимать ввод.
-        self.attach_bar = tk.Frame(area, bg=p["surface"])
-        self.attach_bar.grid(row=0, column=0, columnspan=3, sticky="ew",
+        self.feed_canvas = tk.Canvas(
+            holder, bg=p["bg"], highlightthickness=0, bd=0,
+            height=self._px(320), width=self._px(420), takefocus=True)
+        self.feed_canvas.grid(row=0, column=0, sticky="nsew")
+        self._feed_scroll_visible = True
+        self.feed_scroll = ttk.Scrollbar(
+            holder, orient="vertical", command=self.feed_canvas.yview,
+            style="Vertical.TScrollbar")
+        self.feed_scroll.grid(row=0, column=1, sticky="ns",
+                              padx=(self._px(1), 0))
+        # Тащат скроллбар мышью — это ручная прокрутка, автоскролл молчит.
+        for sequence in ("<ButtonPress-1>", "<B1-Motion>"):
+            self.feed_scroll.bind(sequence, self._mark_user_scroll, add="+")
+        self.feed_canvas.configure(yscrollcommand=self.feed_scroll.set)
+
+        self.feed_inner = tk.Frame(self.feed_canvas, bg=p["bg"])
+        self._feed_window = self.feed_canvas.create_window(
+            (0, 0), window=self.feed_inner, anchor="nw")
+        # Сетка живёт в самом содержимом, поэтому едет вместе с лентой и
+        # просвечивает в отступах между панелями сообщений.
+        self.feed_grid = tk.Canvas(
+            self.feed_inner, bg=p["bg"], highlightthickness=0, bd=0,
+            takefocus=0)
+        self.feed_grid.place(x=0, y=0, relwidth=1, relheight=1)
+        self.feed_grid.bind("<Configure>", self._schedule_feed_grid, add="+")
+        self.feed_grid.bind("<Button-1>", self._focus_feed, add="+")
+
+        self.feed_inner.bind("<Configure>", self._on_feed_inner_configure, add="+")
+        self.feed_canvas.bind("<Configure>", self._on_feed_canvas_configure, add="+")
+        # Клавиатурная прокрутка: клик по ленте отдаёт ей фокус, а Prior/Next
+        # (PageUp/PageDown в терминах Tk) листают на страницу.
+        for sequence in FEED_KEYS:
+            self.feed_canvas.bind(sequence, self._on_feed_key)
+        self.feed_canvas.bind("<Button-1>", self._focus_feed, add="+")
+        self.feed_inner.bind("<Button-1>", self._focus_feed, add="+")
+
+    def _schedule_feed_grid(self, _event=None):
+        """Перерисовать сетку ленты не чаще, чем раз в 60 мс."""
+        if self._closed or self._grid_job is not None:
+            return
+        try:
+            self._grid_job = self.after(60, self._paint_feed_grid)
+        except tk.TclError:
+            self._grid_job = None
+
+    def _paint_feed_grid(self):
+        self._grid_job = None
+        if self._closed:
+            return
+        try:
+            width = self.feed_grid.winfo_width()
+            height = self.feed_grid.winfo_height()
+            step = self._px(32)
+            if width <= 1 or height <= 1:
+                return
+            if (width, height) == self._grid_size:
+                return
+            self._grid_size = (width, height)
+            ai_hud.paint_grid(self.feed_grid, width, height, step=step,
+                              color=self.p["grid"])
+            self.feed_grid.lower()
+        except tk.TclError:
+            pass
+
+    def _install_wheel(self):
+        """Поставить (или вернуть) глобальные привязки колеса внутри панели."""
+        if self._closed:
+            return
+        _bind_panel_wheel(self)
+
+    def _on_center_configure(self, event):
+        """Переносы длинных подписей считаем от реальной ширины центра."""
+        width = max(180, int(event.width) - self._px(36))
+        for widget, reserve in ((self.warning, 0),
+                                (self.banner_text, self._px(130))):
+            try:
+                widget.configure(wraplength=max(120, width - reserve))
+            except (tk.TclError, AttributeError):
+                pass
+        self._schedule_feed_grid()
+
+    # ---------------------------------------------------------------- композер
+    def _build_composer(self, center):
+        p = self.p
+        self.composer = ai_hud.HudPanel(
+            center, self._scale, bg=p["panel"], border=p["border"],
+            brackets=True)
+        self.composer.grid(row=3, column=0, sticky="ew", padx=self._px(16),
+                           pady=(self._px(8), 0))
+        # Рамка композера — это и есть «input_frame» для проверок колеса.
+        self.input_frame = self.composer
+
+        inner = tk.Frame(self.composer.content, bg=p["panel"])
+        inner.pack(fill=tk.BOTH, expand=True,
+                   padx=self._px(12), pady=self._px(9))
+        inner.grid_columnconfigure(0, weight=1)
+        self._composer_inner = inner
+
+        # ---- строка агента: папка, статус, «сменить»
+        self.agent_bar = tk.Frame(inner, bg=p["panel"])
+        self.agent_bar.grid(row=0, column=0, sticky="ew",
+                            pady=(0, self._px(5)))
+        self.agent_bar.grid_columnconfigure(1, weight=1)
+        self._ws_icon = tk.Canvas(
+            self.agent_bar, width=self._px(16), height=self._px(16),
+            bg=p["panel"], highlightthickness=0, bd=0, takefocus=0)
+        self._ws_icon.grid(row=0, column=0, sticky="w",
+                           padx=(0, self._px(5)))
+        icons.draw(self._ws_icon, "folder", self._px(8), self._px(8),
+                   size=self._px(12), color=p["cyan"])
+        self.workspace_label = tk.Label(
+            self.agent_bar, text="", bg=p["panel"], fg=p["muted"],
+            font=self._mono(8), anchor="w")
+        self.workspace_label.grid(row=0, column=1, sticky="ew")
+        self.agent_status = tk.Label(
+            self.agent_bar, text="Готов", bg=p["panel"], fg=p["muted"],
+            font=self._mono(8, True), anchor="e")
+        self.agent_status.grid(row=0, column=2, sticky="e",
+                               padx=(self._px(6), 0))
+        self.btn_workspace = ai_hud.HudButton(
+            self.agent_bar, self._scale, "СМЕНИТЬ", self.change_workspace,
+            variant="subtle", height=self._px(20), padx=6,
+            font=self._mono(7, True), fg=p["cyan"], bg=p["panel"])
+        self.btn_workspace.grid(row=0, column=3, sticky="e",
+                                padx=(self._px(6), 0))
+        self.btn_change_folder = self.btn_workspace
+        self.agent_bar.grid_remove()
+
+        # ---- чипы вложений (над полем, чтобы не сжимать ввод)
+        self.attach_bar = tk.Frame(inner, bg=p["panel"])
+        self.attach_bar.grid(row=1, column=0, sticky="ew",
                              pady=(0, self._px(4)))
         self.attach_bar.grid_remove()
 
-        self.input_frame = tk.Frame(
-            area, bg=p["surface_alt"], highlightthickness=1,
-            highlightbackground=p["border"], highlightcolor=p["accent"])
-        self.input_frame.grid(row=1, column=0, sticky="ew")
+        # ---- многострочное поле без рамки: рамку даёт композер
         self.input = tk.Text(
-            self.input_frame, height=3, width=20, wrap="word", bd=0, relief="flat",
-            bg=p["surface_alt"], fg=p["text"], insertbackground=p["text"],
-            highlightthickness=0, font=self._font(10),
-            padx=self._px(10), pady=self._px(8),
+            inner, height=3, width=20, wrap="word", bd=0, relief="flat",
+            bg=p["panel"], fg=p["text"], insertbackground=p["cyan"],
+            highlightthickness=0, font=ai_hud.font_text(10),
+            padx=self._px(2), pady=self._px(2),
+            spacing1=self._px(1), spacing3=self._px(1), undo=True,
         )
-        self.input.pack(fill=tk.BOTH, expand=True)
-        self.input.bind("<FocusIn>", lambda _e: self.input_frame.configure(
-            highlightbackground=p["accent"]), add="+")
-        self.input.bind("<FocusOut>", lambda _e: self.input_frame.configure(
-            highlightbackground=p["border"]), add="+")
+        self.input.grid(row=2, column=0, sticky="ew")
+        self.input.bind("<FocusIn>", self._on_input_focus, add="+")
+        self.input.bind("<FocusOut>", self._on_input_blur, add="+")
         self.input.bind("<Return>", self._on_return)
         self.input.bind("<Shift-Return>", lambda _e: None)
+        self.input.bind("<KeyRelease>", self._on_input_key, add="+")
 
-        # Скрепка рядом с полем: несколько файлов за один выбор.
+        # ---- нижний ряд: скрепка слева, счётчик и кнопки справа
+        bottom = tk.Frame(inner, bg=p["panel"])
+        bottom.grid(row=3, column=0, sticky="ew", pady=(self._px(6), 0))
+        self._composer_actions = bottom
+
         self.btn_attach = tk.Button(
-            area, text="📎", command=self.choose_attachments, bd=0,
-            relief="flat", cursor="hand2", bg=p["surface_alt"],
-            fg=p["text_dim"], activebackground=p["surface_hi"],
-            activeforeground=p["text"], font=(self._family, 12),
-            padx=self._px(11), pady=self._px(11), highlightthickness=0,
-            takefocus=0)
-        self.btn_attach.grid(row=1, column=1, sticky="se",
-                             padx=(self._px(8), 0))
+            bottom, text="📎", command=self.choose_attachments, bd=0,
+            relief="flat", cursor="hand2", bg=p["panel"], fg=p["muted"],
+            activebackground=p["panel2"], activeforeground=p["cyan"],
+            font=(self._family, 11), padx=self._px(7), pady=self._px(3),
+            highlightthickness=1, highlightbackground=p["border"],
+            highlightcolor=p["cyan"], takefocus=0)
+        self.btn_attach.pack(side=tk.LEFT)
         self.btn_attach.bind("<Enter>", lambda _e: self.btn_attach.configure(
-            fg=icons.NEON["cyan"], bg=p["surface_hi"]))
+            fg=p["cyan"], highlightbackground=p["cyan"]))
         self.btn_attach.bind("<Leave>", lambda _e: self.btn_attach.configure(
-            fg=p["text_dim"], bg=p["surface_alt"]))
+            fg=p["muted"], highlightbackground=p["border"]))
+        self.attach_count = tk.Label(
+            bottom, text="", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="w")
+        self.attach_count.pack(side=tk.LEFT, padx=(self._px(6), 0))
 
-        self.btn_send = GradientButton(
-            area, p, text="Отправить", icon="wand", height=self._px(44),
-            command=self.send)
-        self.btn_send.grid(row=1, column=2, sticky="se",
-                           padx=(self._px(8), 0))
+        self.btn_stop = ai_hud.HudButton(
+            bottom, self._scale, "СТОП", self.stop_agent, variant="danger",
+            height=self._px(30), padx=12, font=self._mono(8, True),
+            bg=p["panel"])
+        self.btn_stop.pack(side=tk.RIGHT)
+        self.btn_stop.pack_forget()
+        self.btn_send = ai_hud.HudButton(
+            bottom, self._scale, "ОТПРАВИТЬ", self.send, variant="primary",
+            height=self._px(30), padx=14, font=self._head(9),
+            bg=p["panel"])
+        self.btn_send.pack(side=tk.RIGHT)
+        self.char_count = tk.Label(
+            bottom, text="0 / 8000", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="e")
+        self.char_count.pack(side=tk.RIGHT, padx=(0, self._px(10)))
+        self.btn_retry = ai_hud.HudButton(
+            bottom, self._scale, "ПОВТОРИТЬ", self.retry_agent,
+            variant="ghost", height=self._px(30), padx=10,
+            font=self._mono(8, True), fg=p["amber"], bg=p["panel"])
+        self.btn_retry.pack(side=tk.RIGHT, padx=(0, self._px(6)))
+        self.btn_retry.pack_forget()
 
-        # ---- подсказка, мелкий шрифт и служебные сообщения
-        self.notice = tk.Label(self, text="", bg=p["surface"], fg=p["warning"],
-                               font=self._font(8), anchor="w", justify="left")
-        self.notice.grid(row=6, column=0, sticky="ew", padx=self._px(22),
-                         pady=(self._px(3), 0))
+        self.notice = tk.Label(
+            inner, text="", bg=p["panel"], fg=p["amber"],
+            font=self._mono(7), anchor="w", justify="left")
+        self.notice.grid(row=4, column=0, sticky="ew", pady=(self._px(3), 0))
+        self._update_char_count()
 
-        self.warning = tk.Label(
-            self, text=f"{HINT}\n{WARNING}", bg=p["surface"],
-            fg=p["text_faint"], font=self._font(8), anchor="w", justify="left")
-        self.warning.grid(row=7, column=0, sticky="ew", padx=self._px(22),
-                          pady=(0, self._px(12)))
+    def _on_input_focus(self, _event=None):
+        try:
+            self.composer.set_border(self.p["cyan"])
+        except (tk.TclError, AttributeError):
+            pass
 
+    def _on_input_blur(self, _event=None):
+        try:
+            self.composer.set_border(
+                ai_hud.mix(ai_hud.mode_color(self._mode),
+                           self.p["border"], 0.45))
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _on_input_key(self, _event=None):
+        self._update_char_count()
+
+    def _update_char_count(self, value=None):
+        """Счётчик символов в правом краю композера."""
+        if value is None:
+            value = len(self._input_value())
+        try:
+            limit = 8000
+            color = (self.p["red"] if value > limit else
+                     self.p["amber"] if value > limit * 0.9 else self.p["dim"])
+            self.char_count.configure(text=f"{value} / {limit:,}".replace(",", " "),
+                                      fg=color)
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.attach_count.configure(
+                text=(f"{len(self._pending_attachments)} файл(а)"
+                      if self._pending_attachments else ""))
+        except (tk.TclError, AttributeError):
+            pass
+
+    # ------------------------------------------------------------------ рейл
     def _build_sidebar(self, parent):
-        """Панель чатов слева от ленты: список, «Новый», «Переименовать», «Удалить»."""
+        """Левый рейл сессий: «Новый чат», разделы ЧАТЫ/АГЕНТЫ и действия.
+
+        Разделы видны всегда: пустой список подписан «нет чатов»/«нет
+        агентов». Кнопка «Новый чат» создаёт чат в активном режиме, а
+        маленькие «+ЧАТ»/«+АГЕНТ» — в указанном, не переключая режим
+        заранее.
+        """
         p = self.p
-        sidebar = tk.Frame(parent, bg=p["surface_alt"], width=self._px(176),
-                           highlightthickness=1,
-                           highlightbackground=p["border"])
-        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, self._px(8)))
+        rail = tk.Frame(parent, bg=p["panel"], width=self._px(232),
+                        highlightthickness=1, highlightbackground=p["border"],
+                        bd=0)
+        rail.grid(row=0, column=0, sticky="ns")
         # Панель не должна раздуваться от длинных названий чатов.
-        sidebar.grid_propagate(False)
+        # Дети рейла упакованы pack, поэтому гасим именно pack-пропагацию.
+        rail.pack_propagate(False)
 
-        head = tk.Frame(sidebar, bg=p["surface_alt"])
-        head.pack(fill=tk.X, padx=self._px(8), pady=(self._px(7), 0))
-        tk.Label(head, text="ЧАТЫ", bg=p["surface_alt"], fg=p["text_faint"],
-                 font=self._font(8, True), anchor="w").pack(side=tk.LEFT)
+        head = tk.Frame(rail, bg=p["panel"])
+        head.pack(fill=tk.X, padx=self._px(10),
+                  pady=(self._px(10), self._px(6)))
+        tk.Label(head, text="СЕССИИ", bg=p["panel"], fg=p["muted"],
+                 font=self._mono(7, True), anchor="w").pack(side=tk.LEFT)
+        self.rail_count = tk.Label(
+            head, text="0", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="e")
+        self.rail_count.pack(side=tk.RIGHT)
 
-        self.btn_new_chat = self._ghost(
-            sidebar, "＋ Новый чат", self.new_chat, bg=p["surface_alt"],
-            size=9, padx=8, pady=5)
-        self.btn_new_chat.pack(fill=tk.X, padx=self._px(6),
-                               pady=(self._px(5), self._px(4)))
+        self.btn_new_chat = ai_hud.HudButton(
+            rail, self._scale, "＋ НОВЫЙ ЧАТ", self.new_chat,
+            variant="primary", height=self._px(32), padx=10,
+            font=self._head(9), bg=p["panel"])
+        self.btn_new_chat.pack(fill=tk.X, padx=self._px(8),
+                               pady=(0, self._px(4)))
 
-        list_holder = tk.Frame(sidebar, bg=p["surface_alt"])
-        list_holder.pack(fill=tk.BOTH, expand=True, padx=self._px(4))
+        # Явное создание: не зависит от того, какой сегмент включён сверху.
+        quick = tk.Frame(rail, bg=p["panel"])
+        quick.pack(fill=tk.X, padx=self._px(8), pady=(0, self._px(4)))
+        self.btn_new_chat_mode = ai_hud.HudButton(
+            quick, self._scale, "+ЧАТ", lambda: self.new_chat(MODE_CHAT),
+            variant="ghost", height=self._px(24), padx=6,
+            font=self._mono(7, True), bg=p["panel"])
+        self.btn_new_chat_mode.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_new_agent_mode = ai_hud.HudButton(
+            quick, self._scale, "+АГЕНТ", lambda: self.new_chat(MODE_AGENT),
+            variant="ghost", height=self._px(24), padx=6,
+            font=self._mono(7, True), fg=p["magenta"], bg=p["panel"])
+        self.btn_new_agent_mode.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                                     padx=(self._px(4), 0))
+
+        list_holder = tk.Frame(rail, bg=p["panel"])
+        list_holder.pack(fill=tk.BOTH, expand=True,
+                         padx=self._px(4), pady=(self._px(4), 0))
+        self._chat_list_holder = list_holder
         self.chat_canvas = tk.Canvas(
-            list_holder, bg=p["surface_alt"], highlightthickness=0, bd=0,
-            width=self._px(158))
+            list_holder, bg=p["panel"], highlightthickness=0, bd=0,
+            width=self._px(196))
         self.chat_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.chat_scroll = ttk.Scrollbar(
             list_holder, orient="vertical", command=self.chat_canvas.yview,
             style="Vertical.TScrollbar")
         self.chat_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.chat_canvas.configure(yscrollcommand=self.chat_scroll.set)
-        self.chat_list = tk.Frame(self.chat_canvas, bg=p["surface_alt"])
+        self.chat_list = tk.Frame(self.chat_canvas, bg=p["panel"])
         self._chat_window = self.chat_canvas.create_window(
             (0, 0), window=self.chat_list, anchor="nw")
         self.chat_list.bind(
@@ -1520,19 +2051,439 @@ class AiChatPanel(tk.Frame):
         self.chat_canvas.bind(
             "<Configure>", lambda e: self.chat_canvas.itemconfigure(
                 self._chat_window, width=max(1, e.width)), add="+")
-        enable_mousewheel(self.chat_canvas)
 
-        self.btn_rename_chat = self._ghost(
-            sidebar, "Переименовать", self.rename_chat_dialog,
-            bg=p["surface_alt"], size=8, padx=8, pady=5)
-        self.btn_rename_chat.pack(fill=tk.X, padx=self._px(6),
-                                  pady=(self._px(4), 0))
-        self.btn_delete_chat = self._ghost(
-            sidebar, "Удалить", self.delete_chat_dialog,
-            bg=p["surface_alt"], size=8, padx=8, pady=5, fg=p["danger"])
-        self.btn_delete_chat.pack(fill=tk.X, padx=self._px(6),
-                                  pady=(self._px(2), self._px(7)))
-        return sidebar
+        # ---- два постоянных раздела: «ЧАТЫ» и «АГЕНТЫ»
+        self.chat_sections = {}
+        self.chat_section_headers = {}
+        self.chat_section_bodies = {}
+        self.chat_section_empty = {}
+        self.chat_section_counts = {}
+        for mode_key, title, empty_text in (
+                (MODE_CHAT, "ЧАТЫ", "нет чатов"),
+                (MODE_AGENT, "АГЕНТЫ", "нет агентов")):
+            section = tk.Frame(self.chat_list, bg=p["panel"])
+            section.pack(fill=tk.X, pady=(self._px(7), self._px(1)))
+            header_row = tk.Frame(section, bg=p["panel"])
+            header_row.pack(fill=tk.X, padx=(self._px(8), self._px(8)))
+            header = tk.Label(
+                header_row, text=title, bg=p["panel"], fg=p["dim"],
+                font=self._mono(7, True), anchor="w")
+            header.pack(side=tk.LEFT)
+            count = tk.Label(
+                header_row, text="0", bg=p["panel"], fg=p["dim"],
+                font=self._mono(7), anchor="e")
+            count.pack(side=tk.RIGHT)
+            body = tk.Frame(section, bg=p["panel"])
+            body.pack(fill=tk.X, pady=(self._px(2), 0))
+            empty = tk.Label(
+                section, text=empty_text, bg=p["panel"],
+                fg=p["dim"], font=self._mono(7), anchor="w")
+            # Пустая подпись живёт между заголовком и телом раздела.
+            empty.pack(fill=tk.X, padx=self._px(10), pady=(self._px(1), 0))
+            body.pack_forget()
+            body.pack(fill=tk.X, pady=(self._px(2), 0))
+            self.chat_sections[mode_key] = section
+            self.chat_section_headers[mode_key] = header
+            self.chat_section_bodies[mode_key] = body
+            self.chat_section_empty[mode_key] = empty
+            self.chat_section_counts[mode_key] = count
+
+        bottom = tk.Frame(rail, bg=p["panel"])
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(8),
+                    pady=(self._px(6), self._px(8)))
+        self.btn_rename_chat = ai_hud.HudButton(
+            bottom, self._scale, "Переименовать", self.rename_chat_dialog,
+            variant="ghost", height=self._px(26), padx=8,
+            font=self._mono(8), bg=p["panel"])
+        self.btn_rename_chat.pack(fill=tk.X)
+        self.btn_delete_chat = ai_hud.HudButton(
+            bottom, self._scale, "Удалить", self.delete_chat_dialog,
+            variant="danger", height=self._px(26), padx=8,
+            font=self._mono(8), bg=p["panel"])
+        self.btn_delete_chat.pack(fill=tk.X, pady=(self._px(3), 0))
+        return rail
+
+    # --------------------------------------------------------------- инспектор
+    def _build_inspector(self, parent):
+        """Правый «Пульт»: сессия, токены, инструменты, подтверждения, связь."""
+        p = self.p
+        outer = ai_hud.HudPanel(
+            parent, self._scale, bg=p["panel"], border=p["border"],
+            brackets=True)
+        outer.grid(row=0, column=2, sticky="nsew", padx=(self._px(6), 0))
+        # Ширина инспектора фиксирована, содержимое упаковано pack.
+        outer.pack_propagate(False)
+        outer.configure(width=self._px(264))
+        self.inspector = outer
+
+        head = tk.Frame(outer.content, bg=p["panel"])
+        head.pack(fill=tk.X, padx=self._px(12), pady=(self._px(10), self._px(6)))
+        tk.Label(head, text="ПУЛЬТ", bg=p["panel"], fg=p["text"],
+                 font=self._head(11), anchor="w").pack(side=tk.LEFT)
+        tk.Label(head, text="HUD", bg=p["panel"], fg=p["dim"],
+                 font=self._mono(7, True), anchor="w").pack(
+                     side=tk.LEFT, padx=(self._px(6), 0))
+        self.btn_collapse = ai_hud.HudButton(
+            head, self._scale, "▸", self.toggle_inspector, variant="subtle",
+            width=self._px(20), height=self._px(20),
+            font=self._head(10), fg=p["muted"], bg=p["panel"])
+        self.btn_collapse.pack(side=tk.RIGHT)
+        ai_hud.rule(outer.content, p["border"]).pack(fill=tk.X,
+                                                    padx=self._px(12))
+
+        # Содержимое «Пульта» прокручивается: при 150 % DPI секций больше,
+        # чем высоты окна, и ни одна строка не должна обрезаться.
+        holder = tk.Frame(outer.content, bg=p["panel"])
+        holder.pack(fill=tk.BOTH, expand=True, padx=self._px(12),
+                    pady=(self._px(4), self._px(2)))
+        self._inspector_holder = holder
+        self.inspector_canvas = tk.Canvas(
+            holder, bg=p["panel"], highlightthickness=0, bd=0,
+            takefocus=False)
+        self.inspector_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._inspector_scroll_visible = False
+        self.inspector_scroll = ttk.Scrollbar(
+            holder, orient="vertical", command=self.inspector_canvas.yview,
+            style="Vertical.TScrollbar")
+        self.inspector_canvas.configure(yscrollcommand=self.inspector_scroll.set)
+        body = tk.Frame(self.inspector_canvas, bg=p["panel"])
+        self._inspector_window = self.inspector_canvas.create_window(
+            (0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", self._on_inspector_inner_configure, add="+")
+        self.inspector_canvas.bind(
+            "<Configure>", self._on_inspector_canvas_configure, add="+")
+        self._inspector_body = body
+
+        # ---- СЕССИЯ
+        section = ai_hud.Section(body, self._scale, "СЕССИЯ", color=p["cyan"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.insp_session_id = ai_hud.StatRow(
+            section.body, self._scale, "ID", "—")
+        self.insp_session_id.pack(fill=tk.X)
+        self.insp_mode = ai_hud.StatRow(
+            section.body, self._scale, "РЕЖИМ", "ЧАТ")
+        self.insp_mode.pack(fill=tk.X)
+        self.insp_model = ai_hud.StatRow(
+            section.body, self._scale, "МОДЕЛЬ", DEFAULT_AGENT_MODEL)
+        self.insp_model.pack(fill=tk.X)
+        self.insp_workspace = ai_hud.StatRow(
+            section.body, self._scale, "ПАПКА", "—")
+        self.insp_workspace.pack(fill=tk.X)
+        self.btn_inspector_folder = ai_hud.HudButton(
+            section.body, self._scale, "СМЕНИТЬ ПАПКУ",
+            self.change_workspace, variant="ghost",
+            height=self._px(24), padx=6, font=self._mono(7, True),
+            fg=p["cyan"], bg=p["panel"])
+        self.btn_inspector_folder.pack(fill=tk.X, pady=(self._px(4), 0))
+
+        # ---- ТОКЕНЫ
+        section = ai_hud.Section(body, self._scale, "ТОКЕНЫ · ХОД",
+                                 color=p["lime"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.insp_turn_in = ai_hud.StatRow(
+            section.body, self._scale, "ВХОД", "0")
+        self.insp_turn_in.pack(fill=tk.X)
+        self.insp_turn_out = ai_hud.StatRow(
+            section.body, self._scale, "ВЫХОД", "0")
+        self.insp_turn_out.pack(fill=tk.X)
+        self.insp_turn_charged = ai_hud.StatRow(
+            section.body, self._scale, "СПИСАНО", "0")
+        self.insp_turn_charged.pack(fill=tk.X)
+        ai_hud.rule(section.body, p["border"]).pack(
+            fill=tk.X, pady=(self._px(5), self._px(4)))
+        tk.Label(section.body, text="ЗА СЕССИЮ", bg=p["panel"], fg=p["dim"],
+                 font=self._mono(7, True), anchor="w").pack(
+                     fill=tk.X, pady=(0, self._px(2)))
+        self.insp_session_total = ai_hud.StatRow(
+            section.body, self._scale, "СУММА", "0 t")
+        self.insp_session_total.pack(fill=tk.X)
+        self.insp_session_cost = ai_hud.StatRow(
+            section.body, self._scale, "СТОИМОСТЬ", "0 ₽")
+        self.insp_session_cost.pack(fill=tk.X)
+        self.insp_balance = ai_hud.StatRow(
+            section.body, self._scale, "БАЛАНС", "—")
+        self.insp_balance.pack(fill=tk.X)
+
+        # ---- ИНСТРУМЕНТЫ
+        section = ai_hud.Section(body, self._scale, "ИНСТРУМЕНТЫ",
+                                 color=p["amber"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.insp_tools_frame = tk.Frame(section.body, bg=p["panel"])
+        self.insp_tools_frame.pack(fill=tk.X)
+        self._tools_section = section
+        self.insp_tools_total = tk.Label(
+            section.body, text="0 вызовов", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="w")
+
+        # ---- ПОДТВЕРЖДЕНИЯ
+        section = ai_hud.Section(body, self._scale, "ПОДТВЕРЖДЕНИЯ",
+                                 color=p["magenta"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.insp_approvals = ai_hud.StatRow(
+            section.body, self._scale, "ЗА СЕГОДНЯ", "0")
+        self.insp_approvals.pack(fill=tk.X)
+        self.insp_approvals_allowed = ai_hud.StatRow(
+            section.body, self._scale, "РАЗРЕШЕНО", "0")
+        self.insp_approvals_allowed.pack(fill=tk.X)
+        self.insp_approvals_denied = ai_hud.StatRow(
+            section.body, self._scale, "ЗАПРЕЩЕНО", "0")
+        self.insp_approvals_denied.pack(fill=tk.X)
+        self.insp_approvals_last = tk.Label(
+            section.body, text="", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="w")
+        self.insp_approvals_last.pack_forget()
+
+        # ---- СВЯЗЬ
+        section = ai_hud.Section(body, self._scale, "СВЯЗЬ", color=p["muted"])
+        section.pack(fill=tk.X)
+        self.insp_server = ai_hud.StatRow(
+            section.body, self._scale, "СЕРВЕР", "—")
+        self.insp_server.pack(fill=tk.X)
+        self.insp_latency = ai_hud.StatRow(
+            section.body, self._scale, "ЗАДЕРЖКА", "— мс")
+        self.insp_latency.pack(fill=tk.X)
+        self.insp_runtime = ai_hud.StatRow(
+            section.body, self._scale, "РАНТАЙМ", "—")
+        self.insp_runtime.pack(fill=tk.X)
+        self.insp_connection = ai_hud.StatRow(
+            section.body, self._scale, "СТАТУС", "OFFLINE")
+        self.insp_connection.pack(fill=tk.X)
+
+    def _on_inspector_inner_configure(self, _event=None):
+        try:
+            self.inspector_canvas.configure(
+                scrollregion=self.inspector_canvas.bbox("all"))
+        except tk.TclError:
+            return
+        self._sync_inspector_scroll()
+
+    def _on_inspector_canvas_configure(self, event):
+        try:
+            self.inspector_canvas.itemconfigure(
+                self._inspector_window, width=max(1, event.width))
+        except tk.TclError:
+            return
+        self._sync_inspector_scroll()
+
+    def _sync_inspector_scroll(self):
+        """Скроллбар «Пульта» виден только при переполнении (маленькое окно)."""
+        if self._closed:
+            return
+        try:
+            content = int(self._inspector_body.winfo_reqheight())
+            visible = int(self.inspector_canvas.winfo_height())
+            if visible <= 1:
+                return
+            need = content > visible + 1
+            if need == getattr(self, "_inspector_scroll_visible", False):
+                return
+            self._inspector_scroll_visible = need
+            if need:
+                self.inspector_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                self.inspector_scroll.pack_forget()
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+
+    def _scroll_inspector(self, event):
+        """Колесо над инспектором листает «Пульт», а не ленту."""
+        steps = self._wheel_steps(event)
+        if not steps:
+            return
+        try:
+            self.inspector_canvas.yview_scroll(steps, "units")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def toggle_inspector(self):
+        """Свернуть/развернуть правый инспектор кнопкой «ПУЛЬТ»."""
+        if self._closed:
+            return self._inspector_open
+        self._inspector_open = not self._inspector_open
+        try:
+            if self._inspector_open:
+                self.inspector.grid()
+            else:
+                self.inspector.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.btn_inspector.set_text(
+                "ПУЛЬТ ▸" if self._inspector_open else "ПУЛЬТ ◂")
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.after_idle(self._sync_inspector_scroll)
+        except tk.TclError:
+            pass
+        return self._inspector_open
+
+    def _refresh_inspector(self):
+        """Обновить показатели «Пульта» из состояния окна."""
+        if self._closed:
+            return
+        try:
+            chat = self._active_chat() or {}
+            session_id = str(chat.get("dsh_session_id") or "")
+            mode = str(chat.get("mode") or self._mode)
+            turn = self._turn_usage
+            session = self._session_usage
+            total = int(session.get("in", 0)) + int(session.get("out", 0))
+            cost = float(session.get("charged", 0)) * self.rub_per_million / 1e6
+            balance = self.balance
+            base = self._engine_base_url()
+            server = base or "—"
+            if base:
+                try:
+                    server = urlparse(base).netloc or base
+                except ValueError:
+                    pass
+            self.insp_session_id.set(session_id[-8:] if session_id else "—")
+            self.insp_mode.set(
+                "АГЕНТ" if mode == MODE_AGENT else "ЧАТ",
+                ai_hud.mode_color(mode))
+            self.insp_model.set(self._agent_model())
+            self.insp_workspace.set(_short_path(self._workspace, 20))
+            self.insp_turn_in.set(format_number(turn.get("in", 0)))
+            self.insp_turn_out.set(format_number(turn.get("out", 0)))
+            self.insp_turn_charged.set(
+                format_number(turn.get("charged", 0)),
+                self.p["amber"] if turn.get("charged") else self.p["text"])
+            self.insp_session_total.set(f"{format_number(total)} t")
+            self.insp_session_cost.set(f"{format_rub(cost)} ₽")
+            self.insp_balance.set(
+                ("—" if balance is None else f"{format_number(balance)} t"),
+                self.p["red"] if (balance is not None
+                                  and balance < self.min_charge) else self.p["text"])
+            self.insp_server.set(_short_path(server, 18))
+            self.insp_latency.set(
+                ("— мс" if self._state_latency_ms is None
+                 else f"{self._state_latency_ms} мс"))
+            runtime_color = {"OK": self.p["lime"], "ОШИБКА": self.p["red"],
+                             "ЗАНЯТ": self.p["amber"]}.get(
+                                 self._runtime_state, self.p["muted"])
+            self.insp_runtime.set(self._runtime_state, runtime_color)
+            self.insp_connection.set(
+                "ONLINE" if self._online else "OFFLINE",
+                self.p["lime"] if self._online else self.p["red"])
+            approvals = self._approvals
+            allowed = int(approvals.get("allowed", 0))
+            denied = int(approvals.get("denied", 0))
+            self.insp_approvals.set(str(int(approvals.get("today", 0))))
+            self.insp_approvals_allowed.set(
+                str(allowed), self.p["lime"] if allowed else self.p["muted"])
+            self.insp_approvals_denied.set(
+                str(denied), self.p["red"] if denied else self.p["muted"])
+            last = str(approvals.get("last") or "")
+            self.insp_approvals_last.configure(
+                text=("последнее: " + _short_path(last, 24)) if last else "")
+            if last and not self.insp_approvals_last.winfo_manager():
+                self.insp_approvals_last.pack(fill=tk.X,
+                                              pady=(self._px(2), 0))
+            elif not last and self.insp_approvals_last.winfo_manager():
+                self.insp_approvals_last.pack_forget()
+            try:
+                self.rail_count.configure(
+                    text=str(len(self._store.get("chats") or [])))
+            except (tk.TclError, AttributeError):
+                pass
+        except (tk.TclError, AttributeError, KeyError, TypeError, ValueError):
+            pass
+
+    def _render_tool_stats(self):
+        """Список инструментов в инспекторе: имя и число вызовов."""
+        frame = getattr(self, "insp_tools_frame", None)
+        if frame is None:
+            return
+        try:
+            for child in frame.winfo_children():
+                child.destroy()
+            stats = sorted(self._tool_stats.items(),
+                           key=lambda item: (-item[1], item[0]))
+            total = sum(self._tool_stats.values())
+            if not stats:
+                tk.Label(frame, text="вызовов не было", bg=self.p["panel"],
+                         fg=self.p["dim"], font=self._mono(7),
+                         anchor="w").pack(fill=tk.X)
+            for name, count in stats[:6]:
+                row = tk.Frame(frame, bg=self.p["panel"])
+                row.pack(fill=tk.X, pady=self._px(1))
+                dot = tk.Canvas(row, width=self._px(6), height=self._px(6),
+                                bg=self.p["panel"], highlightthickness=0,
+                                bd=0, takefocus=0)
+                dot.pack(side=tk.LEFT)
+                ai_hud.draw_dot(dot, self._px(3), self._px(3),
+                                ai_hud.tool_icon_color(name),
+                                radius=max(1, self._px(1)), glow=False)
+                tk.Label(row, text=_short_path(name, 16), bg=self.p["panel"],
+                         fg=self.p["muted"], font=self._mono(7),
+                         anchor="w").pack(side=tk.LEFT, padx=(self._px(5), 0))
+                tk.Label(row, text=str(count), bg=self.p["panel"],
+                         fg=self.p["text"], font=self._mono(7),
+                         anchor="e").pack(side=tk.RIGHT)
+            self.insp_tools_total.configure(text=f"{total} вызовов")
+            try:
+                self._tools_section.chip.set_text(
+                    f"ИНСТРУМЕНТЫ · {total}" if total else "ИНСТРУМЕНТЫ")
+            except (AttributeError, tk.TclError):
+                pass
+        except tk.TclError:
+            pass
+
+    def _set_online(self, online):
+        """Индикатор соединения: точка lime/red и подпись ONLINE/OFFLINE."""
+        self._online = bool(online)
+        try:
+            size = self._px(10)
+            self._conn_dot.delete("all")
+            ai_hud.draw_dot(self._conn_dot, size / 2, size / 2,
+                            self.p["lime"] if self._online else self.p["red"],
+                            radius=max(2, self._px(2)))
+            self.conn_label.configure(
+                text=("ONLINE" if self._online else "OFFLINE"),
+                fg=(self.p["lime"] if self._online else self.p["red"]))
+        except (tk.TclError, AttributeError):
+            pass
+        self._refresh_inspector()
+
+    # ------------------------------------------------------------- статус-строка
+    def _build_statusbar(self):
+        p = self.p
+        self.statusbar = tk.Frame(self, bg=p["panel"],
+                                  height=self._px(24),
+                                  highlightthickness=1,
+                                  highlightbackground=p["border"])
+        self.statusbar.grid(row=2, column=0, sticky="ew")
+        self.statusbar.grid_propagate(False)
+        self.statusbar.grid_columnconfigure(1, weight=1)
+        self.status_left = tk.Label(
+            self.statusbar, text="DSH · sdk · runtime OK", bg=p["panel"],
+            fg=p["muted"], font=self._mono(7), anchor="w")
+        self.status_left.grid(row=0, column=0, sticky="w",
+                              padx=(self._px(12), 0))
+        self.status_hint = tk.Label(
+            self.statusbar, text=STATUS_HINT, bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="center")
+        self.status_hint.grid(row=0, column=1, sticky="ew")
+        self.status_right = tk.Label(
+            self.statusbar,
+            text=f"ECO BURO SYSTEM {APP_VERSION} · {DEFAULT_AGENT_MODEL.upper()}",
+            bg=p["panel"], fg=p["muted"], font=self._mono(7), anchor="e")
+        self.status_right.grid(row=0, column=2, sticky="e",
+                               padx=(0, self._px(12)))
+
+    def _update_statusbar(self):
+        """Правая часть статус-строки: версия и фактическая модель."""
+        try:
+            self.status_right.configure(
+                text=(f"ECO BURO SYSTEM {APP_VERSION} · "
+                      f"{self._agent_model().upper()}"))
+            runtime = self._runtime_state
+            self.status_left.configure(
+                text=f"DSH · sdk · runtime {runtime}",
+                fg=(self.p["red"] if runtime == "ОШИБКА" else self.p["muted"]))
+        except (tk.TclError, AttributeError):
+            pass
 
     # -------------------------------------------------------------- чаты
     def _active_chat(self):
@@ -1551,71 +2502,193 @@ class AiChatPanel(tk.Frame):
             return False
 
     def _render_chat_list(self):
-        """Перерисовать список чатов: заголовок, время, подсветка активного."""
+        """Перерисовать оба раздела: строки, «нет чатов/агентов», подсветка.
+
+        Списки не смешиваются: чаты с ``mode="chat"`` живут только в разделе
+        «Чаты», агентские сессии — только в «Агентах», даже если у них общий
+        пользователь и одна лента истории.
+        """
         if not hasattr(self, "chat_list") or self._closed:
             return
         try:
-            for child in self.chat_list.winfo_children():
-                child.destroy()
-        except tk.TclError:
+            for body in self.chat_section_bodies.values():
+                for child in body.winfo_children():
+                    child.destroy()
+        except (AttributeError, tk.TclError):
             return
         p = self.p
         self._chat_rows = []
         active = str(self._store.get("active") or "")
-        for chat in ai_store.sorted_chats(self._store):
-            chat_id = chat.get("id")
-            selected = chat_id == active
-            bg = p["accent_soft"] if selected else p["surface_alt"]
-            row = tk.Frame(self.chat_list, bg=bg, cursor="hand2",
-                           highlightthickness=1,
-                           highlightbackground=(p["accent"] if selected
-                                                else p["surface_alt"]))
-            row.pack(fill=tk.X, padx=self._px(2), pady=self._px(1))
-            title = tk.Label(
-                row, text=_one_line(chat.get("title") or ai_store.DEFAULT_TITLE, 18),
-                bg=bg, fg=(p["text"] if selected else p["text_dim"]),
-                font=self._font(8, selected), anchor="w", justify="left",
-                cursor="hand2")
-            title.pack(fill=tk.X, padx=self._px(6), pady=(self._px(3), 0))
-            mode_text = "Агент" if chat.get("mode") == MODE_AGENT else "Чат"
-            stamp = ai_store.format_chat_time(chat.get("updated"))
-            meta = f"{mode_text} · {stamp}" if stamp else mode_text
-            time_label = tk.Label(
-                row, text=meta, bg=bg, fg=p["text_faint"],
-                font=self._font(7), anchor="w", cursor="hand2")
-            time_label.pack(fill=tk.X, padx=self._px(6),
-                            pady=(0, self._px(3)))
-            for widget in (row, title, time_label):
-                widget.bind("<Button-1>",
-                            lambda _event, cid=chat_id: self.activate_chat(cid))
-                widget.bind("<MouseWheel>", self._on_chat_list_wheel)
-                widget.bind("<Button-4>", self._on_chat_list_wheel)
-                widget.bind("<Button-5>", self._on_chat_list_wheel)
-            self._chat_rows.append({"id": chat_id, "row": row,
-                                    "title": title, "time": time_label})
+        chats = ai_store.sorted_chats(self._store)
+        counts = {}
+        for mode_key in MODES:
+            body = self.chat_section_bodies.get(mode_key)
+            if body is None:
+                continue
+            group = [chat for chat in chats
+                     if str(chat.get("mode") or MODE_CHAT) == mode_key]
+            counts[mode_key] = len(group)
+            empty = self.chat_section_empty.get(mode_key)
+            if empty is not None:
+                try:
+                    if group:
+                        empty.pack_forget()
+                    else:
+                        empty.pack(fill=tk.X, padx=self._px(10),
+                                   pady=(self._px(1), 0))
+                except tk.TclError:
+                    pass
+            for chat in group:
+                self._chat_rows.append(self._build_chat_row(body, chat, active))
+        # Счётчики разделов и общее число сессий в шапке рейла.
+        for mode_key, count_widget in getattr(
+                self, "chat_section_counts", {}).items():
+            try:
+                count_widget.configure(text=str(counts.get(mode_key, 0)))
+            except tk.TclError:
+                pass
         try:
-            self.chat_canvas.update_idletasks()
-            self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox("all"))
+            self.rail_count.configure(text=str(len(chats)))
+        except (tk.TclError, AttributeError):
+            pass
+        self._update_chat_section_headers()
+        try:
+            # Без update_idletasks: scrollregion считаем по запрошенной высоте
+            # списка — открытие окна не должно ждать полной раскладки рейла.
+            width = max(1, int(self.chat_canvas.winfo_width()))
+            self.chat_canvas.configure(
+                scrollregion=(0, 0, width,
+                              max(1, self.chat_list.winfo_reqheight())))
         except tk.TclError:
+            pass
+
+    def _build_chat_row(self, parent, chat, active):
+        """Строка сессии: заголовок, время и «≈ токены» моно, левая неон-полоса.
+
+        Активная строка получает двухпиксельную циановую полосу слева и
+        подложку panel2; при наведении подсвечивается бордер.
+        """
+        p = self.p
+        chat_id = chat.get("id")
+        selected = chat_id == active
+        bg = ai_hud.tint(p["cyan"], 0.10) if selected else p["panel"]
+        border = p["cyan"] if selected else p["panel"]
+        row = tk.Frame(parent, bg=bg, cursor="hand2", highlightthickness=1,
+                       highlightbackground=border, bd=0)
+        row.pack(fill=tk.X, padx=self._px(5), pady=self._px(2))
+
+        bar = tk.Frame(row, bg=p["cyan"] if selected else bg,
+                       width=self._px(2))
+        bar.pack(side=tk.LEFT, fill=tk.Y)
+
+        body = tk.Frame(row, bg=bg, cursor="hand2")
+        body.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                  padx=(self._px(7), self._px(6)),
+                  pady=(self._px(4), self._px(4)))
+        title = tk.Label(
+            body, text=_one_line(chat.get("title") or ai_store.DEFAULT_TITLE, 22),
+            bg=bg, fg=(p["text"] if selected else p["muted"]),
+            font=ai_hud.font_text(9, selected), anchor="w", justify="left",
+            cursor="hand2")
+        title.pack(fill=tk.X)
+        # Режим уже задан заголовком раздела; в строке — время и объём сессии.
+        stamp = ai_store.format_chat_time(chat.get("updated"))
+        approx = sum(len(str(m.get("text") or ""))
+                     for m in (chat.get("messages") or [])) // 4
+        meta = tk.Label(
+            body, text=f"{stamp or '—'} · ≈ {format_number(approx)} t",
+            bg=bg, fg=p["dim"], font=self._mono(7), anchor="w",
+            cursor="hand2")
+        meta.pack(fill=tk.X, pady=(self._px(1), 0))
+
+        def hover(_event=None, on=True):
+            if selected:
+                return
+            try:
+                row.configure(highlightbackground=(p["borderHi"] if on
+                                                   else p["panel"]))
+            except tk.TclError:
+                pass
+
+        for widget in (row, bar, body, title, meta):
+            widget.bind("<Button-1>",
+                        lambda _event, cid=chat_id: self.activate_chat(cid))
+            widget.bind("<Enter>", hover, add="+")
+            widget.bind("<Leave>", lambda _e: hover(on=False), add="+")
+            widget.bind("<MouseWheel>", self._on_chat_list_wheel)
+            widget.bind("<Button-4>", self._on_chat_list_wheel)
+            widget.bind("<Button-5>", self._on_chat_list_wheel)
+        return {"id": chat_id, "row": row, "title": title, "time": meta,
+                "mode": chat.get("mode") or MODE_CHAT}
+
+    def _update_chat_section_headers(self):
+        """Заголовок активного режима — неоновый, второй — приглушённый."""
+        for mode_key, header in getattr(self, "chat_section_headers", {}).items():
+            color = ai_hud.mode_color(mode_key)
+            active = mode_key == self._mode
+            try:
+                header.configure(fg=(color if active else self.p["dim"]))
+            except tk.TclError:
+                pass
+            count = getattr(self, "chat_section_counts", {}).get(mode_key)
+            if count is not None:
+                try:
+                    count.configure(fg=(color if active else self.p["dim"]))
+                except tk.TclError:
+                    pass
+
+    def _show_chat_section(self, mode):
+        """Прокрутить боковой список к разделу выбранного режима."""
+        if self._closed:
+            return
+        section = getattr(self, "chat_sections", {}).get(mode)
+        if section is None:
+            return
+        try:
+            # Сначала дешёвая проверка: если список целиком влезает, раскладку
+            # не форсируем (update_idletasks на 50 чатах заметно тормозит).
+            height = self.chat_canvas.winfo_height()
+            if height <= 1:
+                height = max(1, int(self.chat_canvas.cget("height") or 1))
+            if self.chat_list.winfo_reqheight() <= height:
+                self.chat_canvas.yview_moveto(0.0)
+                return
+            self.chat_canvas.update_idletasks()
+            bbox = self.chat_canvas.bbox("all")
+            if not bbox:
+                return
+            total = max(1, bbox[3] - bbox[1])
+            if total <= height:
+                self.chat_canvas.yview_moveto(0.0)
+                return
+            header = self.chat_section_headers.get(mode)
+            top = section.winfo_y() + (header.winfo_y() if header is not None else 0)
+            offset = max(0, min(total - height, top - self._px(2)))
+            self.chat_canvas.yview_moveto(offset / total)
+        except (tk.TclError, TypeError, ValueError):
             pass
 
     def _on_chat_list_wheel(self, event):
         """Колесо над строками чатов прокручивает список, а не ленту."""
-        try:
-            if getattr(event, "num", None) == 4:
-                self.chat_canvas.yview_scroll(-1, "units")
-            elif getattr(event, "num", None) == 5:
-                self.chat_canvas.yview_scroll(1, "units")
-            elif event.delta:
-                self.chat_canvas.yview_scroll(int(-event.delta / 120), "units")
-        except tk.TclError:
-            pass
+        self._scroll_chat_list(event)
         return "break"
 
+    def _scroll_chat_list(self, event):
+        """Прокрутить боковой список на шаг колеса (без исключений)."""
+        steps = self._wheel_steps(event)
+        if not steps:
+            return
+        try:
+            self.chat_canvas.yview_scroll(steps, "units")
+        except tk.TclError:
+            pass
+
     def _clear_feed(self):
-        """Очистить ленту перед показом другого чата."""
+        """Очистить ленту перед показом другого чата (сетка остаётся)."""
         try:
             for child in self.feed_inner.winfo_children():
+                if child is getattr(self, "feed_grid", None):
+                    continue
                 child.destroy()
         except tk.TclError:
             pass
@@ -1624,6 +2697,11 @@ class AiChatPanel(tk.Frame):
         self._tool_cards = []
         self._agent_text_widget = None
         self._agent_streamed = False
+        try:
+            self.feed_grid.lower()
+        except (tk.TclError, AttributeError):
+            pass
+        self._schedule_feed_geometry()
 
     def _render_active_chat(self):
         """Показать сообщения активного чата (или приветствие пустого)."""
@@ -1638,7 +2716,8 @@ class AiChatPanel(tk.Frame):
             role = str(message.get("role") or "assistant")
             who = "Агент" if (mode == MODE_AGENT and role == "assistant") else None
             self._add_bubble(role, str(message.get("text") or ""), who=who,
-                             attachments=message.get("attachments") or [])
+                             attachments=message.get("attachments") or [],
+                             ts=message.get("ts"))
         self._history = trim_history([
             {"role": m.get("role"), "content": m.get("text") or ""}
             for m in messages if str(m.get("text") or "").strip()
@@ -1655,7 +2734,9 @@ class AiChatPanel(tk.Frame):
             self.after(300, self._apply_bubble_width)
         except tk.TclError:
             pass
-        self._scroll_to_bottom()
+        # При открытии/переключении чата лента всегда внизу — это не тот
+        # случай, когда нужно беречь позицию чтения.
+        self._scroll_to_bottom(force=True)
 
     def _close_engine(self):
         """Закрыть движок текущего чата (в фоне) перед переключением."""
@@ -1695,15 +2776,21 @@ class AiChatPanel(tk.Frame):
         self._save_mode_state()
         return True
 
-    def new_chat(self):
-        """Создать чат в текущем режиме и переключиться на него."""
+    def new_chat(self, mode=None):
+        """Создать чат и переключиться на него.
+
+        Без аргумента — в активном режиме (сегмент «Чат»/«Агент» сверху).
+        Явный ``mode`` нужен кнопкам «+ Чат»/«+ Агент»: они создают чат в
+        своём разделе и переводят переключатель на него.
+        """
         if self._closed:
             return None
         if self._agent_busy or self.busy:
             self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
             return None
+        target_mode = mode if mode in MODES else self._mode
         self._close_engine()
-        chat = ai_store.new_chat(self._store, self._mode)
+        chat = ai_store.new_chat(self._store, target_mode)
         self._save_store()
         self._pending_attachments = []
         self._render_pending_attachments()
@@ -1913,22 +3000,28 @@ class AiChatPanel(tk.Frame):
         return Path.home().joinpath(*DEFAULT_WORKSPACE)
 
     def _read_mode_state(self):
-        """Режим и папка: из переданного Config, иначе из ``ai_mode.json``."""
+        """Режим, папка и счётчик подтверждений из Config или ``ai_mode.json``."""
         if self._config is not None:
             try:
-                return {"mode": self._config.get("ai_mode"),
-                        "workspace": self._config.get("ai_workspace")}
+                state = {"mode": self._config.get("ai_mode"),
+                         "workspace": self._config.get("ai_workspace")}
+                approvals = self._config.get("ai_approvals")
+                if approvals is not None:
+                    state["approvals"] = approvals
+                return state
             except Exception:
                 return {}
         return load_mode_data(self._mode_file)
 
     def _save_mode_state(self):
         """Сохранить режим (и папку) в конфиг или ``ai_mode.json``."""
-        payload = {"mode": self._mode, "workspace": str(self._workspace)}
+        payload = {"mode": self._mode, "workspace": str(self._workspace),
+                   "approvals": dict(self._approvals)}
         if self._config is not None:
             try:
                 self._config["ai_mode"] = self._mode
                 self._config["ai_workspace"] = str(self._workspace)
+                self._config["ai_approvals"] = dict(self._approvals)
                 self._config.save()
                 return
             except Exception:
@@ -1944,8 +3037,10 @@ class AiChatPanel(tk.Frame):
             self.mode_switch.set_mode(mode)
             self.subtitle_label.configure(
                 text=AGENT_SUBTITLE if agent else CHAT_SUBTITLE)
-            self.warning.configure(
-                text=AGENT_WARNING if agent else f"{HINT}\n{WARNING}")
+            self.warning.configure(text=AGENT_WARNING if agent else WARNING)
+            # Неоновая полоса композера окрашивается в цвет режима.
+            self.composer.set_border(
+                ai_hud.mix(ai_hud.mode_color(mode), self.p["border"], 0.45))
             if agent:
                 self._stop_typing()
                 self.typing.grid_remove()
@@ -1956,6 +3051,15 @@ class AiChatPanel(tk.Frame):
         except tk.TclError:
             pass
         self._update_send_state()
+        # Разделы списка слева: подсветить текущий и показать его заголовок.
+        self._update_chat_section_headers()
+        self._update_workspace_label()
+        self._update_statusbar()
+        self._refresh_inspector()
+        try:
+            self.after_idle(lambda m=mode: self._show_chat_section(m))
+        except tk.TclError:
+            pass
         if save:
             self._save_mode_state()
 
@@ -1999,9 +3103,10 @@ class AiChatPanel(tk.Frame):
     def _update_workspace_label(self):
         try:
             self.workspace_label.configure(
-                text="Рабочая папка: " + _short_path(self._workspace, 64))
+                text="Рабочая папка: " + _short_path(self._workspace, 38))
         except tk.TclError:
             pass
+        self._refresh_inspector()
 
     def change_workspace(self):
         """Выбрать другую рабочую папку агента через системный диалог."""
@@ -2042,6 +3147,7 @@ class AiChatPanel(tk.Frame):
                 who="Агент")
             self._agent_set_status("Готов")
             self._flash_notice("Рабочая папка изменена.")
+            self._refresh_inspector()
 
     # ------------------------------------------------------- движок: пути
     def _session_login(self):
@@ -2243,6 +3349,7 @@ class AiChatPanel(tk.Frame):
         self._agent_stopping = False
         self._agent_cancelled = False
         self._hide_retry()
+        self._begin_turn()
         self._agent_set_busy(True)
         # Новый ход — новые часы: секунды всегда считаются от отправки.
         self._agent_started_at = None
@@ -2292,10 +3399,11 @@ class AiChatPanel(tk.Frame):
         self._agent_busy = bool(busy)
         try:
             if self._agent_busy:
-                self.btn_stop.pack(side=tk.RIGHT)
+                # СТОП стоит справа от «Отправить» — как в макете композера.
+                self.btn_stop.pack(side=tk.RIGHT, before=self.btn_send)
             else:
                 self.btn_stop.pack_forget()
-        except tk.TclError:
+        except (tk.TclError, AttributeError):
             pass
         if self._agent_busy:
             self._arm_agent_watchdog()
@@ -2306,7 +3414,11 @@ class AiChatPanel(tk.Frame):
             self._agent_last_event = None
             self._cancel_agent_tick()
             self._disarm_agent_watchdog()
+            if self._runtime_state != "ОШИБКА":
+                self._runtime_state = "OK"
+        self._update_statusbar()
         self._update_send_state()
+        self._refresh_inspector()
 
     # ------------------------------------------------- страховка от зависания
     def _arm_agent_watchdog(self):
@@ -2360,7 +3472,7 @@ class AiChatPanel(tk.Frame):
         busy = self.blocked or self.busy or self._agent_busy
         try:
             self.btn_send.set_enabled(not busy)
-        except tk.TclError:
+        except (tk.TclError, AttributeError):
             pass
         try:
             self.btn_attach.configure(state=("disabled" if busy else "normal"))
@@ -2369,10 +3481,11 @@ class AiChatPanel(tk.Frame):
         try:
             self.input.configure(
                 state=("disabled" if busy else "normal"),
-                fg=(self.p["text_faint"] if busy else self.p["text"]),
+                fg=(self.p["dim"] if busy else self.p["text"]),
             )
         except (AttributeError, tk.TclError, KeyError):
             pass
+        self._update_char_count()
 
     def _agent_set_status(self, text, color=None):
         try:
@@ -2454,8 +3567,9 @@ class AiChatPanel(tk.Frame):
 
     def _show_retry(self):
         try:
-            self.btn_retry.pack(side=tk.RIGHT, padx=(0, self._px(6)))
-        except tk.TclError:
+            self.btn_retry.pack(side=tk.RIGHT, padx=(0, self._px(6)),
+                                before=self.char_count)
+        except (tk.TclError, AttributeError):
             pass
 
     # ---------------------------------------------------- очередь агента
@@ -2483,6 +3597,10 @@ class AiChatPanel(tk.Frame):
             elif kind == "engine_ready":
                 self._engine = payload
                 self._engine_ready = True
+                if not self._agent_busy:
+                    self._runtime_state = "OK"
+                self._update_statusbar()
+                self._refresh_inspector()
             elif kind == "done":
                 self._on_agent_done(payload)
             elif kind == "error":
@@ -2522,7 +3640,8 @@ class AiChatPanel(tk.Frame):
                 # Даём повторной попытке полное окно страховки UI.
                 self._arm_agent_watchdog()
                 self._agent_begin_phase("retrying")
-                self._add_bubble("assistant", AGENT_RETRY_LINE, who="Агент")
+                self._add_bubble("assistant", AGENT_RETRY_LINE, kind="system",
+                                 who="Агент")
                 self._schedule_feed_scroll()
             elif state == "idle" and self._agent_busy:
                 # Ход закончился: гасим часы, чтобы тик не вернул «Думает…»
@@ -2539,17 +3658,28 @@ class AiChatPanel(tk.Frame):
         if phase in ("end", "done", "finish", "error"):
             card = self._find_running_card(name)
             if card is None:                  # конец без старта — не теряем событие
+                self._count_tool(name)
                 card = _ToolCard(self, name, args, phase="start")
                 self._tool_cards.append(card)
             failed = phase == "error" or _tool_failed(event)
             card.finish(event.get("result"), error=failed)
         else:
-            self._agent_text_widget = None     # текст после инструмента — новый пузырь
+            # Текст после инструмента — новый пузырь; предыдущий закрываем.
+            self._finish_stream_bubble()
+            self._agent_text_widget = None
+            self._count_tool(name)
             card = _ToolCard(self, name, args, phase="start")
             self._tool_cards.append(card)
         if self._agent_busy and self._agent_phase == "thinking":
             self._agent_status_render()
         self._schedule_feed_scroll()
+
+    def _count_tool(self, name):
+        """Учесть вызов инструмента в инспекторе «Пульт»."""
+        key = str(name or "tool")
+        self._tool_stats[key] = self._tool_stats.get(key, 0) + 1
+        self._render_tool_stats()
+        self._refresh_inspector()
 
     def _find_running_card(self, name):
         for card in reversed(self._tool_cards):
@@ -2579,6 +3709,12 @@ class AiChatPanel(tk.Frame):
                 return bubble
         return None
 
+    def _finish_stream_bubble(self):
+        """Закрыть текущий потоковый пузырь: разметка markdown + высота."""
+        bubble = self._bubble_for(self._agent_text_widget)
+        if bubble is not None:
+            bubble.finish_stream()
+
     def _schedule_feed_scroll(self):
         if self._closed:
             return
@@ -2591,6 +3727,11 @@ class AiChatPanel(tk.Frame):
     def _on_agent_done(self, payload):
         if self._closed:
             return
+        # Секунды хода считаем до сброса «занято»: _agent_set_busy чистит часы.
+        elapsed = 0.0
+        if self._turn_started is not None:
+            elapsed = max(0.0, time.monotonic() - self._turn_started)
+        self._finish_stream_bubble()
         self._agent_set_busy(False)
         self._agent_text_widget = None
         stopped = self._agent_stopping
@@ -2600,6 +3741,8 @@ class AiChatPanel(tk.Frame):
             return
         text = ""
         chat_id = self._inflight_chat_id
+        usage = None
+        balance_after = None
         if isinstance(payload, dict):
             text = str(payload.get("text") or payload.get("reply") or "").strip()
             # Движок возвращает фактический id сессии DSH — храним его в чате,
@@ -2615,18 +3758,25 @@ class AiChatPanel(tk.Frame):
             balance = payload.get("balance")
             if balance is not None:
                 try:
-                    self.balance = int(balance)
+                    balance_after = int(balance)
+                    self.balance = balance_after
                     self._update_balance_label()
                 except (TypeError, ValueError):
-                    pass
+                    balance_after = None
         elif isinstance(payload, str):
             text = payload.strip()
         if text and not self._agent_streamed:
             self._add_bubble("assistant", text, who="Агент")
         if text and not stopped:
             self._append_store_message("assistant", text, chat_id=chat_id)
+        if not stopped:
+            # «Списано» окончательно уточнит state() сразу после хода.
+            self._finish_turn_metrics(usage, balance_after=balance_after,
+                                      seconds=elapsed,
+                                      wait_state=(balance_after is None))
         if stopped:
             self._agent_set_status("Остановлено", self.p["warning"])
+            self._runtime_state = "OK"
         else:
             self._agent_set_status("Готово", self.p["success"])
             self._hide_retry()
@@ -2641,9 +3791,13 @@ class AiChatPanel(tk.Frame):
         if self._closed:
             return
         code, message = _engine_error_info(exc)
+        self._finish_stream_bubble()
         self._agent_set_busy(False)
         self._agent_stopping = False
         self._agent_text_widget = None
+        self._runtime_state = "ОШИБКА"
+        self._update_statusbar()
+        self._refresh_inspector()
         self._add_bubble("assistant", message, kind="error", who="Агент")
         self._agent_set_status("Ошибка", self.p["danger"])
         self._show_retry()              # «Повторить» есть у любой ошибки
@@ -2677,6 +3831,7 @@ class AiChatPanel(tk.Frame):
         """
         if self._closed or not self._agent_busy:
             return
+        self._finish_stream_bubble()
         self._agent_cancelled = True
         self._agent_stopping = True
         # Если висит подтверждение — закрываем его отказом, иначе поток
@@ -2766,11 +3921,29 @@ class AiChatPanel(tk.Frame):
         line = {"today": "Разрешено на сегодня: ",
                 "once": "Разрешено: ",
                 "reject": "Запрещено: "}.get(answer, "Запрещено: ")
-        self._add_bubble("assistant", line + str(tool), who="Агент")
+        # Разрешения — служебные строки ленты (тонкая линия с иконкой).
+        self._add_bubble("assistant", line + str(tool), kind="system",
+                         who="Агент")
+        self._count_approval(answer, tool)
         if self._agent_busy and self._agent_phase != "retrying":
             # Человек ответил — снова «Думает…», счётчик продолжает идти.
             self._agent_begin_phase("thinking")
         self._schedule_feed_scroll()
+
+    def _count_approval(self, answer, tool):
+        """Счётчик подтверждений «за сегодня» для инспектора."""
+        today = time.strftime("%d.%m.%Y")
+        if self._approvals.get("date") != today:
+            self._approvals = {"date": today, "allowed": 0, "denied": 0,
+                               "today": 0, "last": ""}
+        self._approvals["today"] = int(self._approvals.get("today", 0)) + 1
+        if answer == "reject":
+            self._approvals["denied"] = int(self._approvals.get("denied", 0)) + 1
+        else:
+            self._approvals["allowed"] = int(self._approvals.get("allowed", 0)) + 1
+        self._approvals["last"] = str(tool or "")
+        self._refresh_inspector()
+        self._save_mode_state()
 
     def _show_next_approval(self):
         if self._closed or self._approval_dialog is not None:
@@ -2781,13 +3954,70 @@ class AiChatPanel(tk.Frame):
 
     # ------------------------------------------------------------- старт
     def start(self):
-        """Загружает чаты пользователя и баланс (повторный вызов безопасен)."""
-        if self._started or self._closed:
+        """Загружает чаты пользователя и баланс (повторный вызов безопасен).
+
+        Хаб вызывает ``start()`` ещё раз после показа окна — этим пользуемся,
+        чтобы дожать размер окна 1120×780 (мин. 980×680) уже на экране.
+        """
+        if self._closed:
             return
-        self._started = True
-        self._render_active_chat()
-        self._render_chat_list()
-        self.refresh_state()
+        if not self._started:
+            self._started = True
+            self._render_active_chat()
+            self._render_chat_list()
+            self.refresh_state()
+        self._refresh_inspector()
+        self._update_statusbar()
+        self._schedule_window_fit()
+
+    def _schedule_window_fit(self):
+        """Поставить подгонку размера окна после раскладки (идемпотентно)."""
+        if self._window_fitted or self._closed:
+            return
+        try:
+            self.after(1, self._fit_window_size)
+        except tk.TclError:
+            pass
+
+    def _fit_window_size(self):
+        """Довести Toplevel до 1120×780 (мин. 980×680), не сужая его.
+
+        Панель живёт и внутри тестового ``Tk``-корня — там геометрию не
+        трогаем. На маленьком экране размер аккуратно ужимается, чтобы окно
+        целиком влезало при 150 % DPI.
+        """
+        self._window_fitted = True
+        if self._closed:
+            return
+        try:
+            top = self.winfo_toplevel()
+            if not isinstance(top, tk.Toplevel) or not top.winfo_exists():
+                return
+            screen_w = max(800, int(top.winfo_screenwidth()))
+            screen_h = max(600, int(top.winfo_screenheight()))
+            max_w = max(self._px(760), int(screen_w * 0.94))
+            max_h = max(self._px(520), int(screen_h * 0.90))
+            want_w = min(self._px(self.WIDTH), max_w)
+            want_h = min(self._px(self.HEIGHT), max_h)
+            min_w = min(self._px(self.MIN_WIDTH), max_w)
+            min_h = min(self._px(self.MIN_HEIGHT), max_h)
+            want_w = max(want_w, min_w)
+            want_h = max(want_h, min_h)
+            cur_w = max(1, int(top.winfo_width()))
+            cur_h = max(1, int(top.winfo_height()))
+            new_w, new_h = max(cur_w, want_w), max(cur_h, want_h)
+            if new_w != cur_w or new_h != cur_h:
+                x = int(top.winfo_x())
+                y = int(top.winfo_y())
+                if x <= 0 and y <= 0:
+                    x = max(0, (screen_w - new_w) // 2)
+                    y = max(0, (screen_h - new_h) // 3)
+                top.geometry(f"{new_w}x{new_h}+{x}+{y}")
+            # Пользователь может ужать окно до 980×680 (в масштабе DPI),
+            # но не меньше: тогда рейл и «Пульт» ещё помещаются.
+            top.minsize(int(min_w), int(min_h))
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
 
     def _load_history(self):
         """Совместимое имя: показать сообщения активного чата."""
@@ -2815,6 +4045,13 @@ class AiChatPanel(tk.Frame):
         except (TypeError, ValueError):
             self.rub_per_million = 150
         self._update_balance_label()
+        self._update_statusbar()
+        self._set_online(True)
+        # После агентского хода именно state() даёт фактический баланс:
+        # «списано» = баланс до хода − баланс после.
+        if getattr(self, "_turn_pending_state", False):
+            self._turn_pending_state = False
+            self._apply_state_turn_delta()
 
         if not self.ai_state.get("enabled", True):
             self._block("AI-ассистент отключён", MESSAGES["ai_disabled"],
@@ -2828,18 +4065,94 @@ class AiChatPanel(tk.Frame):
         if self._topup_dialog is not None:
             self._topup_dialog.refresh_requests(
                 self.ai_state.get("requests") or [])
+        self._refresh_inspector()
 
-    def _update_balance_label(self):
-        if self.balance is None:
-            text = "Баланс неизвестен"
-        else:
-            text = format_balance(self.balance, self.rub_per_million)
+    def _apply_state_turn_delta(self):
+        """Пересчитать «списано» за ход по фактическому балансу из state()."""
+        before = self._balance_before_turn
+        if before is None or self.balance is None:
+            return
+        charged = max(0, int(before) - int(self.balance))
+        old = int(self._turn_usage.get("charged") or 0)
+        if charged != old:
+            self._turn_usage["charged"] = charged
+            self._session_usage["charged"] = max(
+                0, int(self._session_usage.get("charged") or 0) + (charged - old))
+        self._refresh_inspector()
+
+    def _begin_turn(self):
+        """Начать ход: запомнить баланс «до» и обнулить счётчики за ход."""
+        self._balance_before_turn = self.balance
+        self._turn_started = time.monotonic()
+        self._turn_usage = {"in": 0, "out": 0, "charged": 0,
+                            "tokens": 0, "seconds": 0.0}
+        self._turn_pending_state = False
+        self._refresh_inspector()
+
+    @staticmethod
+    def _usage_int(usage, key):
         try:
-            self.balance_label.configure(text=text)
-        except tk.TclError:
+            return max(0, int((usage or {}).get(key) or 0))
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _finish_turn_metrics(self, usage=None, balance_after=None,
+                             seconds=None, wait_state=False):
+        """Записать показатели хода в инспектор и в подвал последнего пузыря."""
+        turn = self._turn_usage
+        turn["in"] = self._usage_int(usage, "in")
+        turn["out"] = self._usage_int(usage, "out")
+        turn["tokens"] = turn["in"] + turn["out"]
+        if seconds is None and self._turn_started is not None:
+            seconds = time.monotonic() - self._turn_started
+        turn["seconds"] = max(0.0, float(seconds or 0.0))
+        charged = 0
+        if self._balance_before_turn is not None and balance_after is not None:
+            try:
+                charged = max(0, int(self._balance_before_turn)
+                              - int(balance_after))
+            except (TypeError, ValueError):
+                charged = 0
+        if not charged:
+            charged = self._usage_int(usage, "charged")
+        turn["charged"] = charged
+        self._session_usage["in"] += turn["in"]
+        self._session_usage["out"] += turn["out"]
+        self._session_usage["charged"] += charged
+        # Агентский ход дополнительно уточняется через state() после ответа.
+        self._turn_pending_state = bool(wait_state)
+        self._apply_turn_metrics_to_last_bubble()
+        self._refresh_inspector()
+        self._turn_started = None
+
+    def _apply_turn_metrics_to_last_bubble(self):
+        """Подвал агентского пузыря: «1 230 t · 0:12»."""
+        bubble = next((item for item in reversed(self._bubble_objects)
+                       if not item.user and item.kind != "system"), None)
+        if bubble is None:
+            return
+        try:
+            bubble.set_metrics(self._turn_usage.get("tokens"),
+                               self._turn_usage.get("seconds"))
+        except (tk.TclError, AttributeError):
             pass
 
+    def _update_balance_label(self):
+        """Чип баланса: моно «1 952 130 t · 3,9 ₽»."""
+        if self.balance is None:
+            text = "—"
+        else:
+            rub = float(self.balance) * float(self.rub_per_million) / 1_000_000
+            text = f"{format_number(self.balance)} t · {format_rub(rub)} ₽"
+        try:
+            self.balance_label.configure(text=text)
+        except (tk.TclError, AttributeError):
+            pass
+        self._refresh_inspector()
+
     def _on_state_error(self, exc):
+        # Ошибка соединения видна и в топбаре: точка краснеет, статус OFFLINE.
+        self._set_online(False)
         if exc.code == "no_balance":
             title = "Закончились токены"
         elif exc.code == "ai_disabled":
@@ -2851,7 +4164,10 @@ class AiChatPanel(tk.Frame):
         else:
             # Нет связи: ввод не блокируем — сервер может вернуться.
             self._add_bubble("assistant", exc.message, kind="error")
-            self.balance_label.configure(text="Баланс неизвестен")
+            try:
+                self.balance_label.configure(text="—")
+            except (tk.TclError, AttributeError):
+                pass
             return
         self._block(title, exc.message, show_topup=(exc.code == "no_balance"))
 
@@ -2882,33 +4198,78 @@ class AiChatPanel(tk.Frame):
         self._update_send_state()
 
     # ------------------------------------------------------------- лента
-    def _bubble_chars(self):
-        """Ширина пузыря в символах: ~72 % ленты, но не меньше 22."""
+    def _feed_width_hint(self):
+        """Ширина ленты для предварительного расчёта высоты пузырей."""
+        try:
+            width = int(self.feed_canvas.winfo_width())
+            if width > 20:
+                return width
+        except (tk.TclError, AttributeError):
+            pass
+        return max(self._px(260),
+                   self._px(self.WIDTH) - self._px(232) - self._px(264)
+                   - self._px(34))
+
+    def _prime_bubble_height(self, widget, role, text):
+        """Задать высоту Text до показа окна: первая отрисовка без 50 relayout."""
+        text = str(text or "")
+        if not text.strip():
+            return
+        try:
+            font = self._measure_font(widget.cget("font"))
+            char = max(5, font.measure("0"))
+            if role == "user":
+                width = self._bubble_chars(role) * char + 2 * self._px(11) + 2
+            else:
+                width = max(80, self._feed_width_hint() - self._px(34))
+            widget.configure(height=self._wrapped_lines(text, width, font))
+            widget._fitted_width = width
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    def _bubble_chars(self, role="assistant"):
+        """Ширина пузыря в символах: пользователь узкий, агент почти во всю ленту."""
         width = 0
         try:
             width = self.feed_canvas.winfo_width()
         except tk.TclError:
             width = 0
         if width <= 1:
-            # Лента уже не на всю ширину окна: слева панель чатов.
-            width = (self._px(self.WIDTH) - self._px(70)
-                     - self._px(190))
+            # Лента уже не на всю ширину окна: рейл 232 + пульт 264.
+            width = (self._px(self.WIDTH) - self._px(232) - self._px(264)
+                     - self._px(40))
         try:
             import tkinter.font as tkfont
-            char = max(5, tkfont.Font(font=self._font(10)).measure("0"))
+            char = max(5, tkfont.Font(font=ai_hud.font_text(10)).measure("0"))
         except Exception:
             char = max(5, int(7 * self._scale))
-        return max(22, int(width * 0.72 / char))
+        factor = 0.66 if role == "user" else 0.92
+        return max(18, int(width * factor / char))
 
     def _add_bubble(self, role, text, kind="normal", who=None,
-                    attachments=None):
+                    attachments=None, ts=None):
         if self._closed:
             return None
+        # Проверяем позицию до вставки: после неё доля прокрутки уже сдвинется.
+        self._clear_follow_if_at_bottom()
         bubble = _Bubble(self, role, str(text), kind=kind, who=who,
-                         attachments=attachments)
-        self._bubble_objects.append(bubble)
+                         attachments=attachments, ts=ts)
         self.after_idle(self._scroll_to_bottom)
+        self._schedule_feed_geometry()
         return bubble.text_widget
+
+    def _measure_font(self, spec):
+        """Кэш tkfont.Font: измерение ширины не должно создавать шрифт каждый раз."""
+        cache = getattr(self, "_font_cache", None)
+        if cache is None:
+            cache = self._font_cache = {}
+        key = str(spec)
+        font = cache.get(key)
+        if font is None:
+            import tkinter.font as tkfont
+            font = tkfont.Font(font=spec)
+            cache[key] = font
+        return font
 
     def _wrapped_lines(self, text, width, font):
         """Сколько строк займёт текст при переносе по словам.
@@ -2917,7 +4278,7 @@ class AiChatPanel(tk.Frame):
         (возвращает 1 на уже перенесённом тексте), поэтому считаем сами по
         фактической ширине и метрикам шрифта.
         """
-        available = max(20, width - 2 * self._px(9) - 2)
+        available = max(20, width - 2 * self._px(12) - 2)
         lines = 0
         for paragraph in str(text).split("\n"):
             if not paragraph:
@@ -2959,32 +4320,67 @@ class AiChatPanel(tk.Frame):
             if width <= 20:
                 self.after(60, lambda w=widget: self._fit_bubble(w))
                 return
-            import tkinter.font as tkfont
-            font = tkfont.Font(font=widget.cget("font"))
+            # Высота зависит от ширины и текста: если ни то, ни другое не
+            # менялось (повторный проход после раскладки), не считаем заново.
+            fitted = getattr(widget, "_fitted_width", None)
+            if fitted is not None and abs(fitted - width) <= max(2, self._px(6)):
+                return
+            font = self._measure_font(widget.cget("font"))
             text = widget.get("1.0", "end-1c")
             widget.configure(height=self._wrapped_lines(text, width, font))
+            widget._fitted_width = width
+            self._schedule_feed_geometry()
         except (tk.TclError, TypeError, ValueError):
             pass
 
     def _resize_bubbles(self):
-        chars = self._bubble_chars()
-        for widget in list(self._bubbles):
+        for bubble in list(self._bubble_objects):
+            widget = bubble.text_widget
             try:
-                if not widget.winfo_exists():
+                if widget is None or not widget.winfo_exists():
                     continue
-                if int(widget.cget("width")) != chars:
-                    widget.configure(width=chars)
-                # высоту пересчитываем всегда: при первом показе она могла
-                # посчитаться до раскладки ленты
+                if not getattr(bubble, "full_width", False) and bubble.kind != "system":
+                    chars = self._bubble_chars(bubble.role)
+                    if int(widget.cget("width")) != chars:
+                        widget.configure(width=chars)
+                # Высота уже посчитана для этой ширины — не плодим idle-задачи
+                # (50 пузырей не должны давать 50 лишних пересчётов).
+                fitted = getattr(widget, "_fitted_width", None)
+                if (fitted is not None
+                        and abs(fitted - widget.winfo_width())
+                        <= max(2, self._px(6))):
+                    continue
                 self.after_idle(lambda w=widget: self._fit_bubble(w))
             except tk.TclError:
                 pass
+
+    def _sync_feed_viewport(self):
+        """Растянуть полотно ленты на видимую высоту: сетка видна и в пустом чате.
+
+        Окно-элемент Canvas получает высоту ``max(контент, видимая часть)``.
+        Когда сообщений больше экрана, высота равна контенту и прокрутка
+        работает как обычно; когда меньше — фон-сетка заполняет пустоту.
+        """
+        try:
+            canvas_h = int(self.feed_canvas.winfo_height())
+            if canvas_h <= 1:
+                canvas_h = int(self.feed_canvas.cget("height") or 1)
+            required = max(1, int(self.feed_inner.winfo_reqheight()))
+            target = max(required, canvas_h)
+            current = int(self.feed_canvas.itemcget(self._feed_window, "height") or 0)
+            if target != current:
+                self.feed_canvas.itemconfigure(self._feed_window, height=target)
+        except (tk.TclError, TypeError, ValueError, AttributeError):
+            pass
 
     def _on_feed_inner_configure(self, _event=None):
         try:
             self.feed_canvas.configure(scrollregion=self.feed_canvas.bbox("all"))
         except tk.TclError:
             return
+        self._sync_feed_viewport()
+        self._sync_feed_scrollbar()
+        self._schedule_feed_grid()
         self.after_idle(self._scroll_to_bottom)
 
     def _on_feed_canvas_configure(self, event):
@@ -2993,19 +4389,159 @@ class AiChatPanel(tk.Frame):
                                            width=max(1, event.width))
         except tk.TclError:
             return
+        self._sync_feed_viewport()
         if self._resize_job is not None:
             try:
                 self.after_cancel(self._resize_job)
             except Exception:
                 pass
         self._resize_job = self.after(120, self._apply_bubble_width)
+        self.after_idle(self._sync_feed_scrollbar)
+        self._schedule_feed_grid()
 
     def _apply_bubble_width(self):
         self._resize_job = None
         self._resize_bubbles()
+        self._schedule_feed_geometry()
 
-    def _scroll_to_bottom(self):
+    def _schedule_feed_geometry(self):
+        """Отложить общий пересчёт ленты: 50 пузырей не должны делать O(n²)."""
+        if self._closed or self._geometry_job is not None:
+            return
+        try:
+            self._geometry_job = self.after(16, self._refresh_feed_geometry)
+        except tk.TclError:
+            self._geometry_job = None
+
+    def _refresh_feed_geometry(self):
+        """Пересчитать высоту полотна и видимость скроллбара ленты.
+
+        Таймер срабатывает раньше idle-раскладки, поэтому саму синхронизацию
+        откладываем на idle: там ``winfo_reqheight`` уже учитывает новые пузыри.
+        """
+        self._geometry_job = None
         if self._closed:
+            return
+        try:
+            self.after_idle(self._apply_feed_geometry)
+        except tk.TclError:
+            pass
+
+    def _apply_feed_geometry(self):
+        if self._closed:
+            return
+        try:
+            # Один раз на пачку сообщений: заставляем Tk пересчитать
+            # запрошенную высоту, иначе winfo_reqheight ещё старый.
+            self.feed_inner.update_idletasks()
+        except tk.TclError:
+            return
+        self._sync_feed_viewport()
+        self._sync_feed_scrollbar()
+        self._schedule_feed_grid()
+
+    def _sync_feed_scrollbar(self):
+        """Скроллбар виден только тогда, когда лента не влезает целиком."""
+        if self._closed:
+            return
+        try:
+            bbox = self.feed_canvas.bbox("all")
+            content = max(0, int(bbox[3]) - int(bbox[1])) if bbox else 0
+            visible = int(self.feed_canvas.winfo_height())
+            if visible <= 1:
+                # Окно ещё не разложено (или тест без mapping): берём высоту
+                # из конфигурации Canvas, иначе скроллбар «мигал» бы всегда.
+                visible = int(self.feed_canvas.cget("height") or 1)
+        except (tk.TclError, TypeError, ValueError):
+            return
+        self._set_feed_scrollbar_visible(content > visible + 1)
+
+    def _set_feed_scrollbar_visible(self, visible):
+        visible = bool(visible)
+        if visible == self._feed_scroll_visible:
+            return
+        self._feed_scroll_visible = visible
+        try:
+            if visible:
+                self.feed_scroll.grid()
+            else:
+                self.feed_scroll.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _at_feed_bottom(self):
+        """Стоит ли лента внизу; 0.95 — запас на округление и одну строку."""
+        try:
+            view = self.feed_canvas.yview()
+            return float(view[1]) > 0.95
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            return True
+
+    def _mark_user_scroll(self, _event=None):
+        """Запомнить, что ленту двигает человек, а не новый текст."""
+        self._feed_user_scrolled = True
+        return None
+
+    def _after_feed_nav(self):
+        """Обновить флаг «пользователь ушёл из низа» после прокрутки."""
+        try:
+            self._feed_user_scrolled = (
+                float(self.feed_canvas.yview()[1]) < FEED_BOTTOM_EPS)
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            self._feed_user_scrolled = True
+
+    def _clear_follow_if_at_bottom(self):
+        """Лента в самом низу — снова можно следовать за новыми сообщениями."""
+        try:
+            if float(self.feed_canvas.yview()[1]) >= FEED_BOTTOM_EPS:
+                self._feed_user_scrolled = False
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            pass
+
+    def _apply_feed_scroll(self, amount, what, fallback_fraction=0.03):
+        """Прокрутить ленту на ``amount`` единиц/страниц.
+
+        Если Canvas ещё не разложен (высота 1 px — скрытое окно или тест),
+        ``yview_scroll`` не сдвигает вид: в этом случае двигаем долей
+        полотна, чтобы прокрутка работала и без реального окна.
+        """
+        canvas = self.feed_canvas
+        try:
+            before = canvas.yview()
+            canvas.yview_scroll(amount, what)
+            first = float(canvas.yview()[0])
+            # Пока окно не разложено (высота 1 px — скрытое окно/тест),
+            # yview_scroll двигает содержимое на доли процента. Двигаем
+            # заметной долей полотна, чтобы прокрутка работала и без экрана.
+            if (canvas.winfo_height() <= 1
+                    and abs(first - float(before[0])) < fallback_fraction / 2):
+                target = float(before[0]) + amount * fallback_fraction
+                canvas.yview_moveto(max(0.0, min(1.0, target)))
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            pass
+
+    def _scroll_to_bottom(self, force=False):
+        """Прокрутить ленту вниз, не выдёргивая пользователя из чтения.
+
+        ``force=True`` — при открытии/переключении чата. Иначе автоскролл
+        срабатывает только если пользователь и так внизу (``yview()[1] >
+        0.95``). Если же он крутил колесо/клавиши или тащил скроллбар,
+        новые сообщения его не дёргают до возвращения в самый низ.
+        """
+        if self._closed:
+            return
+        try:
+            view = self.feed_canvas.yview()
+            last = float(view[1])
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            last = 1.0
+        if force:
+            self._feed_user_scrolled = False
+        elif self._feed_user_scrolled:
+            if last < FEED_BOTTOM_EPS:
+                return
+            self._feed_user_scrolled = False
+        elif last <= 0.95:
             return
         try:
             self.feed_canvas.update_idletasks()
@@ -3013,17 +4549,150 @@ class AiChatPanel(tk.Frame):
         except tk.TclError:
             pass
 
-    def _on_wheel(self, event):
+    def _focus_feed(self, _event=None):
+        """Клик по ленте отдаёт фокус Canvas — для PageUp/PageDown."""
         try:
-            if getattr(event, "num", None) == 4:
-                self.feed_canvas.yview_scroll(-1, "units")
-            elif getattr(event, "num", None) == 5:
-                self.feed_canvas.yview_scroll(1, "units")
-            elif event.delta:
-                self.feed_canvas.yview_scroll(int(-event.delta / 120), "units")
+            self.feed_canvas.focus_set()
         except tk.TclError:
             pass
+        return None
+
+    def _on_feed_key(self, event):
+        """PageUp/PageDown/Home/End листают ленту, когда фокус в ней."""
+        keysym = str(getattr(event, "keysym", "") or "")
+        try:
+            if keysym in FEED_PAGE_UP:
+                self._apply_feed_scroll(-1, "pages", 0.35)
+            elif keysym in FEED_PAGE_DOWN:
+                self._apply_feed_scroll(1, "pages", 0.35)
+            elif keysym == "Home":
+                self.feed_canvas.yview_moveto(0.0)
+            elif keysym == "End":
+                self.feed_canvas.yview_moveto(1.0)
+            else:
+                return None
+        except tk.TclError:
+            return None
+        self._after_feed_nav()
         return "break"
+
+    def _on_feed_key_global(self, event):
+        """Клавиши ленты через bind_all: только когда фокус не в поле ввода.
+
+        Нужны, чтобы PageUp/PageDown работали и когда фокус остался на окне
+        (например, после клика по пустому месту), и когда он на пузыре.
+        Смотрим и на цель события, и на фокус: синтетическое событие может
+        прийти на Canvas, пока фокус в другом окне тестового процесса.
+        """
+        try:
+            own_toplevel = self.winfo_toplevel()
+            widget = getattr(event, "widget", None)
+            if widget is not None:
+                if widget.winfo_toplevel() is not own_toplevel:
+                    return None          # диалог пополнения/подтверждения
+                window = str(widget)
+                for target in (getattr(self, "input", None),
+                               getattr(self, "input_frame", None)):
+                    if target is not None and self._is_inside(window, target):
+                        return None      # в поле ввода своя прокрутка текста
+                own = str(self)
+                if (window == str(own_toplevel) or window == own
+                        or window.startswith(own + ".")):
+                    return self._on_feed_key(event)
+            focus = self.focus_get()
+        except (tk.TclError, KeyError, AttributeError):
+            return self._on_feed_key(event)
+        if focus is None:
+            return self._on_feed_key(event)
+        try:
+            if focus.winfo_toplevel() is not own_toplevel:
+                return None
+            window = str(focus)
+        except tk.TclError:
+            return self._on_feed_key(event)
+        for target in (getattr(self, "input", None),
+                       getattr(self, "input_frame", None)):
+            if target is not None and self._is_inside(window, target):
+                return None
+        return self._on_feed_key(event)
+
+    def _on_wheel(self, event):
+        """Колесо мыши: лента или список чатов; в поле ввода не мешаем.
+
+        На Windows колесо приходит как ``<MouseWheel>`` с ``event.delta`` и
+        без ``event.num``, на X11 — как ``<Button-4>``/``<Button-5>`` с
+        ``num``. Оба варианта обрабатывает :meth:`_wheel_steps`.
+        """
+        area = self._wheel_area(event)
+        if area is None or area == "input":
+            # Поле ввода прокручивает свой текст штатными привязками Tk.
+            return None
+        if area == "inspector":
+            self._scroll_inspector(event)
+            return "break"
+        if area == "chats":
+            self._scroll_chat_list(event)
+            return "break"
+        steps = self._wheel_steps(event)
+        if not steps:
+            return None
+        self._apply_feed_scroll(steps, "units")
+        self._after_feed_nav()
+        return "break"
+
+    def _wheel_area(self, event):
+        """Куда адресовано колесо: ``feed``, ``chats``, ``input`` или None."""
+        widget = getattr(event, "widget", None)
+        if widget is None:
+            return "feed"
+        try:
+            if widget.winfo_toplevel() is not self.winfo_toplevel():
+                # Диалоги пополнения/подтверждения — отдельные окна: их
+                # колесо не должно двигать ленту за ними.
+                return None
+            window = str(widget)
+            own = str(self)
+        except tk.TclError:
+            return None
+        if window != own and not window.startswith(own + "."):
+            return None
+        for target in (getattr(self, "input", None),
+                       getattr(self, "input_frame", None)):
+            if target is not None and self._is_inside(window, target):
+                return "input"
+        for target in (getattr(self, "chat_canvas", None),
+                       getattr(self, "_chat_list_holder", None)):
+            if target is not None and self._is_inside(window, target):
+                return "chats"
+        for target in (getattr(self, "inspector", None),):
+            if target is not None and self._is_inside(window, target):
+                return "inspector"
+        return "feed"
+
+    @staticmethod
+    def _is_inside(window, ancestor):
+        """Является ли Tk-путь ``window`` потомком ``ancestor`` (или им самим)."""
+        root = str(ancestor)
+        return window == root or window.startswith(root + ".")
+
+    @staticmethod
+    def _wheel_steps(event):
+        """Событие колеса → число строк (X11 num или Windows delta)."""
+        num = getattr(event, "num", None)
+        if num == 4:
+            return -1
+        if num == 5:
+            return 1
+        try:
+            delta = int(getattr(event, "delta", 0) or 0)
+        except (TypeError, ValueError):
+            delta = 0
+        if not delta:
+            return 0
+        steps = int(-delta / 120)
+        if steps == 0:                # «плавное» колесо с маленьким delta
+            steps = -1 if delta > 0 else 1
+        return max(-3, min(3, steps))
 
     def _copy_selection(self, widget):
         try:
@@ -3108,6 +4777,7 @@ class AiChatPanel(tk.Frame):
         self._clear_input()
         self._clear_attachments()
         self._awaiting_user = True
+        self._begin_turn()
         self._set_busy(True)
         client, messages = self.client, list(self._history)
         self._submit(lambda: client.chat(messages), "chat")
@@ -3176,6 +4846,8 @@ class AiChatPanel(tk.Frame):
         """
         self._pending += 1
         results = self._q
+        # Засекаем старт: по разнице с приходом ответа считаем задержку probe.
+        self._submit_times[tag] = time.monotonic()
 
         def worker():
             try:
@@ -3209,6 +4881,17 @@ class AiChatPanel(tk.Frame):
             except queue.Empty:
                 break
             self._pending = max(0, self._pending - 1)
+            if kind.endswith("_error"):
+                tag = kind[:-6]
+            elif kind.endswith("_ok"):
+                tag = kind[:-3]
+            else:
+                tag = kind
+            started = self._submit_times.pop(tag, None)
+            if tag == "state" and started is not None:
+                # «Задержка probe» — время ответа /ai/state в миллисекундах.
+                self._state_latency_ms = max(
+                    1, int(round((time.monotonic() - started) * 1000)))
             if kind == "state_ok":
                 self._apply_state(payload)
             elif kind == "state_error":
@@ -3226,6 +4909,7 @@ class AiChatPanel(tk.Frame):
     def _on_chat_ok(self, data):
         self._set_busy(False)
         self._awaiting_user = False
+        self._set_online(True)
         reply = str(data.get("reply") or "").strip()
         if not reply:
             self._add_bubble("assistant", MESSAGES["server"], kind="error")
@@ -3245,6 +4929,8 @@ class AiChatPanel(tk.Frame):
         self._add_bubble("assistant", reply)
         if data.get("usage"):
             self._track_usage(data.get("usage"))
+        self._finish_turn_metrics(data.get("usage"),
+                                  balance_after=data.get("balance"))
         if self.balance is not None and self.balance < self.min_charge:
             self._block("Закончились токены",
                         "На балансе меньше минимального запроса. Пополните "
@@ -3315,8 +5001,17 @@ class AiChatPanel(tk.Frame):
         if event.widget is not self:
             return
         self._closed = True
+        # bind_all колеса живёт на интерпретаторе: без отвязки после destroy
+        # Tk ругался бы «invalid command name» на каждый поворот.
+        _release_panel_wheel(self)
+        for sequence, funcid in getattr(self, "_hotkey_ids", []):
+            try:
+                self._hotkey_window.unbind(sequence, funcid)
+            except (tk.TclError, AttributeError):
+                pass
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
-                     "_agent_job", "_agent_ui_job", "_agent_tick_job"):
+                     "_agent_job", "_agent_ui_job", "_agent_tick_job",
+                     "_grid_job", "_geometry_job", "_inspector_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -3710,9 +5405,13 @@ class _TopupDialog(tk.Toplevel):
             self.destroy()
         except tk.TclError:
             pass
+        # Список заявок пользуется enable_mousewheel и снимает bind_all при
+        # уходе курсора — возвращаем колесо ленте после закрытия диалога.
+        self.panel._install_wheel()
 
     def _on_destroy(self, event):
         if event.widget is self:
             self._closed = True
             if self.panel._topup_dialog is self:
                 self.panel._topup_dialog = None
+            self.panel._install_wheel()

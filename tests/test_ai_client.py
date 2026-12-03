@@ -205,10 +205,12 @@ tk = pytest.importorskip("tkinter")
 
 from photogrid.screens import ai_chat                              # noqa: E402
 from photogrid.screens.ai_chat import (                             # noqa: E402
-    MODE_AGENT, AiChatPanel, AttachmentError, agent_content_blocks,
-    agent_prompt, append_attachment, attachment_chip_text,
-    compose_chat_text, load_attachment,
+    MODE_AGENT, MODE_CHAT, AiChatPanel, AttachmentError,
+    agent_content_blocks, agent_prompt, append_attachment,
+    attachment_chip_text, compose_chat_text, load_attachment,
 )
+from photogrid.screens import ai_hud                                # noqa: E402
+from photogrid.screens.ai_hud import HUD                            # noqa: E402
 from photogrid.theme import DARK                                   # noqa: E402
 
 
@@ -391,10 +393,11 @@ def test_panel_draws_balance_and_greeting(root):
     client = FakeAiClient(STATE)
     panel = _panel(root, client)
     assert pump_until(root, lambda: panel.balance == 42000)
-    assert "42 000 токенов" in panel.balance_label.cget("text")
+    assert "42 000 t" in panel.balance_label.cget("text")
+    assert "6,3 ₽" in panel.balance_label.cget("text")
     assert panel.input.cget("state") == "normal"
     assert not panel.blocked
-    assert panel.title_label.cget("text") == "AI-ассистент"
+    assert panel.title_label.cget("text") == "ECO BURO · AI"
     assert any("Здравствуйте" in text for text in _bubble_texts(panel))
     # пузырь получил реальную высоту после переноса, а не схлопнулся в строку
     assert panel._bubbles[0].winfo_height() > 20
@@ -455,7 +458,8 @@ def test_panel_successful_reply_adds_bubbles_and_updates_balance(root):
     panel.send()
     assert pump_until(root, lambda: "Ответ модели" in _bubble_texts(panel))
     assert panel.balance == 39470
-    assert "39 470 токенов" in panel.balance_label.cget("text")
+    assert "39 470 t" in panel.balance_label.cget("text")
+    assert "5,9 ₽" in panel.balance_label.cget("text")
     assert client.sent[-1] == {"role": "user",
                                "content": "Сколько стоит экспертиза?"}
     # оба сообщения сохранены в истории активного чата и на диске
@@ -631,7 +635,7 @@ def test_agent_tool_events_create_cards_with_status_and_short_args(root, tmp_pat
     first, second = panel._tool_cards
     assert first.name == "read_file" and second.name == "write_file"
     assert first.title_label.cget("text") == "Прочитал файл"
-    assert first.status_label.cget("text") == "готово"
+    assert first.status_label.cget("text") == "ГОТОВО"
     assert first.args_label.cget("text").startswith("Аргументы: ")
     assert "\n" not in first.args_label.cget("text")
     assert "…" in first.args_label.cget("text")          # длинный путь обрезан
@@ -658,7 +662,7 @@ def test_agent_tool_error_marks_card_failed(root, tmp_path):
     assert pump_until(root, lambda: bool(panel._tool_cards)
                       and not panel._agent_busy)
     card = panel._tool_cards[0]
-    assert card.failed and card.status_label.cget("text") == "ошибка"
+    assert card.failed and card.status_label.cget("text") == "ОШИБКА"
     panel.destroy()
 
 
@@ -1441,7 +1445,7 @@ def test_panel_sidebar_lists_chats_and_switches(root, tmp_path):
     assert len(panel._chat_rows) == 2
     titles = [row["title"].cget("text") for row in panel._chat_rows]
     assert titles == ["Второй чат", "Первый чат"]      # свежие сверху
-    assert panel.btn_new_chat.cget("text") == "＋ Новый чат"
+    assert panel.btn_new_chat.cget("text") == "＋ НОВЫЙ ЧАТ"
     assert panel.btn_rename_chat.cget("text") == "Переименовать"
     assert panel.btn_delete_chat.cget("text") == "Удалить"
 
@@ -1738,3 +1742,410 @@ def test_panel_seed_attachment_chips_in_history(root, tmp_path):
     assert labels and labels[0].cget("text") == "📎 смета.txt (1,0 КБ)"
     panel.destroy()
 
+
+# ================================================= UI: прокрутка ленты
+def _long_chat_store(path, count=20):
+    """Файл чата с длинной лентой: гарантированно больше окна."""
+    messages = []
+    for index in range(count):
+        role = "user" if index % 2 == 0 else "assistant"
+        messages.append((role, f"Сообщение {index}: "
+                               + "длинный текст для переноса " * 4))
+    _seed_store(path, [("Длинный чат", "chat", messages, "")])
+    return path
+
+
+def _yview(panel):
+    return panel.feed_canvas.yview()
+
+
+def test_feed_mousewheel_and_page_keys_scroll(root, tmp_path):
+    """<MouseWheel> (Windows), <Button-4/5> (X11) и PageUp/Down двигают ленту."""
+    path = _long_chat_store(tmp_path / "long.json")
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    assert pump_until(root, lambda: len(panel._bubbles) >= 20)
+    pump(root, 0.3)
+    canvas = panel.feed_canvas
+
+    # Windows: колесо приходит как <MouseWheel> с delta и без num.
+    canvas.yview_moveto(0.4)
+    pump(root, 0.1)
+    before = _yview(panel)
+    canvas.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.1)
+    assert _yview(panel)[0] > before[0]
+    before = _yview(panel)
+    canvas.event_generate("<MouseWheel>", delta=120)
+    pump(root, 0.1)
+    assert _yview(panel)[0] < before[0]
+
+    # X11: <Button-4>/<Button-5> без delta.
+    before = _yview(panel)
+    canvas.event_generate("<Button-4>")
+    pump(root, 0.1)
+    assert _yview(panel)[0] < before[0]
+    before = _yview(panel)
+    canvas.event_generate("<Button-5>")
+    pump(root, 0.1)
+    assert _yview(panel)[0] > before[0]
+
+    # PageDown/PageUp (в Tk — <Next>/<Prior>), Home/End. Tk шлёт клавиши
+    # виджету с фокусом, поэтому ленте нужно реально отдать фокус; окно
+    # делаем прозрачным, чтобы тест не мигал поверх других.
+    try:
+        root.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    root.deiconify()
+    root.update()
+    canvas.focus_set()
+    root.update()
+    try:
+        canvas.yview_moveto(0.4)
+        pump(root, 0.1)
+        before = _yview(panel)
+        canvas.event_generate("<Next>")
+        pump(root, 0.1)
+        assert _yview(panel)[0] > before[0]
+        before = _yview(panel)
+        canvas.event_generate("<Prior>")
+        pump(root, 0.1)
+        assert _yview(panel)[0] < before[0]
+        canvas.event_generate("<End>")
+        pump(root, 0.1)
+        assert _yview(panel)[1] > 0.99
+        canvas.event_generate("<Home>")
+        pump(root, 0.1)
+        assert _yview(panel)[0] < 0.01
+    finally:
+        root.withdraw()
+
+    # Колесо в поле ввода не перехватывается лентой: там своя прокрутка.
+    canvas.yview_moveto(0.5)
+    pump(root, 0.1)
+    before = _yview(panel)
+    panel.input.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.1)
+    assert _yview(panel) == before
+    panel.destroy()
+
+
+def test_feed_autoscroll_does_not_jump_when_user_scrolled_up(root, tmp_path):
+    """Новое сообщение не выдёргивает пользователя из прочитанного выше."""
+    path = _long_chat_store(tmp_path / "long.json")
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    assert pump_until(root, lambda: len(panel._bubbles) >= 20)
+    pump(root, 0.3)
+    canvas = panel.feed_canvas
+
+    # 1. Пользователь увёл ленту вверх — автоскролл молчит.
+    canvas.yview_moveto(0.0)
+    pump(root, 0.1)
+    panel._add_bubble("assistant", "Новое сообщение")
+    pump(root, 0.4)
+    assert _yview(panel)[1] < 0.95
+
+    # 2. Колесо вверх от низа — это тоже ручное чтение, не дёргаем.
+    canvas.yview_moveto(1.0)
+    pump(root, 0.1)
+    canvas.event_generate("<MouseWheel>", delta=120)
+    pump(root, 0.1)
+    assert panel._feed_user_scrolled
+    panel._add_bubble("assistant", "Ещё одно новое сообщение")
+    pump(root, 0.4)
+    assert _yview(panel)[1] < 0.999
+
+    # 3. Если пользователь внизу — лента следует за новыми сообщениями.
+    canvas.yview_moveto(1.0)
+    pump(root, 0.1)
+    panel._add_bubble("assistant", "Сообщение внизу ленты")
+    pump(root, 0.4)
+    assert _yview(panel)[1] > 0.99
+    panel.destroy()
+
+
+def test_feed_scrollbar_appears_only_on_overflow(root, tmp_path):
+    """Скроллбар есть при переполнении и скрывается, когда всё влезает."""
+    long_path = _long_chat_store(tmp_path / "long.json")
+    panel = _panel(root, FakeAiClient(STATE), store_path=long_path, login="anna")
+    assert pump_until(root, lambda: len(panel._bubbles) >= 20)
+    pump(root, 0.3)
+    assert panel.feed_scroll.winfo_manager() != ""      # лента не влезает
+    panel.destroy()
+
+    short_path = tmp_path / "short.json"
+    _seed_store(short_path, [("Короткий", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=short_path, login="anna")
+    pump(root, 0.4)
+    assert panel.feed_scroll.winfo_manager() == ""      # всё влезло
+    # Добавили много текста — скроллбар вернулся.
+    for index in range(20):
+        panel._add_bubble("assistant", f"Длинный ответ {index} " * 10)
+    pump(root, 0.5)
+    assert panel.feed_scroll.winfo_manager() != ""
+    panel.destroy()
+
+
+# ============================================== UI: разделы чатов/агентов
+def test_panel_chat_and_agent_sections_keep_lists_separate(root, tmp_path):
+    path = tmp_path / "anna.json"
+    data = _seed_store(path, [
+        ("Обычный чат", "chat", [("user", "Вопрос")], ""),
+        ("Агентская сессия", "agent", [("user", "Запрос")], "sess-1"),
+    ])
+    chat_chat, agent_chat = data["chats"]
+    data["active"] = chat_chat["id"]
+    ai_store.save("anna", data, path=path)
+
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_CHAT, mode_file=tmp_path / "mode.json")
+    pump(root, 0.3)
+
+    # Оба заголовка на месте, пустых подписей нет.
+    assert panel.chat_section_headers[MODE_CHAT].cget("text") == "ЧАТЫ"
+    assert panel.chat_section_headers[MODE_AGENT].cget("text") == "АГЕНТЫ"
+    assert panel.chat_section_empty[MODE_CHAT].winfo_manager() == ""
+    assert panel.chat_section_empty[MODE_AGENT].winfo_manager() == ""
+
+    # Каждая строка лежит в теле своего раздела — списки не перемешаны.
+    for row in panel._chat_rows:
+        assert row["row"].master is panel.chat_section_bodies[row["mode"]]
+    chat_rows = [row for row in panel._chat_rows if row["mode"] == MODE_CHAT]
+    agent_rows = [row for row in panel._chat_rows if row["mode"] == MODE_AGENT]
+    assert [row["title"].cget("text") for row in chat_rows] == ["Обычный чат"]
+    assert [row["title"].cget("text") for row in agent_rows] == ["Агентская сессия"]
+
+    # Активный чат подсвечен именно в своём разделе.
+    active_row = next(row for row in chat_rows if row["id"] == chat_chat["id"])
+    assert active_row["row"].cget("highlightbackground") == HUD["cyan"]
+
+    # «Новый чат» создаёт чат в активном режиме (сейчас «Чат»).
+    new_chat = panel.new_chat()
+    assert new_chat["mode"] == MODE_CHAT
+    pump(root, 0.2)
+    assert any(row["id"] == new_chat["id"] and row["mode"] == MODE_CHAT
+               for row in panel._chat_rows)
+
+    # «+ Агент» создаёт агентский чат и переводит переключатель на «Агент».
+    new_agent = panel.new_chat(MODE_AGENT)
+    assert new_agent["mode"] == MODE_AGENT and panel.mode == MODE_AGENT
+    pump(root, 0.2)
+    assert any(row["id"] == new_agent["id"] and row["mode"] == MODE_AGENT
+               for row in panel._chat_rows)
+    for row in panel._chat_rows:
+        assert row["row"].master is panel.chat_section_bodies[row["mode"]]
+    active_row = next(row for row in panel._chat_rows
+                      if row["id"] == new_agent["id"])
+    assert active_row["row"].cget("highlightbackground") == HUD["cyan"]
+    # Сначала идут все чаты, затем все агенты — разделы не чередуются.
+    assert [row["mode"] for row in panel._chat_rows] == [
+        MODE_CHAT, MODE_CHAT, MODE_AGENT, MODE_AGENT]
+    panel.destroy()
+
+
+def test_panel_empty_sections_and_mode_switch(root, tmp_path):
+    path = tmp_path / "anna.json"
+    _seed_store(path, [("Только чат", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_CHAT, mode_file=tmp_path / "mode.json")
+    pump(root, 0.2)
+
+    # Разделы видны всегда: пустой раздел подписан.
+    assert panel.chat_section_empty[MODE_AGENT].cget("text") == "нет агентов"
+    assert panel.chat_section_empty[MODE_AGENT].winfo_manager() != ""
+    assert panel.chat_section_empty[MODE_CHAT].winfo_manager() == ""
+
+    # Переключение сверху: активный чат уезжает в свой раздел, а не дублируется.
+    panel.set_mode(MODE_AGENT)
+    pump(root, 0.3)
+    assert panel.mode == MODE_AGENT
+    assert panel._active_chat()["mode"] == MODE_AGENT
+    assert panel.chat_section_empty[MODE_CHAT].cget("text") == "нет чатов"
+    assert panel.chat_section_empty[MODE_CHAT].winfo_manager() != ""
+    assert panel.chat_section_empty[MODE_AGENT].winfo_manager() == ""
+    assert [row["mode"] for row in panel._chat_rows] == [MODE_AGENT]
+
+    panel.set_mode(MODE_CHAT)
+    pump(root, 0.3)
+    assert panel.mode == MODE_CHAT
+    assert panel.chat_section_empty[MODE_AGENT].winfo_manager() != ""
+    assert [row["mode"] for row in panel._chat_rows] == [MODE_CHAT]
+    panel.destroy()
+
+# ============================================================ HUD v2: каркас
+def test_hud_shell_has_topbar_rail_inspector_statusbar(root):
+    """Каркас окна: топбар 56, рейл 232, пульт 264, статус-строка 24."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    for name in ("topbar", "sidebar", "inspector", "statusbar", "composer",
+                 "feed_canvas", "mode_switch", "btn_inspector"):
+        assert getattr(panel, name).winfo_exists(), name
+    assert int(panel.topbar.cget("height")) == panel._px(56)
+    assert int(panel.statusbar.cget("height")) == panel._px(24)
+    assert panel.sidebar.winfo_reqwidth() == panel._px(232)
+    assert panel.inspector.winfo_reqwidth() == panel._px(264)
+    # вордмарк, режимы и подпись DSH в статус-строке
+    assert panel.title_label.cget("text") == "ECO BURO · AI"
+    assert set(panel.mode_switch._buttons) == {MODE_CHAT, MODE_AGENT}
+    assert panel.status_hint.cget("text") == ai_chat.STATUS_HINT
+    assert "ECO BURO SYSTEM" in panel.status_right.cget("text")
+    assert "DSH" in panel.status_left.cget("text")
+    # рейл: счётчики разделов и две маленькие кнопки
+    assert panel.chat_section_headers[MODE_CHAT].cget("text") == "ЧАТЫ"
+    assert panel.chat_section_headers[MODE_AGENT].cget("text") == "АГЕНТЫ"
+    assert panel.chat_section_counts[MODE_CHAT].cget("text") == "1"
+    assert panel.btn_new_chat_mode.cget("text") == "+ЧАТ"
+    assert panel.btn_new_agent_mode.cget("text") == "+АГЕНТ"
+    # инспектор: все секции на месте
+    for name in ("insp_session_id", "insp_mode", "insp_model",
+                 "insp_workspace", "insp_turn_in", "insp_turn_out",
+                 "insp_turn_charged", "insp_session_total",
+                 "insp_session_cost", "insp_balance", "insp_approvals",
+                 "insp_server", "insp_latency", "insp_runtime",
+                 "insp_connection"):
+        assert getattr(panel, name).winfo_exists(), name
+    panel.destroy()
+
+
+def test_inspector_collapses_and_expands(root):
+    """Кнопка «ПУЛЬТ» сворачивает правый инспектор и возвращает его."""
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.2)
+    assert panel.inspector.winfo_manager() == "grid"
+    assert panel.toggle_inspector() is False
+    assert panel._inspector_open is False
+    assert panel.inspector.winfo_manager() == ""
+    assert panel.btn_inspector.cget("text") == "ПУЛЬТ ◂"
+    assert panel.toggle_inspector() is True
+    assert panel.inspector.winfo_manager() == "grid"
+    assert panel.btn_inspector.cget("text") == "ПУЛЬТ ▸"
+    panel.destroy()
+
+
+def test_connection_indicator_follows_state_probe(root):
+    """ONLINE после /ai/state, OFFLINE при сетевой ошибке."""
+    class FlakyClient(FakeAiClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.fail = True
+
+        def state(self):
+            if self.fail:
+                raise ai.AiError("network", ai.MESSAGES["network"])
+            return super().state()
+
+    client = FlakyClient(STATE)
+    panel = _panel(root, client)
+    assert pump_until(root, lambda: "OFFLINE" in panel.conn_label.cget("text"))
+    assert panel.insp_connection.value_label.cget("text") == "OFFLINE"
+    client.fail = False
+    panel.refresh_state()
+    assert pump_until(root, lambda: panel.conn_label.cget("text") == "ONLINE")
+    assert panel.insp_connection.value_label.cget("text") == "ONLINE"
+    panel.destroy()
+
+
+def test_inspector_turn_tokens_from_balance_delta(root):
+    """Токены за ход: вход/выход из usage, «списано» — разница баланса."""
+    panel = _panel(root, FakeAiClient(STATE, balance_after=39470))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Сколько стоит экспертиза?")
+    panel.send()
+    assert pump_until(
+        root,
+        lambda: panel.insp_turn_charged.value_label.cget("text") == "2 530")
+    assert panel.insp_turn_in.value_label.cget("text") == "10"
+    assert panel.insp_turn_out.value_label.cget("text") == "20"
+    assert panel.insp_session_total.value_label.cget("text") == "30 t"
+    assert "₽" in panel.insp_session_cost.value_label.cget("text")
+    assert panel.insp_balance.value_label.cget("text") == "39 470 t"
+    # Следующий ход копится к сессии, а не заменяет её.
+    panel.input.insert("1.0", "И сроки?")
+    panel.send()
+    assert pump_until(
+        root,
+        lambda: panel.insp_session_total.value_label.cget("text") == "60 t")
+    panel.destroy()
+
+
+def test_agent_inspector_counts_tools_and_footer_metrics(root, tmp_path):
+    """Инструменты из событий, подвал пузыря и «списано» из баланса."""
+    def run(engine):
+        engine.on_event({"type": "tool", "phase": "start", "name": "read_file",
+                         "args": {"path": "a.txt"}})
+        engine.on_event({"type": "tool", "phase": "end", "name": "read_file",
+                         "args": {"path": "a.txt"}, "result": "ok"})
+        engine.on_event({"type": "tool", "phase": "start",
+                         "name": "list_directory", "args": {"path": "."}})
+        engine.on_event({"type": "tool", "phase": "end",
+                         "name": "list_directory", "args": {"path": "."},
+                         "result": "2 файла"})
+        engine.on_done({"text": "Готово",
+                        "usage": {"in": 100, "out": 50, "charged": 150},
+                        "balance": 39000})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    # state() после хода уже отдаёт новый баланс — иначе «списано» считалось
+    # бы по устаревшему кэшу.
+    panel.client.state_data["balance"] = 39000
+    panel.input.insert("1.0", "Прочитай папку")
+    panel.send()
+    assert pump_until(root, lambda: panel._tool_stats
+                      and panel.insp_turn_charged.value_label.cget("text") == "3 000")
+    assert panel._tool_stats == {"read_file": 1, "list_directory": 1}
+    assert panel.insp_tools_total.cget("text") == "2 вызовов"
+    assert panel._tools_section.chip.label.cget("text") == "ИНСТРУМЕНТЫ · 2"
+    bubble = panel._bubble_objects[-1]
+    assert "150 t" in bubble.footer_label.cget("text")
+    assert panel.insp_turn_in.value_label.cget("text") == "100"
+    assert panel.insp_turn_out.value_label.cget("text") == "50"
+    panel.destroy()
+
+
+def test_bubble_markdown_tags_do_not_change_text(root):
+    """Markdown размечается тегами, но get() возвращает исходный текст."""
+    raw = "**жирный** и `код`\n- пункт\n```\nprint(1)\n```"
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.2)
+    panel._add_bubble("assistant", raw, who="Агент")
+    pump(root, 0.3)
+    bubble = panel._bubble_objects[-1]
+    widget = bubble.text_widget
+    assert widget.get("1.0", "end-1c") == raw
+    for tag in ("md_bold", "md_code", "md_block", "md_list"):
+        assert widget.tag_ranges(tag), tag
+    assert widget.tag_cget("md_bold", "font")
+    # маркеры скрыты тегом elide, а не удалены из текста
+    assert str(widget.tag_cget("md_mark", "elide")) in ("1", "true", "True")
+    panel.destroy()
+
+
+def test_status_hint_and_ctrl_k_creates_chat(root):
+    """Ctrl+K из подсказки статус-строки действительно создаёт чат."""
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.2)
+    assert "Ctrl+K" in panel.status_hint.cget("text")
+    before = len(panel._store["chats"])
+    assert panel._on_new_chat_hotkey() == "break"
+    pump(root, 0.2)
+    assert len(panel._store["chats"]) == before + 1
+    panel.destroy()
+
+
+def test_ai_hud_palette_and_icon_mapping():
+    """Палитра ровно как в макете; иконки инструментов по типам."""
+    assert ai_hud.BG == "#070A10" and ai_hud.PANEL == "#0C1117"
+    assert ai_hud.PANEL2 == "#10161E" and ai_hud.BORDER == "#1B2733"
+    assert ai_hud.BORDER_HI == "#2B3F52" and ai_hud.TEXT == "#E6EDF3"
+    assert ai_hud.MUTED == "#8B98A5" and ai_hud.DIM == "#5A6673"
+    assert ai_hud.CYAN == "#22D3EE" and ai_hud.MAGENTA == "#F472B6"
+    assert ai_hud.LIME == "#A3E635" and ai_hud.AMBER == "#F59E0B"
+    assert ai_hud.RED == "#EF4444" and ai_hud.GRID == "#111A24"
+    assert ai_hud.mode_color(MODE_AGENT) == ai_hud.MAGENTA
+    assert ai_hud.mode_color(MODE_CHAT) == ai_hud.CYAN
+    assert ai_hud.tool_icon("list_directory") == "folder"
+    assert ai_hud.tool_icon("read_file") == "text"
+    assert ai_hud.tool_icon("run_shell") == "server"
+    assert ai_hud.tool_icon("web_fetch") == "cloud"

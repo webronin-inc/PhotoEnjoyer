@@ -1,5 +1,5 @@
 """Версия приложения и утилиты сравнения."""
-__version__ = "1.1.3.1"
+__version__ = "1.2.0.0"
 __release_date__ = "2026-12-02"
 
 
@@ -30,6 +30,7 @@ def compare(a: str, b: str) -> int:
 def is_newer(candidate: str, current: str = None) -> bool:
     current = current or __version__
     return compare(candidate, current) > 0
+
 
 
 
