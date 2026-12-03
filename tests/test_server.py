@@ -1768,3 +1768,432 @@ def test_openai_proxy_models_returns_settings_model(app, monkeypatch):
     # без токена — 401 в формате OpenAI
     assert call(app, "GET", "/v1/models").status == 401
 
+
+# ============================================================================
+# Anthropic Messages API для DSH: POST /v1/messages
+# ============================================================================
+def _anthropic_body(**over):
+    """Тело в формате Anthropic Messages API (max_tokens обязателен)."""
+    body = {"model": "deepseek-flash",
+            "messages": [{"role": "user",
+                          "content": [{"type": "text", "text": "Привет"}]}],
+            "max_tokens": 1200, "stream": False}
+    body.update(over)
+    return body
+
+
+def _anthropic_payload(tokens_in=100, tokens_out=50, text="Готово",
+                       cache_read=None, cache_creation=None):
+    usage = {"input_tokens": tokens_in, "output_tokens": tokens_out}
+    if cache_read is not None:
+        usage["cache_read_input_tokens"] = cache_read
+    if cache_creation is not None:
+        usage["cache_creation_input_tokens"] = cache_creation
+    return {"id": "msg_1", "type": "message", "role": "assistant",
+            "model": "deepseek-flash",
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn", "stop_sequence": None, "usage": usage}
+
+
+def _anthropic_lines(tokens_in=40, tokens_out=10, text_parts=("При", "вет"),
+                     cache_read=None, cache_creation=None):
+    """SSE-строки DeepSeek в формате Anthropic: event + data + пустая строка."""
+    lines = []
+
+    def event(name, payload):
+        lines.append(("event: " + name + "\n").encode("utf-8"))
+        lines.append(b"data: " + _json_bytes(payload) + b"\n")
+        lines.append(b"\n")
+
+    usage = {"input_tokens": tokens_in, "output_tokens": 0}
+    if cache_read is not None:
+        usage["cache_read_input_tokens"] = cache_read
+    if cache_creation is not None:
+        usage["cache_creation_input_tokens"] = cache_creation
+    event("message_start", {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant",
+                    "content": [], "model": "deepseek-flash", "usage": usage}})
+    event("content_block_start", {
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "text", "text": ""}})
+    for part in text_parts:
+        event("content_block_delta", {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": part}})
+    event("content_block_stop", {"type": "content_block_stop", "index": 0})
+    event("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": tokens_out}})
+    event("message_stop", {"type": "message_stop"})
+    return lines
+
+
+def _anthropic_env(body, token=None, api_key=None, headers=None, query=""):
+    data = _json_bytes(body)
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/v1/messages",
+           "QUERY_STRING": query, "CONTENT_LENGTH": str(len(data)),
+           "wsgi.input": io.BytesIO(data), "REMOTE_ADDR": "1.2.3.4",
+           "CONTENT_TYPE": "application/json"}
+    if token:
+        env["HTTP_AUTHORIZATION"] = "Bearer " + token
+    if api_key:
+        env["HTTP_X_API_KEY"] = api_key
+    for name, value in (headers or {}).items():
+        env["HTTP_" + name.upper().replace("-", "_")] = value
+    return env
+
+
+def _anthropic_call_raw(app, body, token=None, api_key=None, headers=None,
+                        query=""):
+    env = _anthropic_env(body, token, api_key, headers, query)
+    out = {}
+
+    def sr(status, hs):
+        out["status"] = int(status.split()[0])
+        out["headers"] = dict(hs)
+
+    out["iterator"] = app(env, sr)
+    return out
+
+
+def _anthropic_call(app, body, token=None, api_key=None, headers=None,
+                    query=""):
+    out = _anthropic_call_raw(app, body, token, api_key, headers, query)
+    out["raw"] = b"".join(out["iterator"])
+    out["json"] = json.loads(out["raw"].decode("utf-8")) if out["raw"] else None
+    return out
+
+
+def _header(headers, name):
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+def test_messages_accepts_x_api_key_and_bearer(app, monkeypatch):
+    """DSH шлёт x-api-key, остальные — Authorization; upstream получает ключ."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    payload = _anthropic_payload()
+    transport = _ProxyTransport(_ProxyUpstream(payload))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+
+    got = _anthropic_call(app, _anthropic_body(), api_key=tok)
+    assert got["status"] == 200, got["json"]
+    assert got["raw"] == _json_bytes(payload)
+    assert got["headers"]["Content-Type"] == "application/json"
+    sent = transport.calls[0]
+    assert sent["url"] == "https://api.deepseek.com/anthropic/v1/messages"
+    assert _header(sent["headers"], "content-type") == "application/json"
+    assert _header(sent["headers"], "x-api-key") == "sk-server-secret"
+    assert _header(sent["headers"], "authorization") == "Bearer sk-server-secret"
+    assert _header(sent["headers"], "anthropic-version") == "2023-06-01"
+    assert "sk-server-secret" not in json.dumps(got["json"], ensure_ascii=False)
+
+    # Authorization: Bearer + query beta=true — тот же маршрут и тот же токен
+    bearer = _anthropic_call(app, _anthropic_body(), token=tok, query="beta=true")
+    assert bearer["status"] == 200, bearer["json"]
+
+    # без токена — 401 в формате Anthropic (а не OpenAI)
+    missing = _anthropic_call(app, _anthropic_body())
+    assert missing["status"] == 401
+    assert missing["json"]["type"] == "error"
+    assert missing["json"]["error"]["type"] == "authentication_error"
+    assert missing["json"]["error"]["message"]
+
+
+def test_messages_forwards_anthropic_version_and_beta(app, monkeypatch):
+    """Версия и beta-заголовки клиента уходят в DeepSeek без изменений."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    transport = _ProxyTransport(_ProxyUpstream(_anthropic_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    got = _anthropic_call(
+        app, _anthropic_body(), api_key=tok,
+        headers={"anthropic-version": "2024-06-01",
+                 "anthropic-beta": "files-api-2025-04-14"})
+    assert got["status"] == 200, got["json"]
+    sent = transport.calls[0]["headers"]
+    assert _header(sent, "anthropic-version") == "2024-06-01"
+    assert _header(sent, "anthropic-beta") == "files-api-2025-04-14"
+
+
+def test_messages_non_stream_passthrough_and_cache_usage(app, monkeypatch):
+    """Не-стрим: тело и ответ как есть, списание in+cache + 4*out."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    payload = _anthropic_payload(tokens_in=100, tokens_out=50,
+                                 cache_read=20, cache_creation=5)
+    transport = _ProxyTransport(_ProxyUpstream(payload))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    body = _anthropic_body(temperature=0.3, system="Ты помощник",
+                           metadata={"user_id": "u1"},
+                           custom_unknown={"keep": [1, 2]})
+    before = _proxy_balance(app, tok)
+    got = _anthropic_call(app, body, api_key=tok)
+    assert got["status"] == 200, got["json"]
+    assert got["raw"] == _json_bytes(payload)          # JSON как есть
+    assert got["json"] == payload
+    sent = transport.calls[0]["body"]
+    assert sent["model"] == "deepseek-flash"
+    assert sent["messages"] == body["messages"]
+    assert sent["temperature"] == 0.3 and sent["system"] == "Ты помощник"
+    assert sent["metadata"] == {"user_id": "u1"}
+    assert sent["custom_unknown"] == {"keep": [1, 2]}  # неизвестные поля целы
+    assert sent["max_tokens"] == 1200
+    assert "stream_options" not in sent                # Anthropic их не знает
+    charged = (100 + 20 + 5) + 4 * 50
+    assert _proxy_balance(app, tok) == before - charged
+    row = _proxy_usage_row(app, uid)
+    assert (row["model"], row["tokens_in"], row["tokens_out"], row["charged"],
+            row["ok"], row["error"]) == ("deepseek-flash", 125, 50, charged, 1, "")
+
+
+def test_messages_estimates_usage_when_provider_silent(app, monkeypatch):
+    """Без usage в не-стриме: оценка текста и пометка usage_estimated."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    payload = {"id": "msg_1", "type": "message", "role": "assistant",
+               "content": [{"type": "text", "text": "0123456789"}]}
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        _ProxyTransport(_ProxyUpstream(payload)))
+    before = _proxy_balance(app, tok)
+    got = _anthropic_call(app, _anthropic_body(), api_key=tok)
+    assert got["status"] == 200, got["json"]
+    row = _proxy_usage_row(app, uid)
+    assert row["tokens_in"] == len("Привет") // 4       # 1
+    assert row["tokens_out"] == len("0123456789") // 4   # 2
+    assert row["error"] == "usage_estimated"
+    assert row["charged"] == row["tokens_in"] + 4 * row["tokens_out"]
+    assert _proxy_balance(app, tok) == before - row["charged"]
+
+
+def test_messages_stream_passthrough_bills_and_logs(app, monkeypatch, capsys):
+    """SSE Anthropic проходит байт в байт, usage из start/delta, без [DONE]."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    lines = _anthropic_lines(tokens_in=40, tokens_out=10, cache_read=8)
+    upstream = _ProxyUpstream(lines=lines)
+    transport = _ProxyTransport(upstream)
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    before = _proxy_balance(app, tok)
+
+    res = _anthropic_call_raw(app, _anthropic_body(stream=True), api_key=tok)
+    assert res["status"] == 200
+    headers = res["headers"]
+    assert headers["Content-Type"] == "text/event-stream"
+    assert headers["Cache-Control"] == "no-cache"
+    assert headers["X-Accel-Buffering"] == "no"
+    assert "Content-Length" not in headers
+    iterator = res["iterator"]
+    assert hasattr(iterator, "__next__")               # генератор, не список
+    chunks = list(iterator)
+    raw = b"".join(chunks)
+    assert raw == b"".join(lines)                      # события как есть
+    assert b"[DONE]" not in raw                        # Anthropic его не шлёт
+    assert b"event: message_start\n" in raw
+    assert b"event: message_stop\n" in raw
+    assert upstream.closed
+
+    sent = transport.calls[0]["body"]
+    assert sent["stream"] is True
+    assert "stream_options" not in sent
+    charged = (40 + 8) + 4 * 10
+    assert _proxy_balance(app, tok) == before - charged
+    row = _proxy_usage_row(app, uid)
+    assert (row["tokens_in"], row["tokens_out"], row["charged"],
+            row["ok"], row["error"]) == (48, 10, charged, 1, "")
+
+    err = capsys.readouterr().err
+    assert (f"[ai-proxy] messages request user={uid} model=deepseek-flash "
+            f"stream=1 bytes=") in err
+    assert "tools=0" in err
+    assert "upstream opened user=" in err and "in=" in err
+    assert "upstream first byte user=" in err and "after=" in err
+    done = [ln for ln in err.splitlines() if ln.startswith("[ai-proxy] stream done")]
+    assert len(done) == 1
+    assert (f"user={uid}" in done[0] and "in=48" in done[0]
+            and "out=10" in done[0] and f"charged={charged}" in done[0]
+            and "status=ok" in done[0])
+
+
+def test_messages_stream_keepalive_when_upstream_is_slow(app, monkeypatch):
+    """Пока DeepSeek молчит, клиент получает ``: ping``, затем события."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    monkeypatch.setattr(openai_proxy, "PING_INTERVAL", 0.05)
+    lines = _anthropic_lines()
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(
+        _SlowProxyUpstream(lines, delay=0.12)))
+    before = _proxy_balance(app, tok)
+    res = _anthropic_call_raw(app, _anthropic_body(stream=True), api_key=tok)
+    chunks = list(res["iterator"])
+    pings = [c for c in chunks if c == b": ping\n\n"]
+    assert pings and chunks[0] == b": ping\n\n"
+    assert [c for c in chunks if c != b": ping\n\n"] == lines
+    assert _proxy_balance(app, tok) == before - (40 + 4 * 10)
+
+
+def test_messages_no_balance_is_402_in_anthropic_format(app, monkeypatch):
+    """Баланс ниже ai_min_charge — 402, тело Anthropic, деньги не списаны."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    assert call(app, "POST", "/api/v1/admin/ai/credit",
+                {"user_id": uid, "tokens": -50000, "note": "обнулили"}, adm
+                ).json["balance"] == 0
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    got = _anthropic_call(app, _anthropic_body(), api_key=tok)
+    assert got["status"] == 402
+    assert got["json"]["type"] == "error"
+    err = got["json"]["error"]
+    assert err["type"] == "invalid_request_error"
+    assert "токен" in err["message"].lower()
+    assert err["balance"] == 0 and err["min_charge"] == 500
+    assert _proxy_balance(app, tok) == 0
+
+
+def test_messages_disabled_or_without_key_is_503_in_anthropic_format(app, monkeypatch):
+    """Выключенный ассистент и отсутствие ключа — 503 api_error, без списания."""
+    adm = admin_token(app)
+    r = register(app, make_key(app, adm))              # AI ещё выключен
+    got = _anthropic_call(app, _anthropic_body(), api_key=r.json["token"])
+    assert got["status"] == 503
+    assert got["json"]["type"] == "error"
+    assert got["json"]["error"]["type"] == "api_error"
+    assert "отключ" in got["json"]["error"]["message"].lower()
+
+    enable_ai(app, adm)                                # включили, ключа нет
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    got = _anthropic_call(app, _anthropic_body(), api_key=r.json["token"])
+    assert got["status"] == 503
+    assert got["json"]["error"]["type"] == "api_error"
+    assert "ключ" in got["json"]["error"]["message"].lower()
+    assert _proxy_balance(app, r.json["token"]) == 0
+
+
+def test_messages_rate_limit_is_429_in_anthropic_format(app, monkeypatch):
+    """31-й запрос за минуту — 429 rate_limit_error, баланс не меняется."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    transport = _ProxyTransport(_ProxyUpstream(
+        _anthropic_payload(tokens_in=1, tokens_out=1)))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    for i in range(30):
+        got = _anthropic_call(app, _anthropic_body(), api_key=tok)
+        assert got["status"] == 200, (i, got["json"])
+    before = _proxy_balance(app, tok)
+    limited = _anthropic_call(app, _anthropic_body(), api_key=tok)
+    assert limited["status"] == 429
+    assert limited["json"]["type"] == "error"
+    assert limited["json"]["error"]["type"] == "rate_limit_error"
+    assert limited["json"]["error"]["retry_after"] == 60
+    assert _proxy_balance(app, tok) == before          # отказ не списывает
+    assert len(transport.calls) == 30                  # upstream не вызывался
+
+
+def test_messages_max_tokens_required_and_clamped(app, monkeypatch):
+    """max_tokens обязателен; агент зажат до ai_agent_max_tokens, чат — ai_max."""
+    adm, tok, uid = _proxy_user(app, monkeypatch, ai_agent_max_tokens=1000)
+    transport = _ProxyTransport(_ProxyUpstream(_anthropic_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+
+    missing = _anthropic_body()
+    del missing["max_tokens"]
+    got = _anthropic_call(app, missing, api_key=tok)
+    assert got["status"] == 400
+    assert got["json"]["type"] == "error"
+    assert got["json"]["error"]["type"] == "invalid_request_error"
+    assert "max_tokens" in got["json"]["error"]["message"]
+    assert transport.calls == []                       # upstream не вызывался
+
+    for bad in (0, -5, True, "10"):
+        got = _anthropic_call(app, _anthropic_body(max_tokens=bad), api_key=tok)
+        assert got["status"] == 400, bad
+        assert got["json"]["error"]["type"] == "invalid_request_error"
+
+    # обычный (без tools) запрос — лимит ai_max_tokens = 1200
+    assert _anthropic_call(app, _anthropic_body(max_tokens=999999),
+                           api_key=tok)["status"] == 200
+    assert transport.calls[-1]["body"]["max_tokens"] == 1200
+    assert "thinking" not in transport.calls[-1]["body"]
+
+    # агентский (tools) — лимит ai_agent_max_tokens = 1000, thinking disabled
+    tools = [{"name": "read_file", "description": "Прочитать файл",
+              "input_schema": {"type": "object",
+                               "properties": {"path": {"type": "string"}},
+                               "required": ["path"]}}]
+    assert _anthropic_call(app, _anthropic_body(tools=tools, max_tokens=999999),
+                           api_key=tok)["status"] == 200
+    sent = transport.calls[-1]["body"]
+    assert sent["max_tokens"] == 1000
+    assert sent["tools"] == tools
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_messages_thinking_is_only_added_when_absent(app, monkeypatch):
+    """Присланный клиентом thinking не перезаписываем; настройка уважается."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    transport = _ProxyTransport(_ProxyUpstream(_anthropic_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    tools = [{"name": "noop", "input_schema": {"type": "object"}}]
+    body = _anthropic_body(tools=tools, thinking={"type": "enabled"})
+    assert _anthropic_call(app, body, api_key=tok)["status"] == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
+
+    # ai_agent_thinking=1 — поле не добавляем вовсе
+    enable_ai(app, adm, ai_agent_thinking="1")
+    assert _anthropic_call(app, _anthropic_body(tools=tools),
+                           api_key=tok)["status"] == 200
+    assert "thinking" not in transport.calls[-1]["body"]
+
+
+def test_messages_upstream_error_is_502_in_anthropic_format(app, monkeypatch):
+    """500 DeepSeek — 502 api_error, без списания; в стриме — event: error."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    before = _proxy_balance(app, tok)
+    error = _http_error(openai_proxy.ANTHROPIC_URL, 500,
+                        b"upstream down sk-server-secret")
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(error))
+    got = _anthropic_call(app, _anthropic_body(), api_key=tok)
+    assert got["status"] == 502
+    assert got["json"]["type"] == "error"
+    assert got["json"]["error"]["type"] == "api_error"
+    assert "500" in got["json"]["error"]["message"]
+    assert "sk-server-secret" not in json.dumps(got["json"], ensure_ascii=False)
+    assert _proxy_balance(app, tok) == before
+    row = _proxy_usage_row(app, uid)
+    assert (row["charged"], row["ok"], row["error"]) == (0, 0, "upstream_error")
+
+    # стрим: статус уже 200, ошибка приходит event: error без [DONE]
+    monkeypatch.setattr(openai_proxy, "open_request", _ProxyTransport(
+        _http_error(openai_proxy.ANTHROPIC_URL, 500, b"upstream down")))
+    res = _anthropic_call_raw(app, _anthropic_body(stream=True), api_key=tok)
+    assert res["status"] == 200
+    raw = b"".join(res["iterator"])
+    assert raw.startswith(b"event: error\ndata: ")
+    assert b"[DONE]" not in raw
+    event = json.loads(raw.split(b"data: ", 1)[1].split(b"\n\n", 1)[0])
+    assert event["type"] == "error"
+    assert event["error"]["type"] == "api_error"
+    assert "500" in event["error"]["message"]
+    assert _proxy_balance(app, tok) == before
+
+
+def test_messages_too_large_body_is_413_in_anthropic_format(app, monkeypatch):
+    """Тело больше лимита — 413 request_too_large, а не 500."""
+    adm, tok, uid = _proxy_user(app, monkeypatch)
+    monkeypatch.setattr(openai_proxy, "open_request",
+                        lambda *a, **k: pytest.fail("upstream не должен вызываться"))
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/v1/messages",
+           "QUERY_STRING": "", "CONTENT_LENGTH": str(openai_proxy.MAX_BODY_BYTES + 1),
+           "wsgi.input": io.BytesIO(b""), "REMOTE_ADDR": "1.2.3.4",
+           "CONTENT_TYPE": "application/json", "HTTP_X_API_KEY": tok}
+    out = {}
+
+    def sr(status, hs):
+        out["status"] = int(status.split()[0])
+
+    raw = b"".join(app(env, sr))
+    assert out["status"] == 413
+    data = json.loads(raw)
+    assert data["type"] == "error"
+    assert data["error"]["type"] == "request_too_large"
+

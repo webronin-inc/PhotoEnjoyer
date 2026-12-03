@@ -1,24 +1,34 @@
-"""OpenAI-совместимый прокси к DeepSeek для агентского движка DSH.
+"""Прокси к DeepSeek для агентского движка DSH: OpenAI и Anthropic Messages.
 
 DSH (DeepSeek Harness) — внешний движок (MIT), который запускается у
-пользователя и общается с моделью по OpenAI-протоколу:
-``POST {base}/chat/completions``, SSE-стриминг, ``tools``/``tool_calls``.
+пользователя. Для DeepSeek он использует **Anthropic Messages API**:
+``POST {base}/messages`` (``dsh-llm-deepseek``), а не OpenAI chat completions.
+Поэтому сервер принимает оба протокола:
+
+* ``POST /v1/chat/completions`` — OpenAI-совместимый (старые сборки DSH и
+  сторонние клиенты), ответы/ошибки в формате OpenAI;
+* ``POST /v1/messages`` — Anthropic Messages API (``anthropic-version``,
+  ``x-api-key``, SSE с событиями ``message_start``/``content_block_delta``/
+  ``message_delta``/``message_stop``), ответы/ошибки в формате Anthropic.
+
 Настоящий ключ DeepSeek остаётся на сервере: DSH получает токен сессии
-PhotoEnjoyer (``Authorization: Bearer ...``), а этот модуль проверяет токен,
-настройки, лимиты и баланс пользователя и пересылает запрос в DeepSeek.
+PhotoEnjoyer (``x-api-key`` или ``Authorization: Bearer ...``), а этот модуль
+проверяет токен, настройки, лимиты и баланс пользователя и пересылает запрос
+в DeepSeek.
 
 Модуль не знает про WSGI: приложение (``server/app.py``) передаёт объект
-``App``, запрос и соединение SQLite. Ошибки поднимаются как ``OpenAiError`` —
-приложение превращает их в тело ошибки в формате OpenAI (DSH его понимает).
+``App``, запрос и соединение SQLite. Ошибки поднимаются как ``OpenAiError``
+(формат OpenAI) или его наследник ``AnthropicError`` (формат Anthropic) —
+приложение превращает их в тело ошибки соответствующего протокола.
 
 Стрим не ждёт DeepSeek: HTTP-статус и заголовки SSE отдаются сразу, соединение
 с DeepSeek открывается в фоновом потоке, а клиент до этого получает keepalive
 ``: ping``. Ошибка открытия приходит отдельным SSE-событием (статус уже 200).
 
 Учёт: списание ``input + 4 × output`` и строка в ``ai_usage`` — после ответа.
-При стриме ``usage`` берётся из последнего чанка, где он есть; если провайдер
-его не прислал — оценка по длине текста (символы / 4) с пометкой
-``usage_estimated`` в журнале.
+Для Anthropic вход считается как ``input_tokens`` + ``cache_read_input_tokens``
++ ``cache_creation_input_tokens``. Если провайдер не прислал ``usage`` —
+оценка по длине текста (символы / 4) с пометкой ``usage_estimated``.
 """
 import http.client
 import json
@@ -34,6 +44,15 @@ import urllib.request
 from . import ai, db
 
 UPSTREAM_URL = ai.DEEPSEEK_URL
+# Anthropic-совместимый endpoint DeepSeek (официальный адрес из DSH:
+# PUBLIC_BASE_URL = "https://api.deepseek.com/anthropic" + "/v1/messages").
+ANTHROPIC_URL = "https://api.deepseek.com/anthropic/v1/messages"
+# Версия протокола по умолчанию: DSH всегда шлёт 2023-06-01, но клиент может
+# прислать свою — её и пересылаем.
+ANTHROPIC_VERSION = "2023-06-01"
+# Тот же предел тела, что и у остальных запросов приложения (app.MAX_BODY).
+# Проверяем явно, чтобы /v1/messages отвечал ошибкой Anthropic, а не 500.
+MAX_BODY_BYTES = 12 * 1024 * 1024
 # Файл журнала диагностики: выставляется в chat_completions (рядом с базой).
 _LOG_PATH = None
 # Агентский шаг бывает долгим (рассуждения + инструменты) — таймаут с запасом.
@@ -87,6 +106,47 @@ class OpenAiError(Exception):
         return {"error": error}
 
 
+class AnthropicError(OpenAiError):
+    """Ошибка прокси в формате Anthropic Messages API.
+
+    Anthropic отвечает ``{"type": "error", "error": {"type", "message"}}``;
+    HTTP-статус остаётся нашим (402/429/502/503), а ``type`` — из словаря
+    Anthropic (``invalid_request_error``, ``authentication_error``,
+    ``rate_limit_error``, ``api_error``, ``overloaded_error`` и т. п.).
+    """
+
+    def __init__(self, status, error_type, message, **extra):
+        # В Anthropic тип ошибки — и есть «код»: держим их одним значением,
+        # чтобы as_body() не подставлял OpenAI-тип по умолчанию.
+        super().__init__(status, error_type, message, type=error_type, **extra)
+
+    def as_body(self):
+        error = {"type": self.type, "message": self.message}
+        # balance/min_charge/retry_after не обязательны для DSH, но помогают
+        # клиенту и диагностике; поля протокола не перекрываем.
+        for key, value in self.extra.items():
+            error.setdefault(key, value)
+        return {"type": "error", "error": error}
+
+
+def anthropic_error_type(status):
+    """Тип ошибки Anthropic по HTTP-статусу (для отказов самого прокси)."""
+    status = int(status)
+    if status == 401:
+        return "authentication_error"
+    if status == 403:
+        return "permission_error"
+    if status == 404:
+        return "not_found_error"
+    if status == 413:
+        return "request_too_large"
+    if status == 429:
+        return "rate_limit_error"
+    if status >= 500:
+        return "api_error"
+    return "invalid_request_error"
+
+
 class StreamResponse:
     """Небуферизованный ответ WSGI: приложение вернёт ``iterator`` как тело.
 
@@ -110,22 +170,49 @@ def open_request(request, timeout, proxy=""):
 
 
 # --------------------------------------------------------------- авторизация
-def _authorize(app, req, con):
-    """Тот же auth(), что у остальных защищённых роутов, но ошибки — OpenAI.
+def _token_from_request(req):
+    """Токен сессии PhotoEnjoyer из запроса.
 
-    Лицензию не требуем жёстко (как и /api/v1/ai/chat): доступ решает
-    включённый ассистент и баланс. Заблокированный пользователь и отвязанное
-    устройство по-прежнему получают отказ из общего auth().
+    DSH подставляет наш токен в ``x-api-key`` (Anthropic-стиль), остальные
+    клиенты — в ``Authorization: Bearer``. Оба варианта равнозначны.
+    """
+    key = req.environ.get("HTTP_X_API_KEY")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    header = getattr(req, "auth_header", "") or ""
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return ""
+
+
+def _authorize(app, req, con, anthropic=False):
+    """Тот же auth(), что у остальных защищённых роутов, но ошибки прокси.
+
+    ``app.auth`` читает только ``Authorization``, поэтому выбранный токен
+    (из ``x-api-key`` или ``Authorization``) подставляем в это поле. Лицензию
+    не требуем жёстко (как и /api/v1/ai/chat): доступ решает включённый
+    ассистент и баланс. Заблокированный пользователь и отвязанное устройство
+    по-прежнему получают отказ из общего auth().
     """
     from .app import HttpError         # локальный импорт: app импортирует этот модуль
 
+    token = _token_from_request(req)
+    if token:
+        req.auth_header = "Bearer " + token
+    elif anthropic:
+        raise AnthropicError(401, "authentication_error", "Требуется вход")
     try:
         return app.auth(req, con, license_required=False)
     except HttpError as e:
         if e.status == 401:
+            message = "Недействительный токен сессии. Войдите в приложение заново."
+            if anthropic:
+                # DSH различает «ключ неверный» по типу authentication_error
+                raise AnthropicError(401, "authentication_error", message)
             # DSH различает «ключ неверный» по коду invalid_api_key
-            raise OpenAiError(401, "invalid_api_key",
-                              "Недействительный токен сессии. Войдите в приложение заново.")
+            raise OpenAiError(401, "invalid_api_key", message)
+        if anthropic:
+            raise AnthropicError(e.status, anthropic_error_type(e.status), e.message)
         raise OpenAiError(e.status, e.code, e.message)
 
 
@@ -141,19 +228,47 @@ def _read_body(req):
         raise OpenAiError(status, code, message)
 
 
-def _check_enabled(settings):
+def _check_enabled(settings, anthropic=False):
     """Включён ли ассистент и задан ли ключ DeepSeek; возвращает ключ."""
     if settings["ai_enabled"] != "1":
-        raise OpenAiError(503, "ai_disabled",
-                          "AI-ассистент отключён администратором.",
-                          type="service_unavailable")
+        message = "AI-ассистент отключён администратором."
+        if anthropic:
+            raise AnthropicError(503, "api_error", message)
+        raise OpenAiError(503, "ai_disabled", message, type="service_unavailable")
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
-        raise OpenAiError(503, "ai_disabled",
-                          "На сервере не настроен ключ DeepSeek API — функция недоступна. "
-                          "Обратитесь к администратору.",
-                          type="service_unavailable")
+        message = ("На сервере не настроен ключ DeepSeek API — функция недоступна. "
+                   "Обратитесь к администратору.")
+        if anthropic:
+            raise AnthropicError(503, "api_error", message)
+        raise OpenAiError(503, "ai_disabled", message, type="service_unavailable")
     return key
+
+
+def _read_anthropic_body(req):
+    """Тело /v1/messages: JSON-объект, ошибки — в формате Anthropic.
+
+    Предел размера проверяем и здесь: ``app.Request.body`` уже отдаёт 413 на
+    ``CONTENT_LENGTH`` больше лимита, но проверка нужна и для честного
+    сообщения в протоколе Anthropic (request_too_large), а не 500.
+    """
+    try:
+        raw = req.body
+    except Exception as e:              # noqa: BLE001 — HttpError из app.Request
+        status = int(getattr(e, "status", 400) or 400)
+        raise AnthropicError(status, anthropic_error_type(status),
+                             getattr(e, "message", "Некорректный запрос"))
+    if len(raw) > MAX_BODY_BYTES:
+        raise AnthropicError(413, "request_too_large", "Слишком большой запрос")
+    if not raw:
+        raise AnthropicError(400, "invalid_request_error", "Тело запроса пустое")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise AnthropicError(400, "invalid_request_error", "Некорректный JSON")
+    if not isinstance(body, dict):
+        raise AnthropicError(400, "invalid_request_error", "Ожидался JSON-объект")
+    return body, len(raw)
 
 
 def _content_text(content):
@@ -250,6 +365,102 @@ def _apply_thinking(body, settings, agent):
         body["thinking"] = {"type": "disabled"}
 
 
+def _validate_anthropic_messages(body, agent):
+    """Проверяет messages в формате Anthropic; чужие поля не трогает.
+
+    Контент Anthropic — строка или массив блоков (``text``, ``tool_use``,
+    ``tool_result``, ``image`` и т. п.). Поэтому пустой текст не считается
+    ошибкой: у агента сообщение может состоять только из tool_result.
+    Лимит символов считаем по текстовым блокам, чтобы длинный инструментальный
+    вывод не обходил ограничение.
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise AnthropicError(400, "invalid_request_error",
+                             "messages — непустой список сообщений")
+    max_messages = AGENT_MAX_MESSAGES if agent else MAX_MESSAGES
+    max_chars = AGENT_MAX_CHARS if agent else MAX_CHARS
+    if len(messages) > max_messages:
+        raise AnthropicError(400, "invalid_request_error",
+                             f"Слишком много сообщений: не больше {max_messages}")
+    for item in messages:
+        if not isinstance(item, dict):
+            raise AnthropicError(400, "invalid_request_error",
+                                 "Каждое сообщение — объект {role, content}")
+        role = item.get("role")
+        if not isinstance(role, str) or not role:
+            raise AnthropicError(400, "invalid_request_error", "У сообщения нет роли")
+        content = item.get("content")
+        if isinstance(content, str):
+            if not content.strip():
+                raise AnthropicError(400, "invalid_request_error", "Пустое сообщение")
+            text = content
+        elif isinstance(content, list):
+            if not content:
+                raise AnthropicError(400, "invalid_request_error", "Пустое сообщение")
+            text = _content_text(content)
+        else:
+            raise AnthropicError(400, "invalid_request_error",
+                                 "content — строка или массив блоков")
+        if len(text) > max_chars:
+            raise AnthropicError(400, "invalid_request_error",
+                                 f"Сообщение длиннее {max_chars} символов")
+
+
+def _apply_anthropic_limits(body, settings, agent):
+    """Дополняет тело модели и лимитом вывода, сохраняя все остальные поля.
+
+    В Anthropic Messages API ``max_tokens`` обязателен, поэтому отсутствие —
+    ошибка клиента, а не повод подставить значение. Агентский запрос
+    (есть ``tools``) зажимается до ``ai_agent_max_tokens``, обычный — до
+    ``ai_max_tokens``; ``stream_options`` Anthropic не знает, его не добавляем.
+    """
+    model = body.get("model")
+    if not isinstance(model, str) or not model.strip():
+        body["model"] = str(settings["ai_model"])
+    value = body.get("max_tokens")
+    if value is None:
+        raise AnthropicError(400, "invalid_request_error",
+                             "Поле max_tokens обязательно: Anthropic Messages API "
+                             "требует явный лимит вывода.")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AnthropicError(400, "invalid_request_error",
+                             "max_tokens должен быть целым числом")
+    if value < 1:
+        raise AnthropicError(400, "invalid_request_error",
+                             "max_tokens должен быть не меньше 1")
+    key = "ai_agent_max_tokens" if agent else "ai_max_tokens"
+    default = 8192 if agent else 1200
+    limit = max(1, ai.as_int(settings.get(key), default))
+    body["max_tokens"] = min(value, limit)
+
+
+def _apply_anthropic_thinking(body, settings, agent):
+    """Добавляет ``thinking`` disabled, если DSH его не прислал.
+
+    DSH обычно присылает поле сам, поэтому существующее значение (включая
+    ``enabled``) не перезаписываем — иначе сломали бы выбор клиента.
+    ``ai_agent_thinking=1`` оставляет поведение DeepSeek по умолчанию.
+    """
+    if "thinking" in body:
+        return
+    if agent and str(settings.get("ai_agent_thinking", "0")) != "1":
+        body["thinking"] = {"type": "disabled"}
+
+
+def _safe_header(value, limit=200):
+    """Значение заголовка для upstream: без переводов строк (инъекция)."""
+    return str(value or "").replace("\r", "").replace("\n", "").strip()[:limit]
+
+
+def _anthropic_request_headers(req):
+    """Версия и beta-флаги Anthropic из запроса (или значения по умолчанию)."""
+    return {
+        "version": _safe_header(req.environ.get("HTTP_ANTHROPIC_VERSION")) or ANTHROPIC_VERSION,
+        "beta": _safe_header(req.environ.get("HTTP_ANTHROPIC_BETA")),
+    }
+
+
 # ------------------------------------------------------------------ upstream
 def _open_upstream(payload, key, stream, timeout=TIMEOUT):
     """Открывает запрос к DeepSeek; ошибки соединения обрабатывает вызывающий.
@@ -262,6 +473,26 @@ def _open_upstream(payload, key, stream, timeout=TIMEOUT):
     request = urllib.request.Request(UPSTREAM_URL, data=raw, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("Accept", "text/event-stream" if stream else "application/json")
+    request.add_header("Authorization", "Bearer " + key)
+    return open_request(request, timeout, ai.proxy_url())
+
+
+def _open_anthropic_upstream(payload, key, stream, headers, timeout=TIMEOUT):
+    """Открывает запрос к Anthropic-совместимому endpoint DeepSeek.
+
+    Тело уходит как есть (прокси не переписывает поля). Аутентификация —
+    ``x-api-key`` как у Anthropic, плюс ``Authorization: Bearer`` на случай,
+    если шлюз ждёт bearer. ``anthropic-beta`` пересылаем, только если клиент
+    его прислал.
+    """
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(ANTHROPIC_URL, data=raw, method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Accept", "text/event-stream" if stream else "application/json")
+    request.add_header("anthropic-version", headers.get("version") or ANTHROPIC_VERSION)
+    if headers.get("beta"):
+        request.add_header("anthropic-beta", headers["beta"])
+    request.add_header("x-api-key", key)
     request.add_header("Authorization", "Bearer " + key)
     return open_request(request, timeout, ai.proxy_url())
 
@@ -284,7 +515,8 @@ def _restore_read_timeout(resp):
         pass
 
 
-def _upstream_error(status=None, detail=""):
+def _upstream_error(status=None, detail="", anthropic=False):
+    """Ошибка upstream: наш статус 502, тело — в формате клиента."""
     if status:
         message = f"DeepSeek вернул ошибку {status}."
         if detail:
@@ -292,6 +524,10 @@ def _upstream_error(status=None, detail=""):
         message += " Попробуйте позже."
     else:
         message = "DeepSeek недоступен. Попробуйте позже."
+    if anthropic:
+        # 429/503/529 — перегрузка; остальные 5xx — общий api_error.
+        error_type = "overloaded_error" if status in (429, 503, 529) else "api_error"
+        return AnthropicError(502, error_type, message)
     return OpenAiError(502, "upstream_error", message, type="upstream_error")
 
 
@@ -346,6 +582,110 @@ def _usage_from_payload(data, body):
         estimated = True
     if tokens_out is None:
         tokens_out = ai.estimate_tokens(_reply_text(data))
+        estimated = True
+    return max(0, ai.as_int(tokens_in)), max(0, ai.as_int(tokens_out)), estimated
+
+
+# --------------------------------------------------- usage Anthropic Messages
+def _anthropic_input_tokens(usage):
+    """Вход по usage Anthropic: обычный + чтение/создание кеша.
+
+    ``input_tokens`` в Anthropic — только некешированный вход; платный вход
+    складывается из него и обоих cache-полей. Если ни одного поля нет,
+    возвращаем None, чтобы вызывающий оценил вход по тексту.
+    """
+    if not isinstance(usage, dict):
+        return None
+    total = 0
+    found = False
+    for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(key)
+        if value is None:
+            continue
+        found = True
+        total += max(0, ai.as_int(value))
+    return total if found else None
+
+
+def _merge_anthropic_usage(usage, extra):
+    """Сливает usage из message_start и message_delta в один словарь.
+
+    ``output_tokens`` в message_delta — накопительный итог, поэтому
+    перезаписываем значение; input-поля приходят только в message_start.
+    """
+    if not isinstance(extra, dict):
+        return
+    for key in ("input_tokens", "output_tokens",
+                "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = extra.get(key)
+        if value is not None:
+            usage[key] = value
+
+
+def _anthropic_reply_text(data):
+    """Текст ответа Anthropic — для оценки usage, если её не прислали."""
+    content = data.get("content") if isinstance(data, dict) else None
+    parts = []
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            for key in ("text", "thinking"):
+                value = block.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+    return "".join(parts)
+
+
+def _estimate_anthropic_input(body):
+    """Оценка входа по тексту (system + сообщения + tools), символы / 4.
+
+    Блоки tool_use/tool_result/image разбираем как JSON: их содержимое тоже
+    уходит в модель и должно попадать в списание, когда usage не пришёл.
+    """
+    chunks = []
+    system = body.get("system")
+    if isinstance(system, str):
+        chunks.append(system)
+    elif isinstance(system, list):
+        for part in system:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                chunks.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, str):
+                        chunks.append(block)
+                    elif isinstance(block, dict):
+                        text = block.get("text") or block.get("thinking")
+                        if isinstance(text, str):
+                            chunks.append(text)
+                        elif block.get("type") in ("tool_use", "tool_result", "image"):
+                            chunks.append(json.dumps(block, ensure_ascii=False))
+    tools = body.get("tools")
+    if tools:
+        chunks.append(json.dumps(tools, ensure_ascii=False))
+    return ai.estimate_tokens("".join(chunks))
+
+
+def _anthropic_usage_from_payload(data, body):
+    """(in, out, estimated) из JSON-ответа Anthropic; недостающее — оценка."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    estimated = False
+    tokens_in = _anthropic_input_tokens(usage)
+    tokens_out = usage.get("output_tokens") if isinstance(usage, dict) else None
+    if tokens_in is None:
+        tokens_in = _estimate_anthropic_input(body)
+        estimated = True
+    if tokens_out is None:
+        tokens_out = ai.estimate_tokens(_anthropic_reply_text(data))
         estimated = True
     return max(0, ai.as_int(tokens_in)), max(0, ai.as_int(tokens_out)), estimated
 
@@ -445,9 +785,21 @@ def _sse_error(message):
             + b"\n\n")
 
 
-def _open_upstream_stream(payload, key, q, state, user_id):
+def _anthropic_sse_error(message):
+    """SSE-событие ошибки в формате Anthropic (``event: error`` + JSON).
+
+    DSH сверяет строку ``event:`` с полем ``type`` в data, поэтому оба должны
+    совпадать; после события поток закрывается без ``[DONE]``.
+    """
+    payload = {"type": "error", "error": {"type": "api_error", "message": message}}
+    return (b"event: error\ndata: "
+            + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+
+
+def _open_stream_with(open_fn, q, state, user_id):
     """Открывает upstream в фоне и кладёт результат в очередь генератора.
 
+    ``open_fn(timeout)`` — протокол-специфичный вызов (OpenAI или Anthropic).
     Генератор не должен ждать DeepSeek: пока этот поток соединяется, клиент
     уже получил 200, заголовки SSE и пинги. В очередь попадает ровно один
     управляющий элемент: ``("resp", response)`` при успехе либо
@@ -467,8 +819,7 @@ def _open_upstream_stream(payload, key, q, state, user_id):
             if remaining <= 0:
                 break
             try:
-                resp = _open_upstream(payload, key, True,
-                                      timeout=max(0.5, remaining))
+                resp = open_fn(max(0.5, remaining))
             except urllib.error.HTTPError as e:
                 status = e.code
                 detail = (ai.error_text(e) or "").strip().replace("\n", " ")
@@ -505,6 +856,21 @@ def _open_upstream_stream(payload, key, q, state, user_id):
                     f"attempt=? error={detail}")
     if not state.is_abandoned():
         q.put(("error", status, detail))
+
+
+def _open_upstream_stream(payload, key, q, state, user_id):
+    """Фоновое открытие OpenAI-совместимого upstream."""
+    _open_stream_with(
+        lambda timeout: _open_upstream(payload, key, True, timeout=timeout),
+        q, state, user_id)
+
+
+def _open_anthropic_stream(payload, key, headers, q, state, user_id):
+    """Фоновое открытие Anthropic-совместимого upstream."""
+    _open_stream_with(
+        lambda timeout: _open_anthropic_upstream(payload, key, True, headers,
+                                                 timeout=timeout),
+        q, state, user_id)
 
 
 def _log_stream(message):
@@ -603,6 +969,50 @@ def _finalize_stream(db_path, user_id, model, body, usage, parts, error):
         tokens_in = tokens_out = 0
     else:
         tokens_in = ai.estimate_messages_tokens(body.get("messages"))
+        tokens_out = ai.estimate_tokens("".join(parts))
+        estimated = True
+    tokens_in, tokens_out = max(0, ai.as_int(tokens_in)), max(0, ai.as_int(tokens_out))
+    note = "usage_estimated" if estimated else ""
+    if error:
+        note = (note + ";" if note else "") + error
+    charged = 0
+    con = db.connect(db_path)
+    try:
+        charged = ai.bill(con, user_id, model, tokens_in, tokens_out,
+                          ok=0 if error else 1, error=note)
+        con.commit()
+    except Exception:                   # noqa: BLE001 — учёт не должен рвать поток
+        try:
+            con.rollback()
+        except Exception:               # noqa: BLE001
+            pass
+    finally:
+        con.close()
+    return tokens_in, tokens_out, charged, estimated
+
+
+def _finalize_anthropic_stream(db_path, user_id, model, body, usage, parts, error):
+    """Списание и журнал после Anthropic-стрима (своё соединение SQLite).
+
+    ``usage`` — слитые поля message_start + message_delta. Вход включает
+    cache-поля; если usage не пришёл вовсе, оцениваем по тексту. Возвращает
+    ``(in, out, charged, estimated)`` для строки лога.
+    """
+    estimated = False
+    if isinstance(usage, dict) and usage:
+        tokens_in = _anthropic_input_tokens(usage)
+        tokens_out = usage.get("output_tokens")
+        if tokens_in is None:
+            tokens_in = _estimate_anthropic_input(body)
+            estimated = True
+        if tokens_out is None:
+            tokens_out = ai.estimate_tokens("".join(parts))
+            estimated = True
+    elif error:
+        # поток оборвался до usage — списывать нечего, но попытку журналируем
+        tokens_in = tokens_out = 0
+    else:
+        tokens_in = _estimate_anthropic_input(body)
         tokens_out = ai.estimate_tokens("".join(parts))
         estimated = True
     tokens_in, tokens_out = max(0, ai.as_int(tokens_in)), max(0, ai.as_int(tokens_out))
@@ -763,6 +1173,138 @@ def _stream(q, state, body, model, user_id, db_path):
         _log_stream(line)
 
 
+def _anthropic_stream(q, state, body, model, user_id, db_path):
+    """Генератор SSE Anthropic: события upstream как есть + keepalive.
+
+    Открытие upstream идёт в фоне (``_open_anthropic_stream``), поэтому 200 и
+    заголовки отдаются сразу; пока DeepSeek молчит, каждые ``PING_INTERVAL``
+    секунд уходит ``: ping``. Строки upstream (``event:``/``data:``/пустая)
+    пересылаются байт в байт: DSH сам разбирает SSE и сверяет ``event`` с
+    ``type`` внутри data. ``[DONE]`` в Anthropic не используется и не
+    добавляется.
+
+    Usage собираем из ``message_start`` (вход) и ``message_delta`` (выход,
+    накопительно). При ошибке открытия/чтения клиент получает
+    ``event: error`` с телом Anthropic и поток закрывается.
+    """
+    usage = {}
+    parts = []
+    error = ""
+    exc_type = ""
+    done = False
+    open_failed = False
+    resp = None
+    started = time.monotonic()
+    open_deadline = started + OPEN_TIMEOUT
+    _log_stream(f"messages stream start user={user_id} model={_log_value(model)}")
+    try:
+        while True:
+            try:
+                item = q.get(timeout=PING_INTERVAL)
+            except queue.Empty:
+                if resp is None and time.monotonic() >= open_deadline:
+                    # DeepSeek не отдал заголовки за OPEN_TIMEOUT: сообщаем
+                    # ошибку прямо в потоке, статус к этому моменту уже 200.
+                    state.abandon()
+                    open_failed = True
+                    error = "upstream_error"
+                    exc_type = "open_timeout"
+                    _log_stream(f"upstream open timeout user={user_id} "
+                                f"after {OPEN_TIMEOUT:g}s")
+                    _log_failed_db(db_path, user_id, model)
+                    yield _anthropic_sse_error(_upstream_error(anthropic=True).message)
+                    break
+                yield PING
+                continue
+            if isinstance(item, tuple) and item:
+                if item[0] == "resp":
+                    resp = item[1]
+                    threading.Thread(target=_read_stream, args=(resp, q, user_id),
+                                     name="ai-proxy-reader", daemon=True).start()
+                    continue
+                # ("error", status, detail) — открыть upstream не удалось
+                open_failed = True
+                error = "upstream_error"
+                exc_type = "upstream_error"
+                status, detail = item[1], item[2]
+                _log_failed_db(db_path, user_id, model)
+                yield _anthropic_sse_error(
+                    _upstream_error(status, detail, anthropic=True).message)
+                break
+            if isinstance(item, _StreamEnd):
+                error = error or item.error
+                exc_type = exc_type or item.exc
+                break
+            stripped = item.strip()
+            if stripped.startswith(b"data:"):
+                data = _sse_json(stripped[5:])
+                if isinstance(data, dict):
+                    kind = data.get("type")
+                    if kind == "message_start":
+                        message = data.get("message")
+                        if isinstance(message, dict):
+                            _merge_anthropic_usage(usage, message.get("usage"))
+                    elif kind == "message_delta":
+                        _merge_anthropic_usage(usage, data.get("usage"))
+                    elif kind == "content_block_delta":
+                        delta = data.get("delta")
+                        if isinstance(delta, dict):
+                            for key in ("text", "thinking"):
+                                value = delta.get(key)
+                                if isinstance(value, str):
+                                    parts.append(value)
+                    elif kind == "error":
+                        # Встроенная ошибка DeepSeek: уже отдаём её как есть,
+                        # свою вторую не добавляем.
+                        error = error or "upstream_error"
+                        exc_type = exc_type or "upstream_error"
+                    elif kind == "message_stop":
+                        done = True
+            yield item
+            # После терминального события обязательно отдаём пустую строку,
+            # закрывающую SSE-кадр, и только потом завершаем поток.
+            if (done or error) and not stripped:
+                break
+    except GeneratorExit:
+        error = error or "client_disconnected"
+        raise
+    except Exception as e:              # noqa: BLE001 — сеть после начала стрима
+        error = error or "upstream_error"
+        exc_type = exc_type or type(e).__name__
+    finally:
+        if resp is None:
+            state.abandon()
+            while True:
+                try:
+                    late = q.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(late, tuple) and late and late[0] == "resp":
+                    _close_quietly(late[1])
+        else:
+            _close_quietly(resp)
+        if open_failed:
+            tokens_in = tokens_out = charged = 0
+            estimated = False
+        else:
+            tokens_in, tokens_out, charged, estimated = _finalize_anthropic_stream(
+                db_path, user_id, model, body, usage, parts, error)
+        if error == "client_disconnected":
+            status = "client_disconnected"
+        elif error:
+            status = "error"
+        elif estimated:
+            status = "estimated"
+        else:
+            status = "ok"
+        line = (f"stream done user={user_id} in={tokens_in} out={tokens_out} "
+                f"charged={charged} status={status} "
+                f"dur={time.monotonic() - started:.1f}")
+        if exc_type:
+            line += f" error={exc_type}"
+        _log_stream(line)
+
+
 # ------------------------------------------------------------------ роуты
 def chat_completions(app, req, con):
     """POST /v1/chat/completions — прокси к DeepSeek с учётом токенов."""
@@ -856,6 +1398,106 @@ def chat_completions(app, req, con):
     ai.bill(con, user["id"], model, tokens_in, tokens_out,
             ok=1, error="usage_estimated" if estimated else "")
     con.commit()
+    return 200, raw, {"Content-Type": "application/json"}
+
+
+def messages(app, req, con):
+    """POST /v1/messages — Anthropic Messages API для DSH.
+
+    DSH формирует URL как ``{base}/v1/messages`` и шлёт токен в ``x-api-key``.
+    Тело пересылается в Anthropic-совместимый endpoint DeepSeek без пересборки
+    (только ``model``/``max_tokens``/``thinking`` по настройкам). Не-стрим
+    возвращает JSON как есть; стрим — SSE-события как есть с keepalive.
+
+    Query не разбираем: ``?beta=true`` DSH (и другие клиенты) могут добавлять,
+    но на маршрут и тело он не влияет.
+    """
+    user = _authorize(app, req, con, anthropic=True)
+    _set_log_path(app.db_path)
+    settings = ai.settings(con)
+    key = _check_enabled(settings, anthropic=True)
+    body, raw_bytes = _read_anthropic_body(req)
+    agent = _is_agent_request(body)
+    _validate_anthropic_messages(body, agent)
+    _apply_anthropic_limits(body, settings, agent)
+    _apply_anthropic_thinking(body, settings, agent)
+    stream = bool(body.get("stream"))
+
+    if ai.rate_limited(con, user["id"], limit=RATE_LIMIT, window=RATE_WINDOW):
+        raise AnthropicError(429, "rate_limit_error",
+                             "Слишком много запросов. Подождите минуту.",
+                             retry_after=RATE_WINDOW)
+    min_charge = ai.as_int(settings["ai_min_charge"], 500)
+    balance = ai.wallet_get(con, user["id"])
+    if balance < min_charge:
+        raise AnthropicError(402, "invalid_request_error",
+                             "Закончились токены. Пополните баланс, чтобы продолжить.",
+                             balance=balance, min_charge=min_charge)
+
+    model = str(body.get("model") or settings["ai_model"])
+    tools = len(body.get("tools") or [])
+    _log_stream(f"messages request user={user['id']} model={_log_value(model)} "
+                f"stream={int(stream)} bytes={raw_bytes} tools={tools}")
+    headers = _anthropic_request_headers(req)
+
+    if stream:
+        # Как и у chat/completions: ответ не ждёт DeepSeek, upstream открывается
+        # в фоне, а клиент сразу получает 200, заголовки SSE и пинги.
+        q = queue.Queue()
+        state = _OpenState()
+        threading.Thread(target=_open_anthropic_stream,
+                         args=(body, key, headers, q, state, user["id"]),
+                         name="ai-proxy-opener", daemon=True).start()
+        return 200, StreamResponse(
+            _anthropic_stream(q, state, body, model, user["id"], app.db_path)), {}
+
+    resp = None
+    last_detail = ""
+    # Один быстрый повтор на транзиентные 5xx/сетевые ошибки DeepSeek.
+    for attempt in (1, 2):
+        try:
+            resp = _open_anthropic_upstream(body, key, False, headers)
+            break
+        except urllib.error.HTTPError as e:
+            last_detail = (ai.error_text(e) or "").strip().replace("\n", " ")
+            _log_stream(f"upstream http error user={user['id']} "
+                        f"status={e.code} attempt={attempt} body={last_detail[:200]!r}")
+            if e.code < 500 or attempt == 2:
+                _log_failed(con, user["id"], model)
+                raise _upstream_error(e.code, last_detail, anthropic=True)
+        except (urllib.error.URLError, http.client.HTTPException,
+                socket.timeout, TimeoutError, OSError) as e:
+            last_detail = type(e).__name__
+            _log_stream(f"upstream network error user={user['id']} "
+                        f"attempt={attempt} error={last_detail}")
+            if attempt == 2:
+                _log_failed(con, user["id"], model)
+                raise _upstream_error(anthropic=True)
+
+    # ---- не-стриминг: JSON DeepSeek отдаём клиенту как есть ----
+    try:
+        raw = resp.read()
+    except (urllib.error.URLError, http.client.HTTPException,
+            socket.timeout, TimeoutError, OSError):
+        _log_failed(con, user["id"], model)
+        raise _upstream_error(anthropic=True)
+    finally:
+        try:
+            resp.close()
+        except Exception:               # noqa: BLE001
+            pass
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        _log_failed(con, user["id"], model)
+        raise AnthropicError(502, "api_error",
+                             "DeepSeek вернул неожиданный ответ. Попробуйте позже.")
+    tokens_in, tokens_out, estimated = _anthropic_usage_from_payload(data, body)
+    charged = ai.bill(con, user["id"], model, tokens_in, tokens_out,
+                      ok=1, error="usage_estimated" if estimated else "")
+    con.commit()
+    _log_stream(f"messages done user={user['id']} in={tokens_in} out={tokens_out} "
+                f"charged={charged} status={'estimated' if estimated else 'ok'}")
     return 200, raw, {"Content-Type": "application/json"}
 
 

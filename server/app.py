@@ -29,7 +29,7 @@ API = "/api/v1"
 
 # Метка сборки сервера: видна в /api/v1/status как "server_build".
 # Нужна, чтобы снаружи отличать развёрнутый код от старого без гаданий.
-SERVER_BUILD = "2026-12-03-stream-open"
+SERVER_BUILD = "2026-12-03-messages"
 TOKEN_TTL = 7 * 24 * 3600                 # «льготный» срок работы без сети
 MAX_BODY = 12 * 1024 * 1024
 LOCK_WINDOW = 15 * 60
@@ -610,6 +610,13 @@ class App:
         @self.route("POST", "/v1/chat/completions")
         def openai_chat(req, con):
             return openai_proxy.chat_completions(self, req, con)
+
+        # DSH (dsh-llm-deepseek) общается с DeepSeek по Anthropic Messages API:
+        # POST {base}/v1/messages, токен в x-api-key. Query (?beta=true) не
+        # влияет на маршрут — путь тот же.
+        @self.route("POST", "/v1/messages")
+        def anthropic_messages(req, con):
+            return openai_proxy.messages(self, req, con)
 
         @self.route("GET", "/v1/models")
         def openai_models(req, con):
@@ -1286,4 +1293,5 @@ def create_app(data_dir=None):
     data_dir = data_dir or os.environ.get("PE_DATA_DIR") or os.path.join(
         os.path.expanduser("~"), "photoenjoyer_data")
     return App(data_dir)
+
 
