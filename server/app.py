@@ -26,6 +26,10 @@ from urllib.parse import parse_qs, unquote
 from . import ai, db, openai_proxy, security
 
 API = "/api/v1"
+
+# Метка сборки сервера: видна в /api/v1/status как "server_build".
+# Нужна, чтобы снаружи отличать развёрнутый код от старого без гаданий.
+SERVER_BUILD = "2026-12-03-proxy-keepalive"
 TOKEN_TTL = 7 * 24 * 3600                 # «льготный» срок работы без сети
 MAX_BODY = 12 * 1024 * 1024
 LOCK_WINDOW = 15 * 60
@@ -365,6 +369,7 @@ class App:
         def status(req, con):
             s = db.get_settings(con)
             return {"server_time": db.now(), "maintenance": s["maintenance"] == "1",
+                    "server_build": SERVER_BUILD,
                     "maintenance_text": s["maintenance_text"], "min_version": s["min_version"],
                     "latest_version": s["latest_version"], "download_url": s["download_url"],
                     "support_contact": s["support_contact"], "motd": s["motd"]}
