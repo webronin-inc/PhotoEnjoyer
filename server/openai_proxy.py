@@ -30,6 +30,8 @@ import urllib.request
 from . import ai, db
 
 UPSTREAM_URL = ai.DEEPSEEK_URL
+# Файл журнала диагностики: выставляется в chat_completions (рядом с базой).
+_LOG_PATH = None
 # Агентский шаг бывает долгим (рассуждения + инструменты) — таймаут с запасом.
 TIMEOUT = 300
 RATE_LIMIT = ai.AGENT_RATE_LIMIT       # 30 запросов в минуту на пользователя
@@ -351,8 +353,37 @@ def _read_stream(resp, q):
 
 
 def _log_stream(message):
-    """Одна строка диагностики в stderr: на PythonAnywhere это Error log."""
-    print("[ai-proxy] " + message, file=sys.stderr, flush=True)
+    """Одна строка диагностики: stderr (Error log) и файл рядом с базой.
+
+    На PythonAnywhere stderr виден только в Error log, а он иногда не
+    обновляется; файл ``proxy.log`` можно открыть на вкладке Files и
+    прислать как есть.
+    """
+    text = "[ai-proxy] " + message
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except Exception:                   # noqa: BLE001 — лог не должен ронять запрос
+        pass
+    path = _LOG_PATH
+    if not path:
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as handle:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            handle.write(f"{stamp} {text}\n")
+    except Exception:                   # noqa: BLE001
+        pass
+
+
+def _set_log_path(db_path):
+    """Запоминаем файл журнала рядом с базой (PE_DATA_DIR/proxy.log)."""
+    global _LOG_PATH
+    try:
+        _LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(db_path)), "proxy.log")
+    except Exception:                   # noqa: BLE001
+        _LOG_PATH = None
 
 
 def _log_value(value, limit=60):
@@ -524,6 +555,7 @@ def _stream(resp, body, model, user_id, db_path):
 def chat_completions(app, req, con):
     """POST /v1/chat/completions — прокси к DeepSeek с учётом токенов."""
     user = _authorize(app, req, con)
+    _set_log_path(app.db_path)
     settings = ai.settings(con)
     key = _check_enabled(settings)
     body = _read_body(req)
@@ -548,9 +580,9 @@ def chat_completions(app, req, con):
     model = str(body.get("model") or settings["ai_model"])
     raw_bytes = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
     tools = len(body.get("tools") or [])
-    print(f"[ai-proxy] request user={user['id']} model={model} "
-          f"stream={int(bool(body.get('stream')))} agent={int(agent)} "
-          f"bytes={raw_bytes} tools={tools}", file=sys.stderr, flush=True)
+    _log_stream(f"request user={user['id']} model={model} "
+                f"stream={int(bool(body.get('stream')))} agent={int(agent)} "
+                f"bytes={raw_bytes} tools={tools}")
 
     resp = None
     last_status = None
@@ -563,17 +595,16 @@ def chat_completions(app, req, con):
         except urllib.error.HTTPError as e:
             last_status = e.code
             last_detail = (ai.error_text(e) or "").strip().replace("\n", " ")
-            print(f"[ai-proxy] upstream http error user={user['id']} "
-                  f"status={e.code} attempt={attempt} body={last_detail[:200]!r}",
-                  file=sys.stderr, flush=True)
+            _log_stream(f"upstream http error user={user['id']} "
+                        f"status={e.code} attempt={attempt} body={last_detail[:200]!r}")
             if e.code < 500 or attempt == 2:
                 _log_failed(con, user["id"], model)
                 raise _upstream_error(e.code, last_detail)
         except (urllib.error.URLError, http.client.HTTPException,
                 socket.timeout, TimeoutError, OSError) as e:
             last_detail = type(e).__name__
-            print(f"[ai-proxy] upstream network error user={user['id']} "
-                  f"attempt={attempt} error={last_detail}", file=sys.stderr, flush=True)
+            _log_stream(f"upstream network error user={user['id']} "
+                        f"attempt={attempt} error={last_detail}")
             if attempt == 2:
                 _log_failed(con, user["id"], model)
                 raise _upstream_error()
