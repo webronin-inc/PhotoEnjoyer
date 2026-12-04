@@ -2612,36 +2612,74 @@ def _agent_selftest() -> bool:
     return True
 
 
-def _install_tk_error_handler(root):
-    """Ошибки Tk-колбэков — в журнал, а не модальным окном «Application Error».
-
-    Tkinter по умолчанию показывает диалог с трейсбеком; пользователю он
-    ничего не объясняет и блокирует окно. Пишем в
-    ``%APPDATA%\\PhotoEnjoyer\\ui_errors.log`` и печатаем в stderr.
-    """
+def _write_ui_error(text):
+    """Дописать текст ошибки в ui_errors.log (и в stderr, если есть консоль)."""
     import datetime
     import os
     import pathlib
+
+    try:
+        base = pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home())
+        path = base / "PhotoEnjoyer" / "ui_errors.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > 1_000_000:
+            path.replace(path.with_suffix(".log.1"))
+        with open(path, "a", encoding="utf-8") as handle:
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            handle.write(f"\n=== {stamp} ===\n{text}\n")
+    except Exception:
+        pass
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def _tk_callback_error(_self, exc, val, tb):
+    """Ошибка Tk-колбэка: в журнал, без модального «Application Error».
+
+    Ставится на классы Tk и Toplevel, иначе ошибки в дочерних окнах
+    (AI, админка, настройки) уходят в диалог Tcl с пустым сообщением.
+    """
+    import traceback
+    _write_ui_error("".join(traceback.format_exception(exc, val, tb)))
+
+
+def _install_global_error_handlers(root):
+    """Перехват ошибок Tk (все окна), потоков и необработанных исключений."""
+    import threading
     import traceback
 
-    def handler(exc, val, tb):
-        text = "".join(traceback.format_exception(exc, val, tb))
-        try:
-            base = pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home())
-            path = base / "PhotoEnjoyer" / "ui_errors.log"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as handle:
-                stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                handle.write(f"\n=== {stamp} ===\n{text}\n")
-        except Exception:
-            pass
-        try:
-            print(text)
-        except Exception:
-            pass
+    # Tk: и корень, и классы — Toplevel имеет собственный атрибут и не
+    # наследует обработчик корня, из-за чего диалог Tcl всё равно всплывал.
+    # Для экземпляра нужен именно трёхаргументный вызываемый объект:
+    # присвоенная функция не связывается с self и получила бы 4 аргумента.
+    root.report_callback_exception = (
+        lambda exc, val, tb: _tk_callback_error(root, exc, val, tb))
+    try:
+        tk.Tk.report_callback_exception = _tk_callback_error
+    except Exception:
+        pass
+    try:
+        tk.Toplevel.report_callback_exception = _tk_callback_error
+    except Exception:
+        pass
 
-    root.report_callback_exception = handler
+    # Потоки: исключение в рабочем потоке не должно молча убивать поток.
+    def thread_hook(args):
+        _write_ui_error("".join(traceback.format_exception(
+            args.exc_type, args.exc_value, args.exc_traceback)))
 
+    try:
+        threading.excepthook = thread_hook
+    except Exception:
+        pass
+
+    # Главный поток: последний шанс записать причину перед закрытием.
+    def excepthook(exc_type, exc, tb):
+        _write_ui_error("".join(traceback.format_exception(exc_type, exc, tb)))
+
+    sys.excepthook = excepthook
 
 def run():
     if "--agent-selftest" in sys.argv:
@@ -2658,7 +2696,7 @@ def run():
         root = tk.Tk()
         print("ℹ tkinterdnd2 не установлен — drag & drop будет отключён.")
 
-    _install_tk_error_handler(root)
+    _install_global_error_handlers(root)
 
     # тёмная полоса заголовка для всех экранов, включая окно входа
     schedule_dark_titlebar(root)
