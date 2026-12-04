@@ -1,10 +1,10 @@
 {
-  "version": "1.2.0.1",
+  "version": "1.2.0.2",
   "release_date": "2026-12-04",
   "homepage": "https://github.com/webronin-inc/PhotoEnjoyer",
-  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.2.0.1/EcoBuroSystem-Setup-1.2.0.1.exe",
-  "sha256": "d0d595a799d4a345cf7d0928e89706b7550f9f74763d2e3a21e124f225f53697",
-  "notes": "- Исправлено модальное окно «Application Error» при прокрутке ленты AI: фоновая прокрутка больше не падает, если Canvas уже уничтожен или окно закрывается.\n- Ошибки Tk-колбэков больше не показываются модальным диалогом: они пишутся в `%APPDATA%\\PhotoEnjoyer\\ui_errors.log` и в stderr, а приложение продолжает работать.",
+  "download_url": "https://github.com/webronin-inc/PhotoEnjoyer/releases/download/v1.2.0.2/EcoBuroSystem-Setup-1.2.0.2.exe",
+  "sha256": "be8c6c0c868199daf56151daf990f1b7897cf8ef5ea271583a66a0a19084fd37",
+  "notes": "- Полностью убраны модальные окна «Application Error»: ошибки Tk-колбэков перехватываются в **любом** окне (включая AI, админку, настройки), пишутся в `%APPDATA%\\PhotoEnjoyer\\ui_errors.log` и не блокируют работу.\n- Перехватываются также ошибки рабочих потоков и необработанные исключения — с записью в тот же журнал (размер ограничен, секреты не пишутся).\n- Защищена фоновая прокрутка ленты AI: если Canvas уже пересоздан или окно закрывается, прокрутка просто пропускается.\n- В план 1.3/1.4 добавлен раздел 11: политика ошибок, кнопка «Диагностика», безопасный режим и тесты на все источники сбоев.",
   "plugins": [],
-  "signature": "qhihgPAGKSoBMmjfuxGYHCArpPmKNgMsWmgGIQOlLmpZ/9TA5E26kvpbZs39RV8b/we3cTaCDZWE9NDMEIPVDA=="
+  "signature": "08cbY3Fv1OHgxAK4cBj5H0RGusbkup6yG/bLtTTF06ALuEi/vK9tdFPCuzb0LVGsi8JnLm6fVziZ5vKYXfQzBA=="
 }
