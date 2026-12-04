@@ -2612,6 +2612,37 @@ def _agent_selftest() -> bool:
     return True
 
 
+def _install_tk_error_handler(root):
+    """Ошибки Tk-колбэков — в журнал, а не модальным окном «Application Error».
+
+    Tkinter по умолчанию показывает диалог с трейсбеком; пользователю он
+    ничего не объясняет и блокирует окно. Пишем в
+    ``%APPDATA%\\PhotoEnjoyer\\ui_errors.log`` и печатаем в stderr.
+    """
+    import datetime
+    import os
+    import pathlib
+    import traceback
+
+    def handler(exc, val, tb):
+        text = "".join(traceback.format_exception(exc, val, tb))
+        try:
+            base = pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home())
+            path = base / "PhotoEnjoyer" / "ui_errors.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                handle.write(f"\n=== {stamp} ===\n{text}\n")
+        except Exception:
+            pass
+        try:
+            print(text)
+        except Exception:
+            pass
+
+    root.report_callback_exception = handler
+
+
 def run():
     if "--agent-selftest" in sys.argv:
         _agent_selftest()
@@ -2626,6 +2657,8 @@ def run():
     except ImportError:
         root = tk.Tk()
         print("ℹ tkinterdnd2 не установлен — drag & drop будет отключён.")
+
+    _install_tk_error_handler(root)
 
     # тёмная полоса заголовка для всех экранов, включая окно входа
     schedule_dark_titlebar(root)

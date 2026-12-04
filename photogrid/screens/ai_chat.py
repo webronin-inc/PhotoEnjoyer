@@ -4527,27 +4527,40 @@ class AiChatPanel(tk.Frame):
         срабатывает только если пользователь и так внизу (``yview()[1] >
         0.95``). Если же он крутил колесо/клавиши или тащил скроллбар,
         новые сообщения его не дёргают до возвращения в самый низ.
+
+        Метод вызывается и через ``after`` — после закрытия окна или
+        пересборки ленты Canvas может быть уже уничтожен, поэтому любые
+        ошибки Tk здесь глушим: прокрутка не должна ронять окно.
         """
-        if self._closed:
-            return
         try:
-            view = self.feed_canvas.yview()
-            last = float(view[1])
-        except (tk.TclError, TypeError, ValueError, IndexError):
-            last = 1.0
-        if force:
-            self._feed_user_scrolled = False
-        elif self._feed_user_scrolled:
-            if last < FEED_BOTTOM_EPS:
+            if self._closed:
                 return
-            self._feed_user_scrolled = False
-        elif last <= 0.95:
+            canvas = self.feed_canvas
+            try:
+                if not canvas.winfo_exists():
+                    return
+            except Exception:           # noqa: BLE001 — виджет уже уничтожен
+                return
+            try:
+                view = canvas.yview()
+                last = float(view[1])
+            except (tk.TclError, TypeError, ValueError, IndexError):
+                last = 1.0
+            if force:
+                self._feed_user_scrolled = False
+            elif self._feed_user_scrolled:
+                if last < FEED_BOTTOM_EPS:
+                    return
+                self._feed_user_scrolled = False
+            elif last <= 0.95:
+                return
+            try:
+                canvas.update_idletasks()
+                canvas.yview_moveto(1.0)
+            except tk.TclError:
+                pass
+        except Exception:               # noqa: BLE001 — фоновая прокрутка не критична
             return
-        try:
-            self.feed_canvas.update_idletasks()
-            self.feed_canvas.yview_moveto(1.0)
-        except tk.TclError:
-            pass
 
     def _focus_feed(self, _event=None):
         """Клик по ленте отдаёт фокус Canvas — для PageUp/PageDown."""
