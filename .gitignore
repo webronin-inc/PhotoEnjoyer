@@ -22,3 +22,4 @@ photoenjoyer_data/
 server/data/
 .tmp/
 ecoburo-selftest-*/
+pip-*/
