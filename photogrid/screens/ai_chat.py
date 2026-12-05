@@ -52,8 +52,9 @@ from urllib.parse import urlparse
 from .. import branding, icons
 from ..account import ai_store
 from ..account.ai import (
-    HISTORY_LIMIT, MAX_CHARS, MESSAGES, AiClient, AiError, format_balance,
-    format_number, format_rub, tokens_for_rub, trim_history,
+    FALLBACK_BANNER, FALLBACK_NOTE, HISTORY_LIMIT, MAX_CHARS, MESSAGES,
+    AiClient, AiError, diagnose_network, format_balance, format_number,
+    format_rub, tokens_for_rub, trim_history,
 )
 from ..theme import system_font_family
 from ..version import __version__ as APP_VERSION
@@ -117,6 +118,14 @@ AGENT_SLOW_HINT = "(модель размышляет — это может за
 # Статус, пока движок после падения рантайма поднимает новый процесс.
 AGENT_RETRY_TEXT = "Перезапускаю движок…"
 AGENT_RETRY_LINE = "Рантайм перезапущен, повторяю запрос…"
+# Fallback без потока: движок повторяет ход коротким ответом.
+AGENT_FALLBACK_TEXT = "Повторяю без потока…"
+AGENT_FALLBACK_LINE = FALLBACK_BANNER
+# «Глубокое мышление»: подписи тумблера и предупреждение о цене.
+THINKING_LOCKED = "Отключено администратором"
+THINKING_WARNING = "дороже в 2–3 раза, медленнее"
+THINKING_IDLE = "выключено — быстрее и дешевле"
+MODEL_PRICE_SUFFIX = "₽ за 1 млн"
 AGENT_HOME_FOLDER = "dsh"
 DEFAULT_WORKSPACE = ("Documents", "Eco Buro System")
 
@@ -130,6 +139,8 @@ ENGINE_MESSAGES = {
                 "запрос."),
     "silence_timeout": ("Сервер долго не присылал событий — ход остановлен, "
                         "чтобы не держать окно. Попробуйте ещё раз."),
+    "stream_broken": ("Соединение обрывается даже при коротком ответе. "
+                      "Включите VPN и повторите запрос."),
     "network": MESSAGES["network"],
     "server": "Движок не смог обработать запрос. Попробуйте ещё раз.",
 }
@@ -560,6 +571,8 @@ def _engine_error_info(exc):
         return "unavailable", message or ENGINE_MESSAGES["server"]
     if code == "bad_request":
         return "bad_messages", message or MESSAGES["bad_messages"]
+    if code == "stream_broken":
+        return "stream_broken", message or ENGINE_MESSAGES["stream_broken"]
     if code in ("upstream_error", "runtime_error", "runtime_stopped"):
         return "engine", message or ENGINE_MESSAGES["server"]
 
@@ -1407,6 +1420,24 @@ class AiChatPanel(tk.Frame):
         # Рантайм DSH считается живым, пока движок не пожаловался.
         self._runtime_state = "OK"
 
+        # ---- «Глубокое мышление» и выбор модели (пункт 8 плана)
+        # _thinking_pref — выбор пользователя (сохраняется), _thinking —
+        # фактическое состояние с учётом запрета администратора.
+        self._thinking_pref = None
+        self._thinking = False
+        self._thinking_allowed = False
+        self._thinking_locked_logged = False
+        self._models = []
+        self._selected_model = ""
+        self._model_buttons = []
+        self._insp_model_single = None
+
+        # ---- диагностика сети и fallback без потока (пункт 2 плана)
+        self._diag_report = None
+        self._diag_busy = False
+        self._last_chat_messages = None
+        self._agent_retry_fallback = False
+
         # ---- режим «Агент»: движок, очередь событий, подтверждения
         self._mode = MODE_CHAT
         self._agent_q = queue.Queue()
@@ -1453,6 +1484,12 @@ class AiChatPanel(tk.Frame):
 
         # ---- режим по умолчанию и хранилище
         stored = self._read_mode_state()
+        # Выбор мышления/модели переживает перезапуск окна. None у мышления —
+        # «пользователь ещё не выбирал», тогда берём серверный default.
+        saved_thinking = stored.get("thinking")
+        self._thinking_pref = (bool(saved_thinking)
+                               if isinstance(saved_thinking, bool) else None)
+        self._selected_model = str(stored.get("model") or "").strip()
         stored_mode = str(stored.get("mode") or MODE_CHAT)
         requested_mode = (mode if mode in MODES
                           else (stored_mode if stored_mode in MODES else MODE_CHAT))
@@ -1582,6 +1619,7 @@ class AiChatPanel(tk.Frame):
         self.center = center
 
         self._build_banner(center)
+        self._build_fallback_banner(center)
         self._build_feed(center)
 
         # «Печатает…»: тонкая строка между лентой и композером.
@@ -1728,6 +1766,103 @@ class AiChatPanel(tk.Frame):
                                padx=(self._px(8), self._px(12)),
                                pady=self._px(8))
         self.banner.grid_remove()
+
+    def _build_fallback_banner(self, center):
+        """Баннер обрыва: «Соединение прервано…» с кнопкой «Повторить».
+
+        Показывается, когда клиент/движок автоматически повторяет запрос без
+        потока. При успехе скрывается, при повторной неудаче остаётся с
+        кнопкой ручного повтора.
+        """
+        p = self.p
+        self.fallback_banner = tk.Frame(
+            center, bg=ai_hud.mix(p["panel"], p["amber"], 0.16),
+            highlightthickness=1, highlightbackground=p["amber"])
+        self.fallback_banner.grid(row=0, column=0, sticky="ew",
+                                  padx=self._px(16), pady=(self._px(10), 0))
+        self.fallback_banner.grid_columnconfigure(0, weight=1)
+        self.fallback_title = tk.Label(
+            self.fallback_banner, text="СОЕДИНЕНИЕ ПРЕРВАНО",
+            bg=self.fallback_banner["bg"], fg=p["amber"],
+            font=self._head(10), anchor="w")
+        self.fallback_title.grid(row=0, column=0, sticky="w",
+                                 padx=(self._px(12), self._px(8)),
+                                 pady=(self._px(7), 0))
+        self.fallback_text = tk.Label(
+            self.fallback_banner, text=FALLBACK_BANNER,
+            bg=self.fallback_banner["bg"], fg=p["text"],
+            font=self._mono(8), anchor="w", justify="left",
+            wraplength=self._px(440))
+        self.fallback_text.grid(row=1, column=0, sticky="w",
+                                padx=(self._px(12), self._px(8)),
+                                pady=(0, self._px(7)))
+        self.btn_fallback_retry = ai_hud.HudButton(
+            self.fallback_banner, self._scale, "ПОВТОРИТЬ",
+            self._retry_after_fallback, variant="primary",
+            height=self._px(28), padx=12, font=self._mono(8, True),
+            bg=self.fallback_banner["bg"])
+        self.btn_fallback_retry.grid(row=0, column=1, rowspan=2,
+                                     padx=(self._px(8), self._px(12)),
+                                     pady=self._px(8))
+        self.fallback_banner.grid_remove()
+
+    def _show_fallback_banner(self, text=None):
+        """Показать баннер обрыва (не поверх блокирующего баннера)."""
+        if self._closed or self.blocked:
+            return
+        try:
+            if text:
+                self.fallback_text.configure(text=str(text))
+            self.fallback_banner.grid()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _hide_fallback_banner(self):
+        try:
+            self.fallback_banner.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _retry_after_fallback(self):
+        """Кнопка «Повторить» на баннере: повторить последний запрос."""
+        self._hide_fallback_banner()
+        if self._mode == MODE_AGENT:
+            self.retry_agent()
+        else:
+            self._retry_last_chat()
+
+    def _retry_last_chat(self):
+        """Повторить последний серверный вопрос после обрыва."""
+        if self._closed or self.busy or self.blocked:
+            return False
+        messages = list(self._last_chat_messages or [])
+        if not messages:
+            self._flash_notice("Нет вопроса для повтора.")
+            return False
+        self._hide_fallback_banner()
+        self._awaiting_user = True
+        self._begin_turn()
+        self._set_busy(True)
+        client = self.client
+        self._submit(
+            lambda: client.chat(messages,
+                                on_fallback=self._on_chat_fallback), "chat")
+        return True
+
+    def _on_chat_fallback(self, text=None):
+        """Колбэк клиента (из рабочего потока): показать «Повторяю без потока…»."""
+        try:
+            self._q.put(("chat_fallback", text or FALLBACK_NOTE))
+        except Exception:           # noqa: BLE001 - колбэк не должен падать
+            pass
+
+    def _on_chat_fallback_ui(self, text=None):
+        """Главный поток: строка в ленте и баннер обрыва во время повтора."""
+        if self._closed:
+            return
+        message = str(text or FALLBACK_BANNER)
+        self._add_bubble("assistant", FALLBACK_NOTE, kind="system")
+        self._show_fallback_banner(message)
 
     def _build_feed(self, center):
         """Лента: Canvas с фоном-сеткой, прокруткой и пузырями сообщений."""
@@ -2260,6 +2395,44 @@ class AiChatPanel(tk.Frame):
             fg=p["cyan"], bg=p["panel"])
         self.btn_inspector_folder.pack(fill=tk.X, pady=(self._px(4), 0))
 
+        # ---- МОДЕЛЬ
+        # Список из state["models"]: одна модель — неизменяемая строка с ценой,
+        # несколько — кликабельные строки. Выбор хранится в конфиге (ai_model)
+        # и передаётся в AgentEngine(model=...).
+        section = ai_hud.Section(body, self._scale, "МОДЕЛЬ", color=p["cyan"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.insp_models_frame = tk.Frame(section.body, bg=p["panel"])
+        self.insp_models_frame.pack(fill=tk.X)
+        self._render_models()
+
+        # ---- ГЛУБОКОЕ МЫШЛЕНИЕ
+        section = ai_hud.Section(body, self._scale, "МЫШЛЕНИЕ",
+                                 color=p["magenta"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        think_head = tk.Frame(section.body, bg=p["panel"])
+        think_head.pack(fill=tk.X)
+        tk.Label(think_head, text="ГЛУБОКОЕ МЫШЛЕНИЕ", bg=p["panel"],
+                 fg=p["text"], font=self._mono(7, True), anchor="w").pack(
+                     side=tk.LEFT)
+        switch = tk.Frame(think_head, bg=p["panel"])
+        switch.pack(side=tk.RIGHT)
+        self.btn_thinking_off = ai_hud.HudButton(
+            switch, self._scale, "ВЫКЛ", lambda: self.set_thinking(False),
+            variant="ghost", height=self._px(20), padx=5,
+            font=self._mono(7, True), fg=p["muted"], bg=p["panel"])
+        self.btn_thinking_off.pack(side=tk.LEFT)
+        self.btn_thinking_on = ai_hud.HudButton(
+            switch, self._scale, "ВКЛ", lambda: self.set_thinking(True),
+            variant="ghost", height=self._px(20), padx=5,
+            font=self._mono(7, True), fg=p["muted"], bg=p["panel"])
+        self.btn_thinking_on.pack(side=tk.LEFT, padx=(self._px(3), 0))
+        self.insp_thinking_hint = tk.Label(
+            section.body, text="", bg=p["panel"], fg=p["dim"],
+            font=self._mono(7), anchor="w", justify="left",
+            wraplength=self._px(228))
+        self.insp_thinking_hint.pack(fill=tk.X, pady=(self._px(3), 0))
+        self._render_thinking_controls()
+
         # ---- ТОКЕНЫ
         section = ai_hud.Section(body, self._scale, "ТОКЕНЫ · ХОД",
                                  color=p["lime"])
@@ -2332,6 +2505,15 @@ class AiChatPanel(tk.Frame):
         self.insp_connection = ai_hud.StatRow(
             section.body, self._scale, "СТАТУС", "OFFLINE")
         self.insp_connection.pack(fill=tk.X)
+        # Кнопка диагностики: DNS → TCP → HTTPS → AI → поток, отчёт по шагам.
+        self.btn_diag = ai_hud.HudButton(
+            section.body, self._scale, "ПРОВЕРИТЬ СЕТЬ",
+            self.run_network_diagnostics, variant="ghost",
+            height=self._px(24), padx=6, font=self._mono(7, True),
+            fg=p["cyan"], bg=p["panel"])
+        self.btn_diag.pack(fill=tk.X, pady=(self._px(4), 0))
+        self.diag_frame = tk.Frame(section.body, bg=p["panel"])
+        self.diag_frame.pack(fill=tk.X, pady=(self._px(3), 0))
 
     def _on_inspector_inner_configure(self, _event=None):
         try:
@@ -2481,6 +2663,310 @@ class AiChatPanel(tk.Frame):
             pass
         # Динамические строки «Пульта» тоже должны принимать колесо.
         self._bind_wheel(getattr(self, "_inspector_body", None), "inspector")
+
+    # ------------------------------------------------- мышление и модель
+    def _render_models(self):
+        """Нарисовать список моделей из ``state["models"]`` с ценами.
+
+        Одна модель — неизменяемая строка «id · цена»; несколько — строки-
+        кнопки, выбранная подсвечена. Выбор уходит в ``ai_model``.
+        """
+        frame = getattr(self, "insp_models_frame", None)
+        if frame is None:
+            return
+        try:
+            for child in frame.winfo_children():
+                child.destroy()
+            self._model_buttons = []
+            self._insp_model_single = None
+            models = list(self._models or [])
+            if not models:
+                tk.Label(frame, text="—", bg=self.p["panel"],
+                         fg=self.p["dim"], font=self._mono(7),
+                         anchor="w").pack(fill=tk.X)
+                return
+            if len(models) == 1:
+                item = models[0]
+                row = tk.Frame(frame, bg=self.p["panel"])
+                row.pack(fill=tk.X)
+                tk.Label(row, text=str(item.get("id") or "—"),
+                         bg=self.p["panel"], fg=self.p["text"],
+                         font=self._mono(8, True), anchor="w").pack(side=tk.LEFT)
+                price = item.get("price_per_million")
+                tk.Label(row, text=self._price_text(price),
+                         bg=self.p["panel"], fg=self.p["cyan"],
+                         font=self._mono(7), anchor="e").pack(side=tk.RIGHT)
+                self._insp_model_single = row
+                tk.Label(frame, text="единственная модель", bg=self.p["panel"],
+                         fg=self.p["dim"], font=self._mono(7),
+                         anchor="w").pack(fill=tk.X)
+                return
+            for item in models:
+                model_id = str(item.get("id") or "").strip()
+                if not model_id:
+                    continue
+                selected = model_id == self._agent_model()
+                btn = ai_hud.HudButton(
+                    frame, self._scale,
+                    f"{model_id} · {self._price_text(item.get('price_per_million'))}",
+                    lambda mid=model_id: self.set_model(mid),
+                    variant=("primary" if selected else "ghost"),
+                    height=self._px(22), padx=5,
+                    font=self._mono(7, True),
+                    fg=self.p["text"], bg=self.p["panel"], anchor="w")
+                btn.pack(fill=tk.X, pady=(0, self._px(2)))
+                self._model_buttons.append((model_id, btn))
+            self._bind_wheel(frame, "inspector")
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+
+    def _price_text(self, price):
+        """Цена модели: «150 ₽ за 1 млн» (или «—»)."""
+        try:
+            value = float(price)
+        except (TypeError, ValueError):
+            return "—"
+        return f"{format_number(round(value))} {MODEL_PRICE_SUFFIX}"
+
+    def _render_thinking_controls(self):
+        """Показать тумблер мышления: доступен/заблокирован и предупреждение."""
+        if self._closed:
+            return
+        allowed = bool(self._thinking_allowed)
+        on = bool(self._thinking)
+        try:
+            for btn, active in ((getattr(self, "btn_thinking_off", None),
+                                 not on),
+                                (getattr(self, "btn_thinking_on", None), on)):
+                if btn is None:
+                    continue
+                btn.variant = "primary" if active and allowed else "ghost"
+                btn.set_enabled(allowed)
+                btn._draw()
+            hint = getattr(self, "insp_thinking_hint", None)
+            if hint is None:
+                return
+            if not allowed:
+                hint.configure(text=THINKING_LOCKED, fg=self.p["red"])
+            elif on:
+                hint.configure(text=THINKING_WARNING, fg=self.p["amber"])
+            else:
+                hint.configure(text=THINKING_IDLE, fg=self.p["dim"])
+        except (tk.TclError, AttributeError):
+            pass
+
+    def set_thinking(self, enabled, *, save=True):
+        """Тумблер «Глубокое мышление»: сохранить выбор и пересоздать движок.
+
+        Мышление — стартовый параметр SDK, поэтому движок закрывается сразу,
+        а следующий запрос создаст его заново с тем же ``dsh_session_id``.
+        Если админ запретил — тумблер неактивен, значение не меняется.
+        """
+        if self._closed:
+            return False
+        if not self._thinking_allowed:
+            self._flash_notice("Глубокое мышление отключено администратором.")
+            self._render_thinking_controls()
+            return False
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            self._render_thinking_controls()
+            return False
+        value = bool(enabled)
+        if value == self._thinking and self._thinking_pref is not None:
+            return True
+        self._thinking_pref = value
+        self._thinking = value
+        if save:
+            self._save_mode_state()
+        # Старый движок создан с другим reasoning_effort — закрываем.
+        self._close_engine()
+        self._render_thinking_controls()
+        self._refresh_inspector()
+        self._flash_notice(
+            "Глубокое мышление включено." if value
+            else "Глубокое мышление выключено.")
+        return True
+
+    def set_model(self, model_id, *, save=True):
+        """Выбрать модель из ``state["models"]``; пересоздать движок."""
+        if self._closed:
+            return False
+        model_id = str(model_id or "").strip()
+        ids = [str(item.get("id") or "").strip() for item in self._models or []]
+        if not model_id or model_id not in ids:
+            return False
+        if self._agent_busy or self.busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return False
+        if model_id == self._selected_model:
+            return True
+        self._selected_model = model_id
+        if save:
+            self._save_mode_state()
+        # Модель — параметр создания движка: закрываем, новый поднимется при
+        # следующей отправке с тем же id сессии.
+        self._close_engine()
+        self._render_models()
+        self._refresh_inspector()
+        return True
+
+    def _apply_ai_preferences(self, state):
+        """Применить ``thinking_allowed/default`` и ``models`` из /ai/state."""
+        allowed = bool(state.get("thinking_allowed"))
+        self._thinking_allowed = allowed
+        previous = bool(self._thinking)
+        if self._thinking_pref is None and allowed:
+            self._thinking_pref = bool(state.get("thinking_default"))
+        wanted = bool(self._thinking_pref) and allowed
+        # Админ запретил, а у пользователя было включено: честно показываем
+        # «Выкл» и пишем предупреждение в engine.log (без ошибки в ленте).
+        if allowed:
+            self._thinking_locked_logged = False
+        elif bool(self._thinking_pref) and not self._thinking_locked_logged:
+            self._thinking_locked_logged = True
+            self._log_thinking_locked()
+        if previous and not wanted and not allowed:
+            # Движок мог быть создан с reasoning_effort=high — закрываем,
+            # чтобы следующий ход не отправил запрещённый параметр.
+            if not (self._agent_busy or self.busy):
+                self._close_engine()
+        self._thinking = wanted
+
+        models = []
+        raw = state.get("models")
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                model_id = str(item.get("id") or "").strip()
+                if not model_id:
+                    continue
+                models.append({"id": model_id,
+                               "price_per_million": item.get("price_per_million")})
+        if not models:
+            default_model = str(state.get("model") or "").strip()
+            if default_model:
+                models = [{"id": default_model,
+                           "price_per_million": state.get("rub_per_million")}]
+        self._models = models
+        ids = [item["id"] for item in models]
+        if self._selected_model not in ids:
+            server_model = str(state.get("model") or "").strip()
+            self._selected_model = (server_model if server_model in ids
+                                    else (ids[0] if ids else ""))
+        self._render_models()
+        self._render_thinking_controls()
+
+    def _log_thinking_locked(self):
+        """Предупреждение в engine.log: мышление выключено администратором."""
+        try:
+            from ..ai_engine import log_warning
+            log_warning("thinking: администратор запретил глубокое мышление — "
+                        "тумблер принудительно выключен")
+        except Exception:           # noqa: BLE001 - журнал не должен мешать UI
+            pass
+
+    # ---------------------------------------------------- диагностика сети
+    def run_network_diagnostics(self):
+        """Запустить проверку сети в фоне и показать отчёт по шагам."""
+        if self._closed or self._diag_busy:
+            return None
+        self._diag_busy = True
+        self._diag_report = None
+        try:
+            self.btn_diag.set_text("ПРОВЕРЯЮ…")
+            self.btn_diag.set_enabled(False)
+        except (tk.TclError, AttributeError):
+            pass
+        self._render_diag_placeholder("Проверяю сеть: DNS → TCP → HTTPS → "
+                                      "AI → поток…")
+        client = self.client
+        model = self._agent_model()
+
+        def worker():
+            fn = getattr(client, "diagnostics", None)
+            if callable(fn):
+                return fn(model=model)
+            return diagnose_network(getattr(client, "api", None), model=model)
+
+        self._submit(worker, "diag")
+        return True
+
+    def _render_diag_placeholder(self, text):
+        frame = getattr(self, "diag_frame", None)
+        if frame is None:
+            return
+        try:
+            for child in frame.winfo_children():
+                child.destroy()
+            tk.Label(frame, text=text, bg=self.p["panel"], fg=self.p["dim"],
+                     font=self._mono(7), anchor="w", justify="left",
+                     wraplength=self._px(228)).pack(fill=tk.X)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _apply_diagnostics(self, report):
+        """Показать отчёт диагностики: шаги, времена и вердикт."""
+        self._diag_busy = False
+        try:
+            self.btn_diag.set_enabled(True)
+            self.btn_diag.set_text("ПРОВЕРИТЬ СЕТЬ")
+        except (tk.TclError, AttributeError):
+            pass
+        self._diag_report = report if isinstance(report, dict) else {}
+        frame = getattr(self, "diag_frame", None)
+        if frame is None:
+            return
+        try:
+            for child in frame.winfo_children():
+                child.destroy()
+            steps = self._diag_report.get("steps") or []
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                row = tk.Frame(frame, bg=self.p["panel"])
+                row.pack(fill=tk.X, pady=(0, self._px(1)))
+                skipped = bool(step.get("skipped"))
+                ok = bool(step.get("ok")) and not skipped
+                mark = "—" if skipped else ("✓" if ok else "✗")
+                color = (self.p["dim"] if skipped
+                         else (self.p["lime"] if ok else self.p["red"]))
+                tk.Label(row, text=mark, bg=self.p["panel"], fg=color,
+                         font=self._mono(8, True), width=1,
+                         anchor="w").pack(side=tk.LEFT)
+                body = tk.Frame(row, bg=self.p["panel"])
+                body.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                          padx=(self._px(3), 0))
+                tk.Label(body, text=str(step.get("title") or ""),
+                         bg=self.p["panel"], fg=self.p["text"],
+                         font=self._mono(7, True), anchor="w").pack(fill=tk.X)
+                detail = str(step.get("detail") or "")
+                if detail:
+                    tk.Label(body, text=detail, bg=self.p["panel"],
+                             fg=color if not skipped else self.p["dim"],
+                             font=self._mono(7), anchor="w", justify="left",
+                             wraplength=self._px(170)).pack(fill=tk.X)
+                try:
+                    ms = int(step.get("ms") or 0)
+                except (TypeError, ValueError):
+                    ms = 0
+                tk.Label(row, text=f"{ms} мс", bg=self.p["panel"],
+                         fg=self.p["dim"], font=self._mono(7),
+                         anchor="e").pack(side=tk.RIGHT)
+            verdict = str(self._diag_report.get("verdict") or "")
+            text = str(self._diag_report.get("verdict_text") or "—")
+            color = {"network_ok": self.p["lime"],
+                     "server_down": self.p["red"],
+                     "stream_broken": self.p["amber"]}.get(
+                         verdict, self.p["muted"])
+            tk.Label(frame, text=text, bg=self.p["panel"], fg=color,
+                     font=self._mono(7, True), anchor="w", justify="left",
+                     wraplength=self._px(228)).pack(
+                         fill=tk.X, pady=(self._px(3), 0))
+            self._bind_wheel(frame, "inspector")
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
 
     def _render_tool_stats(self):
         """Список инструментов в инспекторе: имя и число вызовов."""
@@ -3362,6 +3848,8 @@ class AiChatPanel(tk.Frame):
             try:
                 state = {"mode": self._config.get("ai_mode"),
                          "workspace": self._config.get("ai_workspace"),
+                         "thinking": self._config.get("ai_thinking"),
+                         "model": self._config.get("ai_model"),
                          "inspector_open": self._config.get("ai_inspector_open")}
                 approvals = self._config.get("ai_approvals")
                 if approvals is not None:
@@ -3373,14 +3861,20 @@ class AiChatPanel(tk.Frame):
 
     def _save_mode_state(self):
         """Сохранить режим (и папку) в конфиг или ``ai_mode.json``."""
+        thinking = bool(self._thinking_pref if self._thinking_pref is not None
+                        else self._thinking)
         payload = {"mode": self._mode, "workspace": str(self._workspace),
                    "approvals": dict(self._approvals),
+                   "thinking": thinking,
+                   "model": str(self._selected_model or ""),
                    "inspector_open": bool(self._inspector_open)}
         if self._config is not None:
             try:
                 self._config["ai_mode"] = self._mode
                 self._config["ai_workspace"] = str(self._workspace)
                 self._config["ai_approvals"] = dict(self._approvals)
+                self._config["ai_thinking"] = thinking
+                self._config["ai_model"] = str(self._selected_model or "")
                 self._config["ai_inspector_open"] = bool(self._inspector_open)
                 self._config.save()
                 return
@@ -3570,7 +4064,10 @@ class AiChatPanel(tk.Frame):
         return str(token or "")
 
     def _agent_model(self):
-        model = str(self.ai_state.get("model") or "").strip()
+        """Фактическая модель: выбор пользователя важнее серверного default."""
+        model = str(self._selected_model or "").strip()
+        if not model:
+            model = str(self.ai_state.get("model") or "").strip()
         return model or DEFAULT_AGENT_MODEL
 
     # --------------------------------------------------- движок: создание
@@ -3601,6 +4098,7 @@ class AiChatPanel(tk.Frame):
             session=self.session, workspace=workspace, home=home,
             model=self._agent_model(), base_url=self._engine_base_url(),
             api_key=self._engine_api_key(), max_tokens=AGENT_MAX_TOKENS,
+            thinking=bool(self._thinking),
             dsh_session_id=dsh_session_id or None,
             on_event=self._engine_on_event,
             on_approval=self._engine_on_approval,
@@ -3709,6 +4207,8 @@ class AiChatPanel(tk.Frame):
         self._agent_text_widget = None
         self._agent_stopping = False
         self._agent_cancelled = False
+        self._agent_retry_fallback = False
+        self._hide_fallback_banner()
         self._hide_retry()
         self._begin_turn()
         self._agent_set_busy(True)
@@ -3896,7 +4396,8 @@ class AiChatPanel(tk.Frame):
         if self._agent_phase not in ("thinking", "answering", "retrying"):
             return
         if self._agent_phase == "retrying":
-            text = AGENT_RETRY_TEXT
+            text = (AGENT_FALLBACK_TEXT if self._agent_retry_fallback
+                    else AGENT_RETRY_TEXT)
             color = self.p["warning"]
         else:
             started = self._agent_started_at or time.monotonic()
@@ -4039,9 +4540,20 @@ class AiChatPanel(tk.Frame):
                 # Движок перезапускает рантайм и повторит тот же prompt.
                 # Даём повторной попытке полное окно страховки UI.
                 self._arm_agent_watchdog()
+                # Часть текста от первой попытки могла уже прийти: закрываем
+                # её пузырь, чтобы ответ повтора не приклеился к обрывку.
+                self._finish_stream_bubble()
+                self._agent_text_widget = None
+                self._agent_retry_fallback = bool(event.get("fallback"))
                 self._agent_begin_phase("retrying")
-                self._add_bubble("assistant", AGENT_RETRY_LINE, kind="system",
-                                 who="Агент")
+                if self._agent_retry_fallback:
+                    # DPI оборвал поток: линия в ленте + баннер с «Повторить».
+                    self._add_bubble("assistant", AGENT_FALLBACK_LINE,
+                                     kind="system", who="Агент")
+                    self._show_fallback_banner(FALLBACK_BANNER)
+                else:
+                    self._add_bubble("assistant", AGENT_RETRY_LINE,
+                                     kind="system", who="Агент")
                 self._schedule_feed_scroll()
             elif state == "idle" and self._agent_busy:
                 # Ход закончился: гасим часы, чтобы тик не вернул «Думает…»
@@ -4151,6 +4663,7 @@ class AiChatPanel(tk.Frame):
             elapsed = max(0.0, time.monotonic() - self._turn_started)
         self._finish_stream_bubble()
         self._agent_set_busy(False)
+        self._hide_fallback_banner()
         self._agent_text_widget = None
         stopped = self._agent_stopping
         self._agent_stopping = False
@@ -4219,6 +4732,9 @@ class AiChatPanel(tk.Frame):
         self._add_bubble("assistant", message, kind="error", who="Агент")
         self._agent_set_status("Ошибка", self.p["danger"])
         self._show_retry()              # «Повторить» есть у любой ошибки
+        if code == "stream_broken":
+            # Короткий повтор тоже оборвался: предлагаем VPN и кнопку повтора.
+            self._show_fallback_banner(FALLBACK_BANNER)
         blocking = code in ("no_balance", "ai_disabled", "not_updated", "unauthorized")
         if code in ("silence_timeout", "timeout", "runtime_stopped",
                     "runtime_error", "upstream_error"):
@@ -4251,6 +4767,7 @@ class AiChatPanel(tk.Frame):
         if self._closed or not self._agent_busy:
             return
         self._finish_stream_bubble()
+        self._hide_fallback_banner()
         self._agent_cancelled = True
         self._agent_stopping = True
         # Если висит подтверждение — закрываем его отказом, иначе поток
@@ -4463,6 +4980,9 @@ class AiChatPanel(tk.Frame):
             self.rub_per_million = float(self.ai_state.get("rub_per_million") or 150)
         except (TypeError, ValueError):
             self.rub_per_million = 150
+        # Глубокое мышление и модели приходят с сервера: тумблер честно
+        # показывает запрет администратора, а выбор модели — из списка.
+        self._apply_ai_preferences(self.ai_state)
         self._update_balance_label()
         self._update_statusbar()
         self._set_online(True)
@@ -4592,6 +5112,7 @@ class AiChatPanel(tk.Frame):
 
     def _block(self, title, text, show_topup=True):
         self.blocked = True
+        self._hide_fallback_banner()
         self.banner_title.configure(text=title)
         self.banner_text.configure(text=text)
         if show_topup:
@@ -5266,11 +5787,17 @@ class AiChatPanel(tk.Frame):
 
         self._clear_input()
         self._clear_attachments()
+        self._hide_fallback_banner()
         self._awaiting_user = True
         self._begin_turn()
         self._set_busy(True)
         client, messages = self.client, list(self._history)
-        self._submit(lambda: client.chat(messages), "chat")
+        self._last_chat_messages = list(messages)
+        # on_fallback вызывается из рабочего потока клиента: он лишь кладёт
+        # событие в очередь, а ленту/баннер трогает главный поток (_poll).
+        self._submit(
+            lambda: client.chat(messages,
+                                on_fallback=self._on_chat_fallback), "chat")
 
     def _set_busy(self, busy):
         self.busy = bool(busy)
@@ -5370,13 +5897,29 @@ class AiChatPanel(tk.Frame):
                 kind, payload = self._q.get_nowait()
             except queue.Empty:
                 break
-            self._pending = max(0, self._pending - 1)
+            # Служебные сообщения (например, «повторяю без потока») не
+            # завершают фоновую задачу и не должны уменьшать счётчик.
             if kind.endswith("_error"):
                 tag = kind[:-6]
+                self._pending = max(0, self._pending - 1)
             elif kind.endswith("_ok"):
                 tag = kind[:-3]
+                self._pending = max(0, self._pending - 1)
             else:
                 tag = kind
+            if kind == "chat_fallback":
+                self._on_chat_fallback_ui(payload)
+                continue
+            if kind == "diag_ok":
+                self._submit_times.pop("diag", None)
+                self._apply_diagnostics(payload)
+                continue
+            if kind == "diag_error":
+                self._submit_times.pop("diag", None)
+                self._apply_diagnostics({"verdict": "server_down",
+                                         "verdict_text": "Сервер недоступен",
+                                         "steps": []})
+                continue
             started = self._submit_times.pop(tag, None)
             if tag == "state" and started is not None:
                 # «Задержка probe» — время ответа /ai/state в миллисекундах.
@@ -5400,6 +5943,7 @@ class AiChatPanel(tk.Frame):
         self._set_busy(False)
         self._awaiting_user = False
         self._set_online(True)
+        self._hide_fallback_banner()
         reply = str(data.get("reply") or "").strip()
         if not reply:
             self._add_bubble("assistant", MESSAGES["server"], kind="error")
@@ -5428,7 +5972,11 @@ class AiChatPanel(tk.Frame):
 
     def _on_chat_error(self, exc):
         self._set_busy(False)
-        if (self._awaiting_user and self._history
+        fallback_failed = bool((getattr(exc, "data", None) or {}).get(
+            "stream_fallback_failed"))
+        # При повторной неудаче вопрос оставляем в истории: кнопка «Повторить»
+        # на баннере отправит его ещё раз без дублей.
+        if (not fallback_failed and self._awaiting_user and self._history
                 and self._history[-1].get("role") == "user"):
             # Вопрос не сохраняем: после ошибки его можно отправить заново.
             self._history.pop()
@@ -5454,6 +6002,9 @@ class AiChatPanel(tk.Frame):
                       "unauthorized": "Нужен вход в аккаунт"}
             # Пополнение помогает только при нехватке токенов.
             self._block(titles[exc.code], exc.message, show_topup=False)
+        if fallback_failed:
+            # Обрыв повторился и без потока — предлагаем VPN и ручной повтор.
+            self._show_fallback_banner(FALLBACK_BANNER)
 
     def _track_usage(self, usage):
         if self.session is None or not hasattr(self.session, "track"):

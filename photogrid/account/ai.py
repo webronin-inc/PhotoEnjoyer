@@ -12,9 +12,15 @@
 """
 import json
 import os
+import socket
+import ssl
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .. import branding
 from .api import ApiError, NetworkError
@@ -41,6 +47,349 @@ MESSAGES = {
 
 # Коды, после которых окно блокирует ввод до исправления ситуации.
 BLOCKING_CODES = ("no_balance", "ai_disabled", "not_updated", "unauthorized")
+
+# ------------------------------------------------------ fallback без потока
+# DPI и провайдеры часто рвут долгие потоковые соединения. Если ошибка похожа
+# именно на обрыв (а не на отказ модели), повторяем запрос ещё раз без потока.
+FALLBACK_NOTE = "Повторяю без потока…"
+FALLBACK_BANNER = ("Соединение прервано. Возможно, провайдер ограничивает "
+                   "длинные соединения — повторяю без потока.")
+FALLBACK_VPN_ADVICE = ("Соединение обрывается даже без потока. Включите VPN "
+                       "и повторите запрос.")
+# Узкие признаки обрыва: обычная «нет сети» или 402/429 сюда не попадают.
+_STREAM_BREAK_HINTS = (
+    "transport", "stream", "sse", "connection", "connect", "reset",
+    "aborted", "abort", "broken pipe", "eof", "hang up", "timed out",
+    "timeout", "closed", "unreachable", "обрыв", "соедин", "поток",
+    "таймаут", "закрыт", "разорван",
+)
+_STREAM_BREAK_CODES = frozenset({
+    "transport_error", "transport_closed", "stream_closed", "stream_error",
+    "connection_error", "connection_reset", "timeout", "read_timeout",
+    "upstream_error",
+})
+
+
+def _looks_like_stream_break(*texts):
+    """Текст похож на обрыв соединения/потока (а не на отказ модели)."""
+    low = " ".join(str(item or "").lower() for item in texts)
+    return bool(low) and any(hint in low for hint in _STREAM_BREAK_HINTS)
+
+
+def is_stream_break(exc):
+    """Ошибка клиента — признак оборванного потока/соединения?
+
+    Понимает ``AiError`` (им уже обёрнут ответ сервера), ``ApiError`` и
+    ``NetworkError``. ``upstream_error``/502 считаем обрывом: сервер так же
+    отвечает, когда DPI рвёт его соединение с DeepSeek.
+    """
+    if exc is None:
+        return False
+    status = getattr(exc, "status", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    code = str(getattr(exc, "code", "") or "").lower()
+    message = str(getattr(exc, "message", "") or "")
+    data = getattr(exc, "data", None) or {}
+    detail = str(data.get("detail") or "") if isinstance(data, dict) else ""
+    if code in _STREAM_BREAK_CODES or status in (502, 504):
+        return True
+    if status in (400, 401, 402, 403, 404, 413, 429):
+        return False
+    return _looks_like_stream_break(code, message, detail, exc)
+
+
+# ----------------------------------------------------- диагностика сети
+DIAG_STEP_ORDER = ("dns", "tcp", "status", "state", "stream")
+DIAG_TITLES = {
+    "dns": "DNS",
+    "tcp": "TCP 443",
+    "status": "HTTPS /status",
+    "state": "AI-состояние",
+    "stream": "Пробный поток",
+}
+DIAG_TIMEOUTS = {"dns": 3.0, "tcp": 4.0, "status": 5.0, "state": 8.0,
+                 "stream": 20.0}
+
+
+def _diag_step(step_id, ok, started, detail="", skipped=False):
+    """Один шаг отчёта: время в мс и человеческий результат."""
+    return {
+        "id": step_id,
+        "title": DIAG_TITLES.get(step_id, step_id),
+        "ok": bool(ok),
+        "skipped": bool(skipped),
+        "ms": max(0, int(round((time.monotonic() - started) * 1000))),
+        "detail": str(detail or "")[:240],
+    }
+
+
+def _diag_skipped(step_id, started, reason):
+    return _diag_step(step_id, False, started, reason, skipped=True)
+
+
+def _resolve_with_timeout(host, port, timeout):
+    """DNS с жёстким таймаутом: getaddrinfo не умеет timeout сам."""
+    result = {}
+
+    def worker():
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            result["ips"] = sorted({info[4][0] for info in infos if info[4]})
+        except Exception as exc:  # noqa: BLE001 - причина уйдёт в отчёт
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker, name="ai-diag-dns", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"DNS не ответил за {timeout:g} с")
+    if "error" in result:
+        raise result["error"]
+    return result.get("ips") or []
+
+
+def _default_dns(host, port, timeout):
+    return _resolve_with_timeout(host, port, timeout)
+
+
+def _default_tcp(host, port, timeout):
+    with socket.create_connection((host, port), timeout=timeout):
+        return "соединение установлено"
+
+
+def _stream_url(api):
+    """Адрес потокового прокси (DSH ходит в /v1/chat/completions)."""
+    base = str(getattr(api, "base", "") or getattr(api, "base_url", "")
+               or "").rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+def _default_stream_probe(api, host, port, timeout, model):
+    """Короткий POST со stream=true: проверяем, что поток живёт.
+
+    Тратим минимум токенов (``max_tokens=1``). Ждём первое ``data:``-событие
+    (или пинги, если модель думает) и ловим обрыв соединения. Если сервер
+    отвечает 401/402/404 — эндпоинт есть, но проверить поток нельзя: шаг
+    пропускается, чтобы отчёт не путал «нет баланса» с «рвётся поток».
+    """
+    url = _stream_url(api)
+    if not url:
+        return {"ok": False, "skipped": True, "detail": "адрес прокси не задан"}
+    token = str(getattr(api, "token", "") or "")
+    payload = {
+        "model": str(model or "deepseek-flash"),
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": True,
+        "max_tokens": 1,
+    }
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Accept", "text/event-stream")
+    request.add_header("User-Agent", f"{branding.APP_NAME}/diag")
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+        request.add_header("x-api-key", token)
+    ctx = getattr(api, "_ctx", None) or ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=ctx) as resp:
+            ctype = str(resp.headers.get("Content-Type", ""))
+            if "text/event-stream" not in ctype.lower():
+                return {"ok": True, "skipped": True,
+                        "detail": f"ответ не потоковый ({ctype or 'без типа'})"}
+            # Держим соединение до первого data-события или до таймаута:
+            # DPI обычно рвёт поток через десятки секунд, поэтому одного
+            # заголовка 200 мало — нужно убедиться, что канал жив.
+            started = time.monotonic()
+            while time.monotonic() - started < timeout:
+                line = resp.readline()
+                if not line:
+                    return {"ok": False, "skipped": False,
+                            "detail": "поток закрылся без данных"}
+                text = line.decode("utf-8", "replace").strip()
+                if text.startswith("data:"):
+                    if '"error"' in text or "'error'" in text:
+                        return {"ok": False, "skipped": False,
+                                "detail": f"сервер прислал ошибку в потоке: "
+                                          f"{text[:120]}"}
+                    elapsed = time.monotonic() - started
+                    return {"ok": True, "skipped": False,
+                            "detail": f"data-блок получен за {elapsed:.1f} с"}
+                # Комментарии-пинги (": ping") просто держат соединение.
+            return {"ok": True, "skipped": False,
+                    "detail": f"соединение держалось {timeout:.0f} с "
+                              "(данных модели не было)"}
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 402, 403, 404, 405):
+            return {"ok": True, "skipped": True,
+                    "detail": f"эндпоинт ответил {exc.code}: проверка потока "
+                              "требует входа и баланса"}
+        return {"ok": False, "skipped": False,
+                "detail": f"HTTP {exc.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError, ConnectionError) as exc:
+        return {"ok": False, "skipped": False,
+                "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _diag_report(base_url, steps):
+    """Собрать вердикт по шагам (DNS/TCP/status важнее остальных)."""
+    by_id = {step["id"]: step for step in steps}
+    critical = [by_id[key] for key in ("dns", "tcp", "status") if key in by_id]
+    stream = by_id.get("stream") or {}
+    if any((not step["ok"]) and not step["skipped"] for step in critical):
+        verdict = "server_down"
+        text = "Сервер недоступен"
+    elif (not stream.get("ok", True)) and not stream.get("skipped"):
+        verdict = "stream_broken"
+        text = "Поток обрывается — попробуйте без VPN/с VPN"
+    else:
+        verdict = "network_ok"
+        text = "Сеть в порядке"
+    return {
+        "ok": verdict == "network_ok",
+        "verdict": verdict,
+        "verdict_text": text,
+        "base_url": base_url,
+        "steps": steps,
+        "ts": time.time(),
+    }
+
+
+def diagnose_network(api=None, *, model="deepseek-flash", dns_resolver=None,
+                     tcp_connector=None, stream_probe=None):
+    """Проверить сеть по шагам: DNS → TCP → HTTPS → AI → поток.
+
+    Возвращает словарь с ``steps`` (у каждого время и результат) и
+    ``verdict``: ``network_ok``, ``server_down`` или ``stream_broken``.
+    Никогда не бросает: любая ошибка превращается в шаг отчёта.
+
+    ``dns_resolver``/``tcp_connector``/``stream_probe`` можно подменить в
+    тестах — тогда реальная сеть не используется.
+    """
+    dns = dns_resolver or _default_dns
+    tcp = tcp_connector or _default_tcp
+    probe = stream_probe or _default_stream_probe
+    steps = []
+    base_url = str(getattr(api, "base", "") or getattr(api, "base_url", "")
+                   or "").strip()
+    parsed = urlparse(base_url) if base_url else None
+    host = (parsed.hostname if parsed else "") or ""
+    port = (parsed.port if parsed else None) or (
+        443 if (parsed and parsed.scheme == "https") else 80)
+
+    # 1. DNS
+    started = time.monotonic()
+    if not host:
+        steps.append(_diag_step("dns", False, started, "адрес сервера не задан"))
+        dns_ok = False
+    else:
+        try:
+            ips = dns(host, port, DIAG_TIMEOUTS["dns"])
+            values = ips if isinstance(ips, (list, tuple, set)) else [ips]
+            values = [str(item) for item in values if item]
+            steps.append(_diag_step(
+                "dns", True, started,
+                f"{host} → {', '.join(values[:3]) if values else 'адрес получен'}"))
+            dns_ok = True
+        except Exception as exc:  # noqa: BLE001 - причина уйдёт в отчёт
+            steps.append(_diag_step("dns", False, started,
+                                    f"{type(exc).__name__}: {exc}"))
+            dns_ok = False
+
+    # 2. TCP
+    started = time.monotonic()
+    if not dns_ok:
+        steps.append(_diag_skipped("tcp", started, "пропущено: DNS не прошёл"))
+        tcp_ok = False
+    else:
+        try:
+            detail = tcp(host, port, DIAG_TIMEOUTS["tcp"])
+            steps.append(_diag_step("tcp", True, started,
+                                    detail or f"{host}:{port} доступен"))
+            tcp_ok = True
+        except Exception as exc:  # noqa: BLE001
+            steps.append(_diag_step(
+                "tcp", False, started,
+                f"{host}:{port} — {type(exc).__name__}: {exc}"))
+            tcp_ok = False
+
+    # 3. HTTPS /status
+    started = time.monotonic()
+    if not tcp_ok:
+        steps.append(_diag_skipped("status", started,
+                                   "пропущено: TCP не прошёл"))
+        status_ok = False
+    else:
+        try:
+            data = api.request("GET", "/status", timeout=DIAG_TIMEOUTS["status"])
+            version = ""
+            if isinstance(data, dict):
+                version = str(data.get("version") or data.get("server_build")
+                              or "")
+            steps.append(_diag_step(
+                "status", True, started,
+                ("сервер ответил" + (f": {version}" if version else ""))))
+            status_ok = True
+        except Exception as exc:  # noqa: BLE001
+            steps.append(_diag_step(
+                "status", False, started,
+                f"{type(exc).__name__}: {getattr(exc, 'message', exc)}"))
+            status_ok = False
+
+    # 4. Короткий запрос с авторизацией (GET /ai/state)
+    started = time.monotonic()
+    if not status_ok:
+        steps.append(_diag_skipped("state", started,
+                                   "пропущено: HTTPS не прошёл"))
+    else:
+        try:
+            data = api.request("GET", "/ai/state", timeout=DIAG_TIMEOUTS["state"])
+            balance = data.get("balance") if isinstance(data, dict) else None
+            detail = "ответ получен"
+            if isinstance(balance, int):
+                detail += f", баланс {format_number(balance)} t"
+            steps.append(_diag_step("state", True, started, detail))
+        except Exception as exc:  # noqa: BLE001
+            code = str(getattr(exc, "code", "") or "")
+            status = getattr(exc, "status", None)
+            detail = f"{code or type(exc).__name__}"
+            if status:
+                detail += f" ({status})"
+            if isinstance(exc, (ApiError, AiError)):
+                # Сервер доступен, но запрос не принят — это не «сеть упала».
+                steps.append(_diag_step(
+                    "state", False, started,
+                    detail + ": " + str(getattr(exc, "message", ""))[:160]))
+            else:
+                steps.append(_diag_step("state", False, started,
+                                        f"{detail}: {exc}"))
+
+    # 5. Пробный поток (если эндпоинт есть и есть баланс)
+    started = time.monotonic()
+    if not status_ok:
+        steps.append(_diag_skipped("stream", started,
+                                   "пропущено: HTTPS не прошёл"))
+    else:
+        try:
+            result = probe(api, host, port, DIAG_TIMEOUTS["stream"], model)
+            if not isinstance(result, dict):
+                result = {"ok": False, "detail": str(result)}
+            steps.append(_diag_step(
+                "stream", bool(result.get("ok")), started,
+                result.get("detail") or "", skipped=bool(result.get("skipped"))))
+        except Exception as exc:  # noqa: BLE001
+            steps.append(_diag_step(
+                "stream", False, started,
+                f"{type(exc).__name__}: {exc}"))
+
+    return _diag_report(base_url, steps)
 
 
 class AiError(Exception):
@@ -272,19 +621,61 @@ class AiClient:
             raise AiError("server", MESSAGES["server"])
         return data
 
-    def chat(self, messages, max_tokens=None):
-        """Отправить контекст и получить ответ модели."""
+    def chat(self, messages, max_tokens=None, on_fallback=None):
+        """Отправить контекст и получить ответ модели.
+
+        Если ответ оборвался по транспорту (DPI/провайдер рвёт долгое
+        соединение), один раз повторяем тот же запрос с ``stream=False`` и
+        сообщаем об этом через ``on_fallback`` — окно покажет «Повторяю без
+        потока…». Сам серверный ``/ai/chat`` не потоковый, но явный флаг
+        оставляем: так fallback сработает и на будущем потоковом пути.
+        """
         payload = {"messages": self._prepare(messages)}
         if max_tokens is not None:
             try:
                 payload["max_tokens"] = max(1, int(max_tokens))
             except (TypeError, ValueError):
                 pass
-        data = self._request("POST", "/ai/chat", data=payload, timeout=CHAT_TIMEOUT)
+        try:
+            data = self._request("POST", "/ai/chat", data=payload,
+                                 timeout=CHAT_TIMEOUT)
+        except AiError as exc:
+            if not is_stream_break(exc):
+                raise
+            if on_fallback is not None:
+                try:
+                    on_fallback(FALLBACK_BANNER)
+                except Exception:       # noqa: BLE001 - колбэк не должен мешать
+                    pass
+            try:
+                data = self._request(
+                    "POST", "/ai/chat",
+                    data=dict(payload, stream=False),
+                    timeout=CHAT_TIMEOUT)
+            except AiError as second:
+                if is_stream_break(second):
+                    # Обрыв повторился — понятная ошибка с советом про VPN.
+                    second.message = f"{second.message} {FALLBACK_VPN_ADVICE}"
+                    second.data = dict(second.data or {},
+                                       stream_fallback_failed=True)
+                raise
+            if not isinstance(data, dict):
+                raise AiError("server", MESSAGES["server"])
+            data = dict(data)
+            data["stream_fallback"] = True
+            return data
         if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
             raise AiError("server", MESSAGES["server"],
                           data=data if isinstance(data, dict) else None)
         return data
+
+    def diagnostics(self, model=None):
+        """Проверить сеть по шагам (DNS → TCP → HTTPS → AI → поток)."""
+        try:
+            api = self.api
+        except AiError:
+            api = None
+        return diagnose_network(api, model=model or "deepseek-flash")
 
     def topup(self, amount_rub, note=""):
         """Создать заявку на пополнение (оплата подтверждается вручную)."""

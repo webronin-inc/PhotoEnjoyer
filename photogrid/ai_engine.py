@@ -180,10 +180,41 @@ STDERR_TAIL_LINES = 10
 STDERR_MESSAGE_LINES = 3
 STDERR_LINE_LIMIT = 240
 
-# Авто-повтор хода после смерти рантайма. Ровно одна попытка лечит разовый
-# сбой процесса (например, его закрыл антивирус/обновление), но не превращает
-# ошибку в бесконечный цикл перезапусков. При «Стоп»/таймауте повтора нет.
+# Сколько раз повторяем ход после обрыва потока. Ровно одна попытка лечит
+# разовый сбой (антивирус/обновление/DPI), но не превращает ошибку в
+# бесконечный цикл перезапусков. При «Стоп»/лимите тишины повтора нет.
+# Значение оставлено публичным: по нему тесты/интеграции понимают политику.
 AUTO_RETRY_ATTEMPTS = 1
+
+# ---------------------------------------------------- fallback без потока
+# DPI/провайдер иногда рвут длинное потоковое соединение. Второй (и последний)
+# заход делаем «коротким»: меньше max_tokens и явная просьба ответить кратко.
+# Это не лечит сеть, но часто укладывает ответ в короткое соединение.
+SHORT_FALLBACK_MAX_TOKENS = 2048
+SHORT_FALLBACK_INSTRUCTION = (
+    "\n\n[Системная пометка: соединение нестабильно. Ответь кратко — "
+    "только по существу, без длинных вступлений и повторов.]")
+STREAM_BROKEN_CODE = "stream_broken"
+STREAM_FALLBACK_MESSAGE = (
+    "Соединение прервано. Возможно, провайдер ограничивает длинные "
+    "соединения — повторяю без потока, коротким ответом.")
+STREAM_FALLBACK_VPN_MESSAGE = (
+    "Соединение с сервером обрывается даже при коротком ответе. "
+    "Включите VPN и повторите запрос.")
+# Признаки обрыва потока в тексте ошибки. Специально узкие: обычная ошибка
+# сети/авторизации не должна запускать «короткий» повтор.
+_STREAM_BREAK_HINTS = (
+    "transport", "stream", "sse", "connection", "connect", "reset",
+    "aborted", "abort", "broken pipe", "eof", "hang up", "timed out",
+    "timeout", "closed", "unreachable", "обрыв", "соедин", "поток",
+    "таймаут", "закрыт", "разорван",
+)
+# Коды ошибок прокси/SDK, которые означают именно обрыв, а не отказ модели.
+_STREAM_BREAK_CODES = frozenset({
+    "transport_error", "transport_closed", "stream_closed", "stream_error",
+    "connection_error", "connection_reset", "timeout", "read_timeout",
+    "upstream_error",
+})
 
 # Органичение на текст результата инструмента: diff/вывод shell бывают
 # огромными, а Tk-виджет не должен получать мегабайты.
@@ -336,6 +367,74 @@ def _is_transport_closed(exc: BaseException) -> bool:
     """Рантайм умер сам (транспорт закрыт), а не таймаут и не «Стоп»?"""
     return (TransportClosedError is not None
             and isinstance(exc, TransportClosedError))
+
+
+def _looks_like_stream_break(*texts) -> bool:
+    """Текст похож на обрыв потока/соединения, а не на отказ модели."""
+    low = " ".join(str(item or "").lower() for item in texts)
+    return bool(low) and any(hint in low for hint in _STREAM_BREAK_HINTS)
+
+
+def _is_stream_break_exception(exc: BaseException) -> bool:
+    """Исключение хода — признак оборванного соединения?
+
+    ``TransportClosedError`` — прямой сигнал SDK. Таймауты и ошибки сокета
+    тоже считаем обрывом, а вот ``JsonRpcError`` — только если в его тексте
+    есть явный признак транспорта: иначе это отказ рантайма, и повторять
+    «коротко» бессмысленно.
+    """
+    if exc is None:
+        return False
+    if _is_transport_closed(exc):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, OSError):
+        errno = getattr(exc, "errno", None)
+        if errno in (10053, 10054, 104, 110, 111, 32):   # reset/refused/pipe
+            return True
+        return _looks_like_stream_break(exc)
+    return _looks_like_stream_break(type(exc).__name__, exc)
+
+
+def _is_stream_break_failure(failure: dict) -> bool:
+    """LlmFailure из ``turn/end`` — обрыв потока или обычная ошибка модели?
+
+    Сервер отдаёт ``upstream_error`` (502) и когда DeepSeek перегружен, и
+    когда DPI порвал SSE. Различаем по коду/статусу и тексту: 502 и явные
+    транспортные слова — обрыв; 400/429 — нет.
+    """
+    failure = failure if isinstance(failure, dict) else {}
+    code = str(failure.get("code") or "").lower()
+    status = failure.get("status")
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    message = str(failure.get("message") or "")
+    if code in _STREAM_BREAK_CODES:
+        return True
+    if status in (502, 504):
+        return True
+    if status in (400, 401, 402, 403, 404, 413, 429):
+        return False
+    return _looks_like_stream_break(code, message)
+
+
+def _short_prompt(prompt: str) -> str:
+    """Тот же запрос + короткая инструкция для fallback-попытки."""
+    text = str(prompt or "")
+    if SHORT_FALLBACK_INSTRUCTION.strip() in text:
+        return text
+    return text + SHORT_FALLBACK_INSTRUCTION
+
+
+def log_warning(message: str, tag: str = "thinking") -> None:
+    """Публичная запись предупреждения в ``engine.log`` (для UI-слоя)."""
+    try:
+        _log_engine(str(message), tag)
+    except Exception:  # noqa: BLE001 - журнал не должен ломать окно
+        pass
 
 
 # ------------------------------------ Windows: консоль рантайма DSH → скрыть
@@ -618,6 +717,7 @@ class _RunState:
 
     __slots__ = ("prompt", "tool_names", "error", "text", "final_text",
                  "finish_reason", "last_status", "phase", "slow_sent",
+                 "stream_broken", "short_retry_done",
                  "cancelled", "finished", "timed_out", "last_activity",
                  "watchdog", "stderr_tail")
 
@@ -634,6 +734,10 @@ class _RunState:
         self.phase = "thinking"
         # Подсказку о долгом размышлении шлём один раз за ход.
         self.slow_sent = False
+        # Ошибка хода похожа на обрыв потока (DPI/провайдер) — тогда один раз
+        # пробуем «короткий» fallback без длинного ответа.
+        self.stream_broken = False
+        self.short_retry_done = False
         self.cancelled = False
         # Ровно один терминальный колбэк на ход: кто первый — тот и отдал.
         self.finished = False
@@ -667,6 +771,7 @@ class AgentEngine:
         base_url: str,
         api_key: str,
         max_tokens: int = 8192,
+        thinking: bool = False,
         dsh_session_id: str | None = None,
         on_event=None,
         on_approval=None,
@@ -680,6 +785,14 @@ class AgentEngine:
         self.base_url = base_url
         self.api_key = api_key
         self.max_tokens = int(max_tokens)
+        # Глубокое мышление — стартовый параметр SDK, поэтому его смена
+        # требует нового экземпляра движка (UI пересоздаёт движок).
+        self.thinking = bool(thinking)
+        # Временный лимит для fallback-попытки: SDK принимает max_tokens
+        # только при инициализации, поэтому на повтор поднимаем новый рантайм.
+        self._max_tokens_override: int | None = None
+        # После fallback следующий обычный ход должен вернуть полный лимит.
+        self._pending_full_restore = False
 
         self.on_event = on_event
         self.on_approval = on_approval
@@ -767,13 +880,16 @@ class AgentEngine:
             patches = _profile_patches()
             _log_engine(
                 f"start: dsh_bin={dsh_bin} profile=sdk patches={list(patches)} "
-                f"base_url={self.base_url} "
+                f"base_url={self.base_url} thinking={self.thinking} "
                 f"workspace={self.workspace} home={self.home}", "start")
             try:
                 harness = harness_cls(
                     provider="deepseek-official",
                     model=self.model,
-                    max_tokens=self.max_tokens,
+                    # «Высокое» мышление — только по явному выбору пользователя
+                    # и с разрешения администратора (проверяется в UI/сервере).
+                    reasoning_effort=("high" if self.thinking else None),
+                    max_tokens=(self._max_tokens_override or self.max_tokens),
                     cwd=str(self.workspace),
                     dsh_home=str(self.home),
                     profile="sdk",
@@ -999,13 +1115,6 @@ class AgentEngine:
         with self._state_lock:
             run.finished = True
 
-    def _emit_retrying(self, run: _RunState, attempt: int) -> None:
-        """Событие «перезапускаю движок» для UI перед повторной попыткой."""
-        run.last_status = "retrying"
-        run.phase = "thinking"
-        self._emit(run, {"type": "status", "state": "retrying",
-                         "attempt": int(attempt)}, touch=False)
-
     def _restart_runtime(self) -> bool:
         """Перезапустить умерший рантайм, не отменяя текущий ход.
 
@@ -1034,11 +1143,95 @@ class AgentEngine:
             self._close_harness(harness)
         return self.start()
 
+    def _start_short_fallback(self, run: _RunState) -> bool:
+        """Одна короткая повторная попытка после обрыва потока.
+
+        DPI/провайдер рвут длинное потоковое соединение. Повторяем тот же
+        запрос, но: (1) с явной просьбой ответить кратко, (2) с меньшим
+        ``max_tokens``. SDK принимает ``max_tokens`` только при инициализации,
+        поэтому рантайм поднимается заново. Возвращает True, если можно
+        выполнять повтор; при False ход уже закрыт терминальным колбэком.
+        """
+        run.short_retry_done = True
+        # Флаг относится к конкретной попытке: перед повтором сбрасываем,
+        # чтобы ошибка авторизации/баланса во второй попытке не выдавалась
+        # за обрыв потока.
+        run.stream_broken = False
+        run.error = None
+        # Первая попытка могла успеть отдать часть текста. Итоговый ответ
+        # считаем по второй попытке, чтобы не склеить два разных ответа.
+        run.text = []
+        run.final_text = ""
+        # Короткий лимит — только на этот заход. После него следующий обычный
+        # ход вернёт полный лимит (см. _pending_full_restore).
+        self._max_tokens_override = min(self.max_tokens,
+                                        SHORT_FALLBACK_MAX_TOKENS)
+        self._pending_full_restore = True
+        _log_engine(
+            f"fallback: обрыв потока (session={self.session_id}) — "
+            f"перезапускаю рантайм и повторяю запрос кратко "
+            f"(max_tokens={self._max_tokens_override})", "fallback")
+        self._emit(run, {"type": "status", "state": "retrying",
+                         "attempt": 1, "fallback": "short",
+                         "message": STREAM_FALLBACK_MESSAGE}, touch=False)
+        errors_before_retry = self._error_seq
+        restarted = self._restart_runtime()
+        # Дальше рантайм живёт со «своим» лимитом, заданным при создании;
+        # override нужен только на время start().
+        self._max_tokens_override = None
+        if not restarted:
+            self._pending_full_restore = False
+            if run.cancelled or self._is_stopping():
+                self._finish_quietly(run)
+            elif self._error_seq != errors_before_retry:
+                # start() уже отдал on_error — второй не нужен.
+                self._finish_quietly(run)
+            else:
+                self._emit_status(run, "idle")
+                self._terminate_run(
+                    run, error=(STREAM_BROKEN_CODE,
+                                _with_stderr_hint(
+                                    STREAM_FALLBACK_VPN_MESSAGE,
+                                    run.stderr_tail)))
+            return False
+        if run.cancelled or self._is_stopping():
+            self._finish_quietly(run)
+            return False
+        if self._sdk_session is None:
+            self._emit_status(run, "idle")
+            self._terminate_run(
+                run, error=(STREAM_BROKEN_CODE,
+                            _with_stderr_hint(STREAM_FALLBACK_VPN_MESSAGE,
+                                              run.stderr_tail)))
+            return False
+        run.touch()
+        # Повторная попытка снова начинается с «Думает…».
+        self._begin_thinking(run, force=True)
+        return True
+
     def _run_worker(self, run: _RunState) -> None:
         try:
             if run.cancelled:
                 self._finish_quietly(run)
                 return
+            # Предыдущий ход закончился fallback-попыткой с коротким лимитом:
+            # перед обычным ходом возвращаем полный max_tokens.
+            if self._pending_full_restore and self.started:
+                self._pending_full_restore = False
+                errors_before_restore = self._error_seq
+                if not self._restart_runtime():
+                    if run.timed_out:
+                        self._terminate_run(run)
+                    elif run.cancelled or self._is_stopping():
+                        self._finish_quietly(run)
+                    elif self._error_seq == errors_before_restore:
+                        self._terminate_run(
+                            run, error=("start_failed",
+                                        "Движок AI не смог запуститься. "
+                                        "Попробуйте ещё раз."))
+                    else:
+                        self._finish_quietly(run)
+                    return
             errors_before = self._error_seq
             if not self.start():
                 # start() обычно уже сообщил причину через on_error; если нет —
@@ -1070,22 +1263,34 @@ class AgentEngine:
                 f"run: старт session={self.session_id} "
                 f"prompt_chars={len(run.prompt)}", "run")
 
-            # Один ход может пережить смерть рантайма: TransportClosedError
-            # лечится перезапуском процесса и повтором того же prompt.
-            attempt = 0
+            # Один ход переживает обрыв потока: повторяем его ровно один раз
+            # «коротким» ответом (fallback без длинного соединения).
+            prompt = run.prompt
+            short_retry_used = False
             result = None
             while True:
                 try:
                     result = sdk_session.run(
-                        run.prompt,
+                        prompt,
                         on_notification=lambda notification: self._on_notification(
                             notification, run),
                     )
+                    # turn/end мог выставить ошибку ещё до возврата run().
+                    if (run.error is not None and run.stream_broken
+                            and not short_retry_used):
+                        short_retry_used = True
+                        if not self._start_short_fallback(run):
+                            return
+                        prompt = _short_prompt(run.prompt)
+                        with self._state_lock:
+                            sdk_session = self._sdk_session
+                        continue
                     break
                 except Exception as exc:  # noqa: BLE001
                     _log_engine(
                         f"run: исключение session={self.session_id} "
-                        f"attempt={attempt + 1}\n" + traceback.format_exc(), "run")
+                        f"attempt={1 + (1 if short_retry_used else 0)}\n"
+                        + traceback.format_exc(), "run")
                     # stderr читаем при ЛЮБОМ исключении хода: в оконной
                     # сборке это единственный след настоящей причины.
                     tail = _log_runtime_stderr(self._harness, "run")
@@ -1097,50 +1302,33 @@ class AgentEngine:
                     if run.cancelled or self._is_stopping():
                         self._finish_quietly(run)
                         return
-                    if (attempt < AUTO_RETRY_ATTEMPTS
-                            and run.error is None
-                            and _is_transport_closed(exc)):
-                        attempt += 1
-                        _log_engine(
-                            f"run: рантайм DSH закрылся сам "
-                            f"(session={self.session_id}) — перезапускаю и "
-                            f"повторяю запрос {attempt}/{AUTO_RETRY_ATTEMPTS}",
-                            "retry")
-                        self._emit_retrying(run, attempt)
-                        errors_before_retry = self._error_seq
-                        if not self._restart_runtime():
-                            if run.cancelled or self._is_stopping():
-                                self._finish_quietly(run)
-                            elif self._error_seq != errors_before_retry:
-                                # start() уже отдал on_error — второй не нужен.
-                                self._finish_quietly(run)
-                            else:
+                    if run.stream_broken or _is_stream_break_exception(exc):
+                        if not short_retry_used:
+                            short_retry_used = True
+                            if not self._start_short_fallback(run):
+                                return
+                            prompt = _short_prompt(run.prompt)
+                            with self._state_lock:
+                                sdk_session = self._sdk_session
+                            if sdk_session is None:
                                 self._emit_status(run, "idle")
                                 self._terminate_run(
-                                    run, error=_run_error_with_stderr(
-                                        exc, run.stderr_tail, retried=True))
-                            return
-                        if run.cancelled or self._is_stopping():
-                            self._finish_quietly(run)
-                            return
-                        with self._state_lock:
-                            sdk_session = self._sdk_session
-                        if sdk_session is None:
-                            self._emit_status(run, "idle")
-                            self._terminate_run(
-                                run, error=("start_failed",
-                                            "Движок AI не смог запуститься "
-                                            "после перезапуска. "
-                                            "Попробуйте ещё раз."))
-                            return
-                        run.touch()
-                        # Повторная попытка снова начинается с «Думает…».
-                        self._begin_thinking(run, force=True)
-                        continue
+                                    run, error=(STREAM_BROKEN_CODE,
+                                                STREAM_FALLBACK_VPN_MESSAGE))
+                                return
+                            continue
+                        # Короткая попытка тоже оборвалась — дальше только VPN.
+                        self._emit_status(run, "idle")
+                        self._terminate_run(
+                            run, error=(STREAM_BROKEN_CODE,
+                                        _with_stderr_hint(
+                                            STREAM_FALLBACK_VPN_MESSAGE,
+                                            run.stderr_tail)))
+                        return
                     self._emit_status(run, "idle")
                     self._terminate_run(
                         run, error=_run_error_with_stderr(
-                            exc, run.stderr_tail, retried=attempt > 0))
+                            exc, run.stderr_tail, retried=short_retry_used))
                     return
 
             run.touch()
@@ -1155,9 +1343,19 @@ class AgentEngine:
                 self._finish_quietly(run)
                 return
             if run.error is None and run.finish_reason == "error":
-                run.error = ("upstream_error",
-                             "Модель не смогла ответить. Попробуйте ещё раз.")
+                # Пустой «error» без текста после fallback — тоже обрыв.
+                if short_retry_used and run.stream_broken:
+                    run.error = (STREAM_BROKEN_CODE,
+                                 STREAM_FALLBACK_VPN_MESSAGE)
+                else:
+                    run.error = ("upstream_error",
+                                 "Модель не смогла ответить. Попробуйте ещё раз.")
             if run.error is not None:
+                if short_retry_used and run.stream_broken:
+                    # Повтор «коротко» уже был — обрыв остался, советуем VPN.
+                    run.error = (STREAM_BROKEN_CODE,
+                                 _with_stderr_hint(STREAM_FALLBACK_VPN_MESSAGE,
+                                                   run.stderr_tail))
                 self._emit_status(run, "idle")
                 self._terminate_run(run, error=run.error)
                 return
@@ -1330,6 +1528,10 @@ class AgentEngine:
             except Exception:           # noqa: BLE001 — журнал не должен ломать ход
                 pass
             run.error = _map_llm_failure(failure)
+            # Запоминаем природу ошибки: обрыв потока лечится одним
+            # «коротким» повтором, отказ модели — нет.
+            if _is_stream_break_failure(failure):
+                run.stream_broken = True
         # aborted/interrupted при штатном stop() не считаем ошибкой;
         # max-tokens/completed завершают ход обычно.
 

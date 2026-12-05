@@ -31,6 +31,9 @@ STATE = {
     "enabled": True,
     "balance": 42000,
     "model": "deepseek-flash",
+    "thinking_allowed": True,
+    "thinking_default": False,
+    "models": [{"id": "deepseek-flash", "price_per_million": 150}],
     "min_charge": 500,
     "rub_per_million": 150,
     "pay": {"details": "Сбербанк: 2202 2000 0000 0000", "contact": "@buro"},
@@ -50,15 +53,22 @@ class FakeApi:
         self.topup_data = {"id": 3, "amount_rub": 300, "tokens": 2000000,
                            "status": "pending", "ts": time.time(),
                            "note": "", "user_id": 1}
+        self.status_data = {"ok": True, "version": "9.9.9"}
         self.error = None
+        # Очередь ошибок для /ai/chat: позволяет проверить fallback-повтор.
+        self.error_queue = []
         self.topup_request = None
 
     def request(self, method, path, data=None, query=None, timeout=None, **kwargs):
         self.calls.append({"method": method, "path": path, "data": data,
                            "timeout": timeout})
+        if path == "/status":
+            return json.loads(json.dumps(self.status_data))
         if path == "/ai/state":
             return json.loads(json.dumps(self.state_data))
         if path == "/ai/chat":
+            if self.error_queue:
+                raise self.error_queue.pop(0)
             if self.error is not None:
                 raise self.error
             return dict(self.chat_data)
@@ -143,6 +153,149 @@ def test_server_errors_become_human_messages(client, error, code, needle):
     assert err.value.code == code
     assert needle in err.value.message
     assert err.value.blocking == (code in ai.BLOCKING_CODES)
+
+
+def test_stream_break_detection_is_narrow():
+    """Обрыв потока отличается от «нет сети», 402 и 429."""
+    assert ai.is_stream_break(NetworkError("Connection reset by peer"))
+    assert ai.is_stream_break(NetworkError("timed out reading"))
+    assert ai.is_stream_break(ApiError(502, "upstream_error", "upstream"))
+    assert not ai.is_stream_break(NetworkError("нет сети"))
+    assert not ai.is_stream_break(ApiError(402, "no_balance", "нет баланса"))
+    assert not ai.is_stream_break(ApiError(429, "rate_limited", "часто"))
+    assert not ai.is_stream_break(None)
+
+
+def test_chat_retries_without_stream_after_connection_reset(client):
+    """Обрыв: тот же запрос повторяется с stream=False, лента узнаёт об этом."""
+    client, api, _ = client
+    api.error_queue = [NetworkError("Connection reset by peer")]
+    notes = []
+    data = client.chat([{"role": "user", "content": "Вопрос"}],
+                       on_fallback=notes.append)
+    assert data["reply"] == "Ответ модели"
+    assert data["stream_fallback"] is True
+    assert notes and "повторяю без потока" in notes[0].lower()
+    assert len(api.calls) == 2
+    assert api.calls[0]["data"].get("stream") is None
+    assert api.calls[1]["data"]["stream"] is False
+    assert api.calls[1]["data"]["messages"] == api.calls[0]["data"]["messages"]
+
+
+def test_chat_fallback_failure_adds_vpn_advice_and_flag(client):
+    """Повтор тоже оборвался: один повтор и понятная ошибка с VPN."""
+    client, api, _ = client
+    api.error_queue = [NetworkError("timed out reading"),
+                       NetworkError("connection aborted")]
+    with pytest.raises(ai.AiError) as err:
+        client.chat([{"role": "user", "content": "Вопрос"}])
+    assert len(api.calls) == 2
+    assert "VPN" in err.value.message
+    assert err.value.data.get("stream_fallback_failed") is True
+
+
+def test_chat_upstream_502_is_retried_once(client):
+    client, api, _ = client
+    api.error_queue = [ApiError(502, "upstream_error", "DeepSeek недоступен"),
+                       ApiError(502, "upstream_error", "DeepSeek недоступен")]
+    with pytest.raises(ai.AiError) as err:
+        client.chat([{"role": "user", "content": "Вопрос"}])
+    assert err.value.code == "upstream_error"
+    assert "DeepSeek" in err.value.message and "VPN" in err.value.message
+    assert err.value.data.get("stream_fallback_failed") is True
+
+
+def test_chat_generic_network_and_client_errors_are_not_retried(client):
+    """«Нет сети» и 400 не считаются обрывом потока — повтора нет."""
+    for error in (NetworkError("нет сети"),
+                  ApiError(400, "bad_messages", "плохой запрос")):
+        ai_client, api, _ = client
+        api.calls.clear()
+        api.error_queue = [error]
+        with pytest.raises(ai.AiError):
+            ai_client.chat([{"role": "user", "content": "Вопрос"}])
+        assert len(api.calls) == 1
+
+
+def test_diagnostics_returns_all_steps_and_ok_verdict():
+    """Диагностика: DNS → TCP → HTTPS → AI → поток, все шаги с временем."""
+    calls = []
+
+    class Api:
+        base = "https://api.example"
+        token = "t"
+        _ctx = None
+
+        def request(self, method, path, data=None, timeout=None):
+            calls.append(path)
+            if path == "/status":
+                return {"ok": True, "version": "9.9.9"}
+            if path == "/ai/state":
+                return {"balance": 12345, "model": "deepseek-flash"}
+            raise AssertionError(path)
+
+    report = ai.diagnose_network(
+        Api(), model="deepseek-flash",
+        dns_resolver=lambda host, port, timeout: ["1.2.3.4"],
+        tcp_connector=lambda host, port, timeout: "ok",
+        stream_probe=lambda api, host, port, timeout, model: {
+            "ok": True, "detail": "первый байт потока"})
+    assert [step["id"] for step in report["steps"]] == list(ai.DIAG_STEP_ORDER)
+    assert all(step["ok"] and not step["skipped"] for step in report["steps"])
+    assert report["verdict"] == "network_ok"
+    assert report["verdict_text"] == "Сеть в порядке"
+    assert calls == ["/status", "/ai/state"]
+    assert all(isinstance(step["ms"], int) for step in report["steps"])
+
+
+def test_diagnostics_server_down_skips_later_steps():
+    """DNS не прошёл: остальные шаги пропущены, вердикт «сервер недоступен»."""
+    def broken_dns(host, port, timeout):
+        raise OSError("Name or service not known")
+
+    tcp_calls = []
+    report = ai.diagnose_network(
+        SimpleNamespace(base="https://api.example", token="t"),
+        dns_resolver=broken_dns,
+        tcp_connector=lambda *args: tcp_calls.append(args),
+        stream_probe=lambda *args: {"ok": True})
+    steps = {step["id"]: step for step in report["steps"]}
+    assert report["verdict"] == "server_down"
+    assert report["verdict_text"] == "Сервер недоступен"
+    assert steps["dns"]["ok"] is False
+    for step_id in ("tcp", "status", "state", "stream"):
+        assert steps[step_id]["skipped"] is True
+    assert tcp_calls == []
+
+
+def test_diagnostics_stream_break_verdict():
+    """Короткие запросы прошли, поток оборвался — вердикт про поток."""
+    class Api:
+        base = "https://api.example"
+        token = "t"
+        _ctx = None
+
+        def request(self, method, path, data=None, timeout=None):
+            if path == "/status":
+                return {"ok": True, "version": "9.9.9"}
+            return {"balance": 1000, "model": "deepseek-flash"}
+
+    report = ai.diagnose_network(
+        Api(),
+        dns_resolver=lambda *args: ["1.2.3.4"],
+        tcp_connector=lambda *args: "ok",
+        stream_probe=lambda *args: {"ok": False,
+                                    "detail": "TimeoutError: timed out"})
+    assert report["verdict"] == "stream_broken"
+    assert "Поток обрывается" in report["verdict_text"]
+    assert report["steps"][-1]["ok"] is False
+
+
+def test_diagnostics_without_server_address_is_safe():
+    report = ai.diagnose_network(None)
+    assert report["verdict"] == "server_down"
+    assert report["steps"][0]["id"] == "dns"
+    assert report["steps"][0]["skipped"] is False
 
 
 def test_topup_creates_request_with_amount_and_note(client):
@@ -232,6 +385,17 @@ def pump_until(root, condition, timeout=5.0):
     return condition()
 
 
+class FakeConfig(dict):
+    """Конфиг приложения для тестов: помнит, сколько раз сохраняли."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.saved = 0
+
+    def save(self):
+        self.saved += 1
+
+
 class FakeAiClient:
     """Подставной клиент для панели: без сети и без записи истории на диск."""
 
@@ -246,16 +410,30 @@ class FakeAiClient:
         self.sent = []
         self.saved = []
         self.topup_calls = []
+        self.diag_report = None
 
     def state(self):
         return json.loads(json.dumps(self.state_data))
 
-    def chat(self, messages, max_tokens=None):
+    def chat(self, messages, max_tokens=None, on_fallback=None):
         self.sent = list(messages)
         if self.chat_error is not None:
             raise self.chat_error
         return {"reply": self.reply, "usage": {"in": 10, "out": 20, "charged": 90},
                 "balance": self.balance_after}
+
+    def diagnostics(self, model=None):
+        # Тесты UI подменяют отчёт: реальная сеть здесь не нужна.
+        return self.diag_report or {
+            "ok": True, "verdict": "network_ok",
+            "verdict_text": "Сеть в порядке",
+            "steps": [
+                {"id": "dns", "title": "DNS", "ok": True, "skipped": False,
+                 "ms": 4, "detail": "api.ecoburo.ru → 1.2.3.4"},
+                {"id": "tcp", "title": "TCP 443", "ok": True, "skipped": False,
+                 "ms": 11, "detail": "соединение установлено"},
+            ],
+        }
 
     def topup(self, amount_rub, note=""):
         self.topup_calls.append((amount_rub, note))
@@ -387,6 +565,19 @@ def _bubble_texts(panel):
             out.append(widget.get("1.0", "end-1c"))
         except tk.TclError:
             continue
+    return out
+
+
+def _widget_texts(widget):
+    """Все подписи внутри контейнера (для отчёта диагностики)."""
+    out = []
+    try:
+        if widget.winfo_class() == "Label":
+            out.append(str(widget.cget("text")))
+        for child in widget.winfo_children():
+            out.extend(_widget_texts(child))
+    except tk.TclError:
+        pass
     return out
 
 
@@ -1104,6 +1295,230 @@ def test_mode_uses_config_when_available(root, tmp_path):
     assert config["ai_mode"] == "chat"
     assert config["ai_workspace"] == str(tmp_path / "cfg-ws")
     assert config.saved >= 1
+    panel.destroy()
+
+
+# ------------------------------------ тумблер мышления и выбор модели (п. 8)
+def test_thinking_toggle_allowed_saves_and_recreates_engine(root, tmp_path):
+    """Включение мышления: сохраняется, движок закрывается и создаётся заново
+    с тем же dsh_session_id, а SDK получает thinking=True."""
+    engine = FakeAgentEngine(lambda e: e.on_done({"text": "Готово"}))
+    config = FakeConfig(ai_mode=MODE_AGENT, ai_thinking=False,
+                        ai_model="deepseek-flash")
+    panel = _panel(root, FakeAiClient(STATE), mode=MODE_AGENT,
+                   config=config, engine_factory=bind_engine(engine),
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+
+    assert pump_until(root, lambda: panel._thinking_allowed)
+    assert panel.btn_thinking_on.is_enabled()
+    assert panel.btn_thinking_off.is_enabled()
+    assert panel._thinking is False
+
+    panel.input.insert("1.0", "Первый")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Первый"]
+                      and not panel._agent_busy)
+    session_id = panel._active_chat().get("dsh_session_id")
+    assert session_id
+    assert engine.kwargs["thinking"] is False
+
+    # Переключение: старый движок закрыт, следующий ход — новый экземпляр.
+    assert panel.set_thinking(True) is True
+    assert pump_until(root, lambda: engine.closed >= 1)
+    assert panel._engine is None
+    assert panel._thinking is True
+    assert config["ai_thinking"] is True and config.saved >= 1
+
+    panel.input.insert("1.0", "Второй")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Первый", "Второй"])
+    assert engine.kwargs["thinking"] is True
+    assert panel._active_chat().get("dsh_session_id") == session_id
+    panel.destroy()
+
+
+def test_thinking_locked_by_admin_disables_toggle(root, tmp_path, monkeypatch):
+    """Админ запретил: тумблер выключен/disabled, подпись и warning в логе."""
+    user_state = dict(STATE, thinking_allowed=False, thinking_default=False)
+    config = FakeConfig(ai_mode=MODE_AGENT, ai_thinking=True)
+    logged = []
+    monkeypatch.setattr(ai_chat.AiChatPanel, "_log_thinking_locked",
+                        lambda self: logged.append(True))
+    engine = FakeAgentEngine(lambda e: e.on_done({}))
+    panel = _panel(root, FakeAiClient(user_state), mode=MODE_AGENT,
+                   config=config, engine_factory=bind_engine(engine),
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+
+    assert pump_until(root, lambda: panel.balance == 42000
+                      and panel._thinking_allowed is False)
+    assert panel._thinking is False
+    assert not panel.btn_thinking_on.is_enabled()
+    assert not panel.btn_thinking_off.is_enabled()
+    assert "Отключено администратором" in panel.insp_thinking_hint.cget("text")
+    assert logged == [True]
+    # Клик по disabled ничего не включает и не пишет конфиг.
+    saved_before = config.saved
+    assert panel.set_thinking(True) is False
+    assert panel._thinking is False
+    assert config.saved == saved_before
+    panel.destroy()
+
+
+def test_single_model_is_shown_with_price_and_immutable(root, tmp_path):
+    """Одна модель — неизменяемая строка с ценой, без кнопок выбора."""
+    engine = FakeAgentEngine(lambda e: e.on_done({}))
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: bool(panel._models))
+    assert len(panel._models) == 1
+    assert panel._insp_model_single is not None
+    assert panel._model_buttons == []
+    texts = _widget_texts(panel.insp_models_frame)
+    assert any("deepseek-flash" in text for text in texts)
+    assert any("150" in text and "1 млн" in text for text in texts)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: engine.started == 1)
+    assert engine.kwargs["model"] == "deepseek-flash"
+    panel.destroy()
+
+
+def test_model_selection_saved_and_passed_to_engine(root, tmp_path):
+    """Несколько моделей: выбор сохраняется в ai_model и уходит в движок."""
+    two_models = dict(STATE, models=[
+        {"id": "deepseek-flash", "price_per_million": 150},
+        {"id": "deepseek-pro", "price_per_million": 450},
+    ])
+    config = FakeConfig(ai_mode=MODE_AGENT, ai_model="deepseek-flash")
+    engine = FakeAgentEngine(lambda e: e.on_done({}))
+    panel = _panel(root, FakeAiClient(two_models), mode=MODE_AGENT,
+                   config=config, engine_factory=bind_engine(engine),
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+    assert pump_until(root, lambda: len(panel._model_buttons) == 2)
+
+    # Сначала обычный ход: движок создан с flash.
+    panel.input.insert("1.0", "Первый")
+    panel.send()
+    assert pump_until(root, lambda: engine.started == 1
+                      and not panel._agent_busy)
+    assert engine.kwargs["model"] == "deepseek-flash"
+
+    buttons = dict(panel._model_buttons)
+    assert buttons["deepseek-pro"].is_enabled()
+    assert panel.set_model("deepseek-pro") is True
+    assert config["ai_model"] == "deepseek-pro"
+    assert panel._agent_model() == "deepseek-pro"
+    assert pump_until(root, lambda: engine.closed >= 1)
+
+    panel.input.insert("1.0", "Второй")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs == ["Первый", "Второй"])
+    assert engine.kwargs["model"] == "deepseek-pro"
+    panel.destroy()
+
+
+# ------------------------------------ диагностика сети и fallback (п. 2)
+def test_network_diagnostics_button_renders_steps_and_verdict(root, tmp_path):
+    report = {
+        "ok": False, "verdict": "stream_broken",
+        "verdict_text": "Поток обрывается — попробуйте без VPN/с VPN",
+        "steps": [
+            {"id": "dns", "title": "DNS", "ok": True, "skipped": False,
+             "ms": 4, "detail": "api.ecoburo.ru → 1.2.3.4"},
+            {"id": "tcp", "title": "TCP 443", "ok": True, "skipped": False,
+             "ms": 22, "detail": "соединение установлено"},
+            {"id": "stream", "title": "Пробный поток", "ok": False,
+             "skipped": False, "ms": 20010, "detail": "TimeoutError: timed out"},
+        ],
+    }
+    client = FakeAiClient(STATE)
+    client.diag_report = report
+    panel = _panel(root, client)
+    assert pump_until(root, lambda: panel.balance == 42000)
+
+    assert panel.run_network_diagnostics() is True
+    assert pump_until(root, lambda: panel._diag_report is not None)
+    assert panel._diag_report["verdict"] == "stream_broken"
+    assert panel.btn_diag.is_enabled()
+    texts = _widget_texts(panel.diag_frame)
+    assert any("DNS" in text for text in texts)
+    assert any("TCP 443" in text for text in texts)
+    assert any("Пробный поток" in text for text in texts)
+    assert any("мс" in text for text in texts)
+    assert any("Поток обрывается" in text for text in texts)
+    panel.destroy()
+
+
+def test_chat_fallback_shows_note_and_banner_then_retries(root, tmp_path):
+    """Обрыв чата: «Повторяю без потока…», баннер и ручной повтор."""
+    api = FakeApi()
+    client = ai.AiClient(FakeSession(api), path=tmp_path / "history.json")
+    api.error_queue = [NetworkError("Connection reset by peer"),
+                       NetworkError("timed out reading")]
+    panel = _panel(root, client)
+    assert pump_until(root, lambda: panel.balance == 42000)
+
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("Повторяю без потока" in text
+                                        for text in _bubble_texts(panel)))
+    assert pump_until(root, lambda: any("VPN" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.fallback_banner.winfo_manager() != ""
+    assert panel.btn_fallback_retry.winfo_manager() != ""
+
+    # «Повторить» после восстановления сети: ответ приходит, баннер скрыт.
+    api.error_queue.clear()
+    panel.btn_fallback_retry._invoke()
+    assert pump_until(root, lambda: any("Ответ модели" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel.fallback_banner.winfo_manager() == ""
+    panel.destroy()
+
+
+def test_agent_fallback_event_shows_banner_until_done(root, tmp_path):
+    """Движок сообщил status/retrying+fallback: баннер виден до ответа."""
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "retrying",
+                         "attempt": 1, "fallback": "short"})
+        gate.wait(5)
+        engine.on_done({"text": "Коротко"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+
+    assert pump_until(root, lambda: panel.fallback_banner.winfo_manager() != "")
+    assert any(ai.FALLBACK_BANNER in text for text in _bubble_texts(panel))
+    assert "Повторяю без потока" in panel.agent_status.cget("text")
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert panel.fallback_banner.winfo_manager() == ""
+    panel.destroy()
+
+
+def test_agent_stream_broken_error_shows_banner_with_retry(root, tmp_path):
+    """Короткий повтор тоже оборвался: ошибка с VPN и баннер с «Повторить»."""
+    def run(engine):
+        engine.on_error({"code": "stream_broken",
+                         "message": "Соединение обрывается даже при коротком "
+                                    "ответе. Включите VPN и повторите запрос."})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert any("VPN" in text for text in _bubble_texts(panel))
+    assert panel.fallback_banner.winfo_manager() != ""
+    assert panel.btn_fallback_retry.winfo_manager() != ""
+    # Кнопка баннера переиспользует «Повторить» агента.
+    panel.btn_fallback_retry._invoke()
+    assert pump_until(root, lambda: engine.runs == ["Вопрос", "Вопрос"])
     panel.destroy()
 
 

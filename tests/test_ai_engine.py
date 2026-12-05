@@ -107,6 +107,8 @@ class FakeHarness:
     # Ошибка, которую кидает ЛЮБАЯ сессия: нужна, чтобы проверить вторую
     # неудачную попытку авто-повтора (новый harness создаётся заново).
     run_error_all = None
+    # Ответ для любого созданного рантайма (удобно для fallback-повтора).
+    final_response_all = None
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -119,7 +121,9 @@ class FakeHarness:
         self.started = 0
         self.closed = 0
         self.notifications = []
-        self.final_response = ""
+        self.final_response = (FakeHarness.final_response_all
+                               if FakeHarness.final_response_all is not None
+                               else "")
         self.finish_reason = "completed"
         self.run_error = None
         self.block_gate = None
@@ -176,6 +180,7 @@ def make_engine(tmp_path, monkeypatch):
     FakeHarness.instances.clear()
     FakeHarness.start_error = None
     FakeHarness.run_error_all = None
+    FakeHarness.final_response_all = None
     monkeypatch.setattr(ai_engine, "DeepSeekHarness", FakeHarness)
     # Не сканируем настоящий runtime/dsh: путь к бинарю проверяется отдельно.
     monkeypatch.setattr(ai_engine, "_find_dsh_bin", lambda directory: None)
@@ -247,6 +252,39 @@ def test_start_configures_sdk_and_creates_directories(make_engine):
     assert case.workspace.is_dir()
     assert case.home.is_dir()
     assert case.engine.is_running is False
+
+
+def test_thinking_passes_high_reasoning_effort(make_engine):
+    """Тумблер включён — SDK получает reasoning_effort="high"."""
+    case = make_engine(thinking=True)
+    assert case.engine.start() is True
+    kwargs = FakeHarness.instances[-1].kwargs
+    assert kwargs["reasoning_effort"] == "high"
+    # Модель по умолчанию не меняется: выбор приходит из UI.
+    assert kwargs["model"] == "deepseek-flash"
+
+
+def test_thinking_off_passes_none_reasoning_effort(make_engine):
+    """По умолчанию мышление выключено — reasoning_effort=None."""
+    case = make_engine()
+    assert case.engine.start() is True
+    assert FakeHarness.instances[-1].kwargs["reasoning_effort"] is None
+
+
+def test_thinking_requires_new_engine_instance(make_engine):
+    """Смена мышления — это новый AgentEngine (reasoning_effort только
+    передаётся при инициализации), поэтому UI пересоздаёт движок."""
+    off = make_engine(thinking=False)
+    on = make_engine(thinking=True)
+    assert off.engine.start() and on.engine.start()
+    assert FakeHarness.instances[0].kwargs["reasoning_effort"] is None
+    assert FakeHarness.instances[1].kwargs["reasoning_effort"] == "high"
+
+
+def test_model_choice_is_passed_to_sdk(make_engine):
+    case = make_engine(model="deepseek-pro")
+    assert case.engine.start() is True
+    assert FakeHarness.instances[-1].kwargs["model"] == "deepseek-pro"
 
 
 def test_start_is_idempotent(make_engine):
@@ -368,6 +406,15 @@ def test_engine_log_writes_start_run_and_close(make_engine):
 
 
 # ------------------------------------------------------- каталог рантайма
+def test_log_warning_writes_engine_log(make_engine):
+    """Предупреждение из UI (запрет мышления) попадает в engine.log."""
+    case = make_engine()
+    ai_engine.log_warning("thinking: администратор запретил мышление")
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[thinking]" in log
+    assert "администратор запретил мышление" in log
+
+
 def test_dsh_dir_env_override(tmp_path, monkeypatch):
     target = tmp_path / "custom-dsh"
     target.mkdir()
@@ -1049,9 +1096,11 @@ def test_run_error_includes_runtime_stderr_and_writes_log(make_engine):
     assert "runtime: exit code 1" in log
 
 
-def test_transport_closed_is_retried_once_and_succeeds(make_engine, monkeypatch):
-    """Рантайм умер сам: новый процесс и повтор того же prompt — без ошибки."""
+def test_transport_closed_is_retried_once_with_short_answer(make_engine,
+                                                            monkeypatch):
+    """Обрыв потока: новый процесс и повтор того же prompt, но кратко."""
     monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    FakeHarness.final_response_all = "Короткий ответ"
     case = make_engine()
     assert case.engine.start() is True
     first = FakeHarness.instances[-1]
@@ -1065,22 +1114,53 @@ def test_transport_closed_is_retried_once_and_succeeds(make_engine, monkeypatch)
 
     assert case.errors == []
     assert case.dones                       # ход завершился успешно
+    assert case.dones[0]["text"] == "Короткий ответ"
     assert len(FakeHarness.instances) == 2  # ровно один перезапуск
     second = FakeHarness.instances[-1]
     assert first.closed >= 1
     assert second.started == 1
-    assert second.session.prompts == ["повтори меня"]
+    # Промпт тот же плюс явная просьба ответить кратко.
+    prompt = second.session.prompts[0]
+    assert prompt.startswith("повтори меня")
+    assert "Ответь кратко" in prompt
+    # Короткий лимит ответа у fallback-рантайма.
+    assert second.kwargs["max_tokens"] == ai_engine.SHORT_FALLBACK_MAX_TOKENS
     statuses = [event for event in case.events
                 if event["type"] == "status"
                 and event.get("state") == "retrying"]
-    assert statuses == [{"type": "status", "state": "retrying", "attempt": 1}]
+    assert statuses == [{"type": "status", "state": "retrying", "attempt": 1,
+                         "fallback": "short",
+                         "message": ai_engine.STREAM_FALLBACK_MESSAGE}]
     log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
-    assert "[retry]" in log and "повторяю запрос" in log
+    assert "[fallback]" in log and "повторяю запрос кратко" in log
     assert "[stderr]" in log
 
 
+def test_next_run_restores_full_max_tokens_after_fallback(make_engine,
+                                                          monkeypatch):
+    """После короткого повтора следующий обычный ход — с полным лимитом."""
+    monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    FakeHarness.final_response_all = "Ответ"
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].run_error = _TransportClosed("stdout closed")
+
+    thread = case.engine.run("первый")
+    thread.join(5)
+    assert case.dones and len(FakeHarness.instances) == 2
+
+    thread = case.engine.run("второй")
+    thread.join(5)
+    assert not thread.is_alive()
+    assert case.errors == []
+    # Третий рантайм: восстановление полного max_tokens перед обычным ходом.
+    assert len(FakeHarness.instances) == 3
+    assert FakeHarness.instances[-1].kwargs["max_tokens"] == 8192
+    assert FakeHarness.instances[-1].session.prompts == ["второй"]
+
+
 def test_retry_gives_up_after_second_transport_failure(make_engine, monkeypatch):
-    """Вторая неудача: on_error с текстом и хвостом stderr, без третьей попытки."""
+    """Вторая неудача: on_error с советом включить VPN, без третьей попытки."""
     monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
     FakeHarness.run_error_all = _TransportClosed("stdout closed")
     case = make_engine()
@@ -1094,10 +1174,66 @@ def test_retry_gives_up_after_second_transport_failure(make_engine, monkeypatch)
 
     assert len(FakeHarness.instances) == 2
     assert len(case.errors) == 1
-    assert case.errors[0]["code"] == "runtime_stopped"
-    assert "после перезапуска" in case.errors[0]["message"]
+    assert case.errors[0]["code"] == ai_engine.STREAM_BROKEN_CODE
+    assert "VPN" in case.errors[0]["message"]
     assert "Error: spawn failed" in case.errors[0]["message"]
     assert case.dones == []
+
+
+def test_upstream_stream_error_triggers_short_fallback(make_engine):
+    """turn/end с upstream_error (502) — тоже обрыв: один короткий повтор."""
+    FakeHarness.final_response_all = "Коротко"
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].notifications = [
+        _event("turn/end", {"turn": 1, "reason": {
+            "kind": "error",
+            "error": {"status": 502, "code": "upstream_error",
+                      "message": "DeepSeek недоступен. Попробуйте позже."},
+        }}),
+    ]
+    thread = case.engine.run("длинный запрос")
+    thread.join(5)
+    assert not thread.is_alive()
+
+    assert case.errors == []
+    assert case.dones and case.dones[0]["text"] == "Коротко"
+    assert len(FakeHarness.instances) == 2
+    assert "Ответь кратко" in FakeHarness.instances[-1].session.prompts[0]
+    log = (case.dsh_dir / "engine.log").read_text(encoding="utf-8")
+    assert "[fallback]" in log
+
+
+def test_plain_upstream_error_is_not_retried(make_engine):
+    """500 без признаков обрыва — это отказ модели, fallback не нужен."""
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].notifications = [
+        _event("turn/end", {"turn": 1, "reason": {
+            "kind": "error",
+            "error": {"status": 500, "code": "server_error",
+                      "message": "Модель вернула ошибку 500."},
+        }}),
+    ]
+    thread = case.engine.run("x")
+    thread.join(5)
+
+    assert len(FakeHarness.instances) == 1
+    assert case.errors and case.errors[0]["code"] == "upstream_error"
+    assert case.dones == []
+
+
+def test_fallback_only_once(make_engine, monkeypatch):
+    """Fallback ровно один: после второй неудачи ход закрывается ошибкой."""
+    monkeypatch.setattr(ai_engine, "TransportClosedError", _TransportClosed)
+    FakeHarness.run_error_all = _TransportClosed("stdout closed")
+    case = make_engine()
+    assert case.engine.start() is True
+    thread = case.engine.run("x")
+    thread.join(5)
+    assert len(case.errors) == 1
+    assert len(FakeHarness.instances) == 2       # старт + один fallback
+    assert case.errors[0]["code"] == ai_engine.STREAM_BROKEN_CODE
 
 
 def test_stop_does_not_trigger_auto_retry(make_engine, monkeypatch):
