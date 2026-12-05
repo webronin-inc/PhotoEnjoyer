@@ -31,6 +31,11 @@ LIME = "#A3E635"
 AMBER = "#F59E0B"
 RED = "#EF4444"
 GRID = "#111A24"      # сетка ленты
+# Скан-линии ленты: две почти одинаковые тёмные краски чередуются каждые
+# 3 px — так «строчность» видна на тёмном фоне, но не читается как полосы.
+SCAN_A = "#0A0F16"
+SCAN_B = "#0B1119"
+SCAN_STEP = 3
 
 # Семантические имена + совместимость с прежними ключами темы (surface/accent…):
 # старые места окна (баннер, диалоги пополнения) читают их через panel.p.
@@ -174,6 +179,32 @@ def paint_grid(canvas, width, height, step=32, color=GRID, tags="hud_grid"):
         canvas.tag_lower(item)
 
 
+def paint_scanlines(canvas, width, height, step=SCAN_STEP,
+                    color_a=SCAN_A, color_b=SCAN_B, tags="scanlines"):
+    """Скан-линии ленты: горизонтальные штрихи каждые ``step`` px.
+
+    Прозрачность Tk не поддерживает, поэтому берём две почти чёрные краски и
+    чередуем их: на фоне ``BG`` получается «строчность» ~4 %. Линии живут в
+    отдельном Canvas под содержимым, поэтому читаемость текста не страдает, а
+    переключатель ``ai_scanlines`` просто очищает тег.
+    """
+    canvas.delete(tags)
+    if width <= 1 or height <= 1 or step < 2:
+        return 0
+    items = []
+    index = 0
+    y = 0
+    while y <= height:
+        items.append(canvas.create_line(
+            0, y, width, y,
+            fill=(color_a if index % 2 == 0 else color_b), tags=tags))
+        y += step
+        index += 1
+    if items:
+        canvas.tag_lower(tags)
+    return len(items)
+
+
 class HudPanel(tk.Frame):
     """Панель HUD: бордер, подложка и угловые скобки.
 
@@ -189,6 +220,7 @@ class HudPanel(tk.Frame):
         self._bg = bg
         self._border = border
         self._brackets = bool(brackets)
+        self._glow = None
         self._corner_size = max(5, int(round(8 * scale)))
         self.content = tk.Frame(self, bg=bg)
         self.content.pack(fill=tk.BOTH, expand=True,
@@ -221,13 +253,51 @@ class HudPanel(tk.Frame):
 
     def set_border(self, color):
         """Сменить цвет рамки (фокус композера, ошибка, активный режим)."""
-        if color == self._border:
+        if color == self._border and self._glow is None:
             return
         self._border = color
+        if self._glow is not None:
+            # Пока горит свечение, его внешний слой важнее обычной рамки.
+            return
         try:
             self.configure(highlightbackground=color)
         except tk.TclError:
             return
+        for canvas in self._corner_canvases:
+            try:
+                self._paint_corner(canvas)
+            except tk.TclError:
+                pass
+
+    def set_glow(self, color):
+        """Двухслойное свечение: тёмная внешняя рамка + цветная внутренняя.
+
+        Tk не умеет blur, поэтому «неон» — это две рамки с зазором: внешняя
+        приглушена к фону, внутренняя горит цветом. Вызывается у композера в
+        фокусе. ``clear_glow`` возвращает обычную тонкую рамку.
+        """
+        self._glow = str(color)
+        try:
+            self.configure(highlightbackground=mix(color, BG, 0.55))
+            self.content.configure(
+                highlightthickness=max(1, int(round(2 * self.scale))),
+                highlightbackground=color, highlightcolor=color)
+        except tk.TclError:
+            pass
+        for canvas in self._corner_canvases:
+            try:
+                self._paint_corner(canvas)
+            except tk.TclError:
+                pass
+
+    def clear_glow(self):
+        """Погасить свечение и вернуть рамку к ``border``."""
+        self._glow = None
+        try:
+            self.content.configure(highlightthickness=0)
+            self.configure(highlightbackground=self._border)
+        except tk.TclError:
+            pass
         for canvas in self._corner_canvases:
             try:
                 self._paint_corner(canvas)
@@ -280,7 +350,7 @@ class HudButton(tk.Canvas):
         if not self._enabled:
             return mix(self._bg, self._accent, 0.10)
         if self.variant == "primary":
-            return mix(self._accent, "#A5F3FC", 0.35)
+            return mix(self._accent, TEXT, 0.35)
         if self.variant == "danger":
             return mix(self._bg, RED, 0.18)
         if self.variant == "subtle":
@@ -293,9 +363,9 @@ class HudButton(tk.Canvas):
         if not self._enabled:
             return (mix(self._bg, BORDER, 0.25), mix(BORDER, BG, 0.35), DIM)
         if self.variant == "primary":
-            fill = mix(self._accent, "#0891B2", 0.35) if not hover else \
-                mix(self._accent, "#A5F3FC", 0.30)
-            return (fill, mix(self._accent, "#A5F3FC", 0.45), "#04141A")
+            fill = mix(self._accent, "#000000", 0.35) if not hover else \
+                mix(self._accent, "#FFFFFF", 0.28)
+            return (fill, mix(self._accent, "#FFFFFF", 0.45), "#04141A")
         if self.variant == "danger":
             fill = mix(self._bg, RED, 0.18 if hover else 0.08)
             return (fill, RED, mix(RED, "#FCA5A5", 0.35 if hover else 0.0))
@@ -314,8 +384,8 @@ class HudButton(tk.Canvas):
         fill, border, text_color = self._palette_for_state()
         self.delete("all")
         if self.variant == "primary" and self._enabled:
-            top = mix(self._accent, "#A5F3FC", 0.18)
-            bottom = mix(self._accent, "#0E7490", 0.45)
+            top = mix(self._accent, "#FFFFFF", 0.18)
+            bottom = mix(self._accent, "#000000", 0.45)
             steps = max(2, height - 2)
             for index in range(steps):
                 shade = mix(top, bottom, index / max(1, steps - 1))
@@ -383,6 +453,13 @@ class HudButton(tk.Canvas):
 
     def set_text(self, text):
         self.text = str(text or "")
+        self._draw()
+
+    def set_accent(self, color):
+        """Сменить неоновый акцент кнопки (фокус композера — магента)."""
+        if color == self._accent:
+            return
+        self._accent = str(color)
         self._draw()
 
     # Совместимость: в тестах у кнопок читают cget("text").
@@ -750,10 +827,11 @@ def short(text, limit):
 
 __all__ = [
     "BG", "PANEL", "PANEL2", "BORDER", "BORDER_HI", "TEXT", "MUTED", "DIM",
-    "CYAN", "MAGENTA", "LIME", "AMBER", "RED", "GRID", "HUD",
+    "CYAN", "MAGENTA", "LIME", "AMBER", "RED", "GRID",
+    "SCAN_A", "SCAN_B", "SCAN_STEP", "HUD",
     "mix", "tint", "mono_family", "semibold_family",
     "font_text", "font_head", "font_mono",
-    "draw_corners", "draw_dot", "paint_grid",
+    "draw_corners", "draw_dot", "paint_grid", "paint_scanlines",
     "HudPanel", "HudButton", "Chip", "StatRow", "Section",
     "label", "rule", "tool_icon", "tool_icon_color",
     "configure_markdown", "apply_markdown", "mode_color", "status_color",

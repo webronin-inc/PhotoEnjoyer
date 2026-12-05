@@ -38,12 +38,14 @@ home_dir=None, store_dir=None, store_path=None, login=None)``.
 ``store_dir``/``store_path``/``login`` переопределяют пути.
 """
 import json
+import math
 import os
 import queue
 import tempfile
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -57,7 +59,6 @@ from ..account.ai import (
     format_rub, tokens_for_rub, trim_history,
 )
 from ..theme import system_font_family
-from ..version import __version__ as APP_VERSION
 from ..ui_widgets import GradientButton, _blend_hex, enable_mousewheel
 from ..window_chrome import schedule_dark_titlebar, ui_scale
 from . import ai_hud
@@ -65,7 +66,6 @@ from .ai_hud import HUD
 
 GREETING = ("Здравствуйте! Я AI-ассистент Eco Buro System. Спрошу по экспертизе, "
             "помогу с текстом, письмом или расчётом. Чем займёмся?")
-WARNING = ("Сообщения отправляются в DeepSeek через сервер Eco Buro System.")
 HINT = "Enter — отправить · Shift+Enter — новая строка"
 STATUS_HINT = ("Enter — отправить  ·  Shift+Enter — строка  ·  "
                "Ctrl+K — новый чат")
@@ -75,7 +75,9 @@ NO_DETAILS = "Реквизиты уточняйте у администрато�
 MODE_CHAT = "chat"
 MODE_AGENT = "agent"
 MODES = (MODE_CHAT, MODE_AGENT)
-CHAT_SUBTITLE = "Вопросы по экспертизе, тексты и расчёты"
+AGENT_GREETING = ("Режим «Агент» включён. Я работаю в папке «{folder}»: могу "
+                  "читать и создавать файлы, искать по ним и выполнять команды. "
+                  "Опасные действия вы подтверждаете сами.")
 
 # Прокрутка ленты. В Tk клавиши PageUp/PageDown называются Prior/Next:
 # последовательностей «<PageDown>» в Tk нет, есть только <Next>.
@@ -93,14 +95,6 @@ FEED_BOTTOM_EPS = 0.9995
 # колесо над одной зоной не двигает соседнюю и не зависит от того, какое окно
 # сейчас в фокусе.
 
-AGENT_SUBTITLE = "Локальный DeepSeek Harness: файлы и инструменты"
-AGENT_HINT = ("Агент работает в выбранной папке. Опасные действия он "
-              "спрашивает у вас.\n" + HINT)
-AGENT_WARNING = ("Инструменты DeepSeek Harness выполняются на этом компьютере. "
-                 "Перед каждым опасным действием появится подтверждение.")
-AGENT_GREETING = ("Режим «Агент» включён. Я работаю в папке «{folder}»: могу "
-                  "читать и создавать файлы, искать по ним и выполнять команды. "
-                  "Опасные действия вы подтверждаете сами.")
 MODE_FILE_NAME = "ai_mode.json"
 DEFAULT_AGENT_MODEL = "deepseek-flash"
 AGENT_MAX_TOKENS = 8192
@@ -663,9 +657,9 @@ def save_mode_data(data, path=None):
                 pass
 
 STATUS_TEXT = {
-    "pending": ("ожидает подтверждения", "warning"),
-    "approved": ("подтверждена", "success"),
-    "rejected": ("отклонена", "danger"),
+    "pending": ("ОЖИДАЕТ", "amber"),
+    "approved": ("ЗАЧИСЛЕНО", "lime"),
+    "rejected": ("ОТКЛОНЕНО", "red"),
 }
 
 
@@ -976,7 +970,9 @@ class _ModeSwitch(tk.Frame):
         p = self.panel.p
         for key, button in self._buttons.items():
             active = key == mode
-            color = ai_hud.mode_color(key)
+            # Активный сегмент — магентовый; цвет режима (циан/магента)
+            # остаётся только в данных «Пульта», не в хроме.
+            color = p["magenta"]
             try:
                 button.configure(
                     bg=(ai_hud.tint(color, 0.18) if active else p["panel"]),
@@ -1097,7 +1093,14 @@ class _ToolCard:
 
 
 class _ApprovalDialog(tk.Toplevel):
-    """Модальное подтверждение действия агента (тёмное, как остальные окна)."""
+    """Подтверждение действия агента в HUD-стиле.
+
+    Панель с уголками, чип инструмента, аргументы одной моно-строкой (с
+    обрезкой «…»), причина и предупреждение о работе вне рабочей папки.
+    Три кнопки: РАЗРЕШИТЬ (lime), НА СЕГОДНЯ (cyan), ЗАПРЕТИТЬ (red).
+    ``Esc`` — запретить, ``Enter`` — разрешить. Окно тёмное целиком, включая
+    заголовок и поля; обратного отсчёта нет — подтверждение ждёт сколько нужно.
+    """
 
     def __init__(self, panel, request, on_choice):
         super().__init__(panel)
@@ -1111,20 +1114,27 @@ class _ApprovalDialog(tk.Toplevel):
         self.tool = str(request.get("tool") or request.get("name")
                         or request.get("tool_name") or "tool")
         self.reason = str(request.get("reason") or request.get("why") or "").strip()
+        args = (request.get("args") or request.get("arguments")
+                or request.get("input") or request.get("parameters") or "")
+        self.args_text = _short_args(args, 64) if args else ""
         self.outside = self._outside(request)
 
         self.title("Разрешить действие? — DeepSeek Harness")
-        self.configure(bg=self.p["surface"])
+        self.configure(bg=self.p["bg"])
         try:
             self.transient(panel.winfo_toplevel())
         except tk.TclError:
             pass
         self.protocol("WM_DELETE_WINDOW", lambda: self.choose("reject"))
+        # Esc = запретить, Enter = разрешить. Привязки — на само окно, поэтому
+        # работают и когда фокус на любой из кнопок-канвасов.
         self.bind("<Escape>", lambda _e: self.choose("reject"))
+        self.bind("<Return>", lambda _e: self.choose("once"))
+        self.bind("<KP_Enter>", lambda _e: self.choose("once"))
         self._build()
         self.update_idletasks()
-        width = max(self._px(520), self.winfo_reqwidth())
-        height = max(self._px(340), self.winfo_reqheight())
+        width = max(self._px(540), self.winfo_reqwidth())
+        height = max(self._px(360), self.winfo_reqheight())
         try:
             screen_w = self.winfo_screenwidth()
             screen_h = self.winfo_screenheight()
@@ -1135,7 +1145,7 @@ class _ApprovalDialog(tk.Toplevel):
         except tk.TclError:
             x = y = 0
         self.geometry(f"{width}x{height}+{x}+{y}")
-        self.minsize(min(width, self._px(460)), min(height, self._px(300)))
+        self.minsize(min(width, self._px(480)), min(height, self._px(320)))
         try:
             schedule_dark_titlebar(self, dark=True, caption_color=self.p["bg"],
                                    text_color=self.p["text"],
@@ -1144,6 +1154,7 @@ class _ApprovalDialog(tk.Toplevel):
             pass
         try:
             self.grab_set()
+            self.focus_force()
         except tk.TclError:
             pass
         self.bind("<Destroy>", self._on_destroy, add="+")
@@ -1157,8 +1168,8 @@ class _ApprovalDialog(tk.Toplevel):
                 else (self.panel._family, size))
 
     def _label(self, parent, text, size=9, color=None, bold=False, **kwargs):
-        return tk.Label(parent, text=text, bg=kwargs.pop("bg", self.p["surface"]),
-                        fg=color or self.p["text_dim"],
+        return tk.Label(parent, text=text, bg=kwargs.pop("bg", self.p["panel"]),
+                        fg=color or self.p["muted"],
                         font=self._font(size, bold),
                         anchor=kwargs.pop("anchor", "w"),
                         justify=kwargs.pop("justify", "left"), **kwargs)
@@ -1175,94 +1186,113 @@ class _ApprovalDialog(tk.Toplevel):
     # ---------------------------------------------------------------- вид
     def _build(self):
         p = self.p
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)
+        self.panel_frame = ai_hud.HudPanel(
+            self, self._scale, bg=p["panel"], border=p["border"],
+            brackets=True)
+        self.panel_frame.pack(fill=tk.BOTH, expand=True,
+                              padx=self._px(10), pady=self._px(10))
+        body = tk.Frame(self.panel_frame.content, bg=p["panel"])
+        body.pack(fill=tk.BOTH, expand=True,
+                  padx=self._px(16), pady=self._px(12))
+        body.grid_columnconfigure(0, weight=1)
 
-        head = tk.Frame(self, bg=p["surface"])
-        head.grid(row=0, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(16), 0))
-        self.title_label = self._label(head, "Разрешить действие?", size=17,
-                                       color=p["text"], bold=True)
-        self.title_label.pack(anchor="w")
-        self._label(head, "DeepSeek Harness хочет выполнить:",
-                    size=9).pack(anchor="w", pady=(self._px(2), 0))
+        # ---- заголовок
+        self.heading = tk.Label(
+            body, text="РАЗРЕШИТЬ ДЕЙСТВИЕ?", bg=p["panel"], fg=p["text"],
+            font=ai_hud.font_head(15), anchor="w")
+        self.heading.grid(row=0, column=0, sticky="w")
+        # Совместимость: раньше заголовок назывался title_label.
+        self.title_label = self.heading
+        self._label(body, "DeepSeek Harness хочет выполнить:",
+                    size=8, color=p["dim"]).grid(
+                        row=1, column=0, sticky="w", pady=(self._px(2), 0))
 
-        # ---- имя инструмента
-        tool_card = tk.Frame(self, bg=p["surface_alt"], highlightthickness=1,
-                             highlightbackground=p["border"])
-        tool_card.grid(row=1, column=0, sticky="ew", padx=self._px(20),
-                       pady=(self._px(10), 0))
-        icon_canvas = tk.Canvas(tool_card, width=self._px(34),
-                                height=self._px(34), bg=p["surface_alt"],
+        # ---- инструмент: чип + иконка
+        tool_row = tk.Frame(body, bg=p["panel"])
+        tool_row.grid(row=2, column=0, sticky="ew", pady=(self._px(9), 0))
+        icon_canvas = tk.Canvas(tool_row, width=self._px(20),
+                                height=self._px(20), bg=p["panel"],
                                 highlightthickness=0, bd=0)
-        icon_canvas.pack(side=tk.LEFT, padx=(self._px(10), self._px(6)),
-                         pady=self._px(8))
-        icons.draw_neon(icon_canvas, "tools", self._px(17), self._px(17),
-                        size=self._px(18), color=icons.NEON["cyan"])
-        self.tool_label = tk.Label(
-            tool_card, text=self.tool, bg=p["surface_alt"], fg=p["text"],
-            font=self._font(12, True), anchor="w")
-        self.tool_label.pack(side=tk.LEFT, fill=tk.X, expand=True,
-                             padx=(0, self._px(10)), pady=self._px(8))
+        icon_canvas.pack(side=tk.LEFT, padx=(0, self._px(7)))
+        icons.draw_neon(icon_canvas, ai_hud.tool_icon(self.tool),
+                        self._px(10), self._px(10), size=self._px(13),
+                        color=p["magenta"])
+        self.tool_chip = ai_hud.Chip(
+            tool_row, self._scale, self.tool, fg=p["magenta"],
+            bg=ai_hud.tint(p["magenta"], 0.12),
+            border=ai_hud.mix(p["magenta"], p["panel"], 0.45),
+            font=ai_hud.font_mono(9, True), padx=9, pady=3)
+        self.tool_chip.pack(side=tk.LEFT)
+        # Совместимость с прежними тестами: tool_label — подпись чипа.
+        self.tool_label = self.tool_chip.label
+
+        # ---- аргументы одной моно-строкой (обрезаны «…»)
+        self._label(body, "АРГУМЕНТЫ", size=7, color=p["dim"], bold=True).grid(
+            row=3, column=0, sticky="w", pady=(self._px(9), self._px(2)))
+        self.args_label = tk.Label(
+            body, text=("Аргументы: " + self.args_text) if self.args_text
+            else "Аргументы: —",
+            bg=p["panel2"], fg=p["text"], font=ai_hud.font_mono(9),
+            anchor="w", justify="left",
+            padx=self._px(9), pady=self._px(6), highlightthickness=1,
+            highlightbackground=p["border"], bd=0)
+        self.args_label.grid(row=4, column=0, sticky="ew")
 
         # ---- причина
-        reason_text = self.reason or "Причина не указана."
+        self._label(body, "ПРИЧИНА", size=7, color=p["dim"], bold=True).grid(
+            row=5, column=0, sticky="w", pady=(self._px(9), self._px(2)))
         self.reason_label = self._label(
-            self, reason_text, size=9, color=p["text_dim"],
-            wraplength=self._px(470))
-        self.reason_label.grid(row=2, column=0, sticky="ew",
-                               padx=self._px(22), pady=(self._px(8), 0))
+            body, self.reason or "Причина не указана.", size=9,
+            color=p["text"], wraplength=self._px(470))
+        self.reason_label.grid(row=6, column=0, sticky="w")
 
-        # ---- пояснение про доступ к файлам
-        scope = tk.Frame(self, bg=p["surface"])
-        scope.grid(row=3, column=0, sticky="new", padx=self._px(22),
-                   pady=(self._px(8), 0))
+        # ---- предупреждение о доступе вне рабочей папки
+        scope = tk.Frame(body, bg=p["panel"])
+        scope.grid(row=7, column=0, sticky="ew", pady=(self._px(9), 0))
         self.scope_box = tk.Canvas(
             scope, width=self._px(16), height=self._px(16),
-            bg=p["surface"], highlightthickness=0, bd=0)
+            bg=p["panel"], highlightthickness=0, bd=0)
         self.scope_box.pack(side=tk.LEFT, anchor="n", pady=self._px(1))
         self._draw_scope_box()
-        scope_text = tk.Frame(scope, bg=p["surface"])
+        scope_text = tk.Frame(scope, bg=p["panel"])
         scope_text.pack(side=tk.LEFT, fill=tk.X, expand=True,
                         padx=(self._px(8), 0))
         self.scope_label = tk.Label(
             scope_text, text="Доступ к файлам вне рабочей папки",
-            bg=p["surface"], fg=(p["warning"] if self.outside else p["text_dim"]),
-            font=self._font(9, True), anchor="w")
+            bg=p["panel"], fg=(p["amber"] if self.outside else p["muted"]),
+            font=ai_hud.font_text(9, True), anchor="w")
         self.scope_label.pack(anchor="w")
         self.scope_hint = self._label(
             scope_text,
             ("Инструмент может читать и менять файлы за пределами выбранной папки."
              if self.outside else
              "Инструмент работает внутри выбранной рабочей папки."),
-            size=8, color=p["text_faint"], wraplength=self._px(440))
+            size=8, color=p["dim"], wraplength=self._px(440))
         self.scope_hint.pack(anchor="w")
 
-        # ---- кнопки
-        actions = tk.Frame(self, bg=p["surface"])
-        actions.grid(row=4, column=0, sticky="ew", padx=self._px(20),
-                     pady=(self._px(12), self._px(16)))
-        self.btn_allow = GradientButton(
-            actions, p, text="Разрешить", icon="check", height=self._px(40),
-            command=lambda: self.choose("once"))
+        # ---- кнопки: разрешить / на сегодня / запретить
+        actions = tk.Frame(body, bg=p["panel"])
+        actions.grid(row=8, column=0, sticky="ew", pady=(self._px(13), 0))
+        self.btn_allow = ai_hud.HudButton(
+            actions, self._scale, "РАЗРЕШИТЬ", lambda: self.choose("once"),
+            variant="primary", accent=p["lime"], height=self._px(34),
+            padx=14, font=ai_hud.font_mono(9, True), bg=p["panel"])
         self.btn_allow.pack(side=tk.LEFT)
         self.btn_once = self.btn_allow
-        self.btn_today = tk.Button(
-            actions, text="Разрешить на сегодня", command=lambda: self.choose("today"),
-            bd=0, relief="flat", cursor="hand2", bg=p["surface_alt"],
-            fg=p["accent"], activebackground=p["surface_hi"],
-            activeforeground=p["accent_hi"], font=self._font(9, True),
-            padx=self._px(12), pady=self._px(8), highlightthickness=0,
-            takefocus=0)
-        self.btn_today.pack(side=tk.LEFT, padx=(self._px(8), 0))
-        self.btn_reject = tk.Button(
-            actions, text="Запретить", command=lambda: self.choose("reject"),
-            bd=0, relief="flat", cursor="hand2", bg=p["surface_alt"],
-            fg=p["danger"], activebackground=_blend_hex(p["danger"], p["surface"], 0.2),
-            activeforeground="#ffffff", font=self._font(9),
-            padx=self._px(14), pady=self._px(8), highlightthickness=0,
-            takefocus=0)
+        self.btn_today = ai_hud.HudButton(
+            actions, self._scale, "НА СЕГОДНЯ", lambda: self.choose("today"),
+            variant="ghost", accent=p["cyan"], height=self._px(34),
+            padx=12, font=ai_hud.font_mono(9, True), fg=p["cyan"],
+            bg=p["panel"])
+        self.btn_today.pack(side=tk.LEFT, padx=(self._px(7), 0))
+        self.btn_reject = ai_hud.HudButton(
+            actions, self._scale, "ЗАПРЕТИТЬ", lambda: self.choose("reject"),
+            variant="danger", height=self._px(34), padx=12,
+            font=ai_hud.font_mono(9, True), bg=p["panel"])
         self.btn_reject.pack(side=tk.RIGHT)
+        self._label(actions, "Esc — запретить · Enter — разрешить",
+                    size=7, color=p["dim"]).pack(side=tk.RIGHT,
+                                                  padx=(0, self._px(9)))
 
     def _draw_scope_box(self):
         p = self.p
@@ -1271,14 +1301,14 @@ class _ApprovalDialog(tk.Toplevel):
             self.scope_box.delete("all")
             self.scope_box.create_rectangle(
                 1, 1, size, size,
-                outline=(p["warning"] if self.outside else p["border"]),
-                fill=(_blend_hex(p["warning"], p["surface"], 0.18)
-                      if self.outside else p["surface_alt"]))
+                outline=(p["amber"] if self.outside else p["border"]),
+                fill=(ai_hud.tint(p["amber"], 0.18)
+                      if self.outside else p["panel2"]))
             if self.outside:
                 self.scope_box.create_line(
                     self._px(3), self._px(8), self._px(6), self._px(11),
                     self._px(12), self._px(4),
-                    fill=p["warning"], width=max(1, self._px(1)))
+                    fill=p["amber"], width=max(1, self._px(1)))
         except tk.TclError:
             pass
 
@@ -1324,6 +1354,96 @@ class _ApprovalDialog(tk.Toplevel):
 def _short_args(args, limit=90):
     """Аргументы инструмента в одну короткую строку для карточки."""
     return _one_line(args, limit)
+
+
+class _Wordmark(tk.Frame):
+    """Вордмарк ``ECO BURO AI``: обычное начертание + крупный градиентный AI.
+
+    Tk не умеет градиент в тексте, поэтому ``AI`` рисуется на Canvas по
+    буквам: ``A`` ближе к циану, ``I`` — к магенте, а вокруг каждой буквы
+    лежат приглушённые копии-ореолы. Это дешёвая имитация свечения без
+    Pillow и без реального blur.
+    """
+
+    ECO_TEXT = "ECO BURO"
+    AI_TEXT = "AI"
+
+    def __init__(self, parent, scale=1.0, bg=ai_hud.PANEL):
+        super().__init__(parent, bg=bg)
+        self.scale = max(0.75, float(scale or 1.0))
+        self._bg = bg
+        self.eco_size = 13
+        self.ai_size = 18                     # на 5 pt крупнее «ECO BURO»
+        self.eco_font = ai_hud.font_text(self.eco_size, False)
+        self.ai_font = ai_hud.font_head(self.ai_size, True)
+        self.ai_colors = (ai_hud.CYAN, ai_hud.MAGENTA)
+        self.eco_label = tk.Label(
+            self, text=self.ECO_TEXT, bg=bg, fg=ai_hud.TEXT,
+            font=self.eco_font, anchor="w", bd=0)
+        self.eco_label.pack(side=tk.LEFT, padx=(0, self._px(7)))
+        self.ai_canvas = tk.Canvas(
+            self, bg=bg, highlightthickness=0, bd=0, takefocus=0)
+        self.ai_canvas.pack(side=tk.LEFT)
+        self._draw_ai()
+
+    def _px(self, value):
+        return max(1, int(round(value * self.scale)))
+
+    def _draw_ai(self):
+        try:
+            font = tkfont.Font(font=self.ai_font)
+        except (tk.TclError, TypeError):
+            font = None
+        heights = []
+        if font is not None:
+            try:
+                heights.append(int(font.metrics("linespace")))
+            except tk.TclError:
+                pass
+        height = max(self._px(24), (heights[0] if heights else self._px(24)))
+        widths = []
+        for char in self.AI_TEXT:
+            try:
+                widths.append(int(font.measure(char)) if font is not None else 14)
+            except tk.TclError:
+                widths.append(14)
+        width = max(self._px(18), sum(widths) + self._px(4))
+        try:
+            self.ai_canvas.configure(width=width, height=height)
+            self.ai_canvas.delete("all")
+            total = self.AI_TEXT or "AI"
+            x = self._px(1)
+            for index, char in enumerate(total):
+                if len(total) > 1:
+                    t = index / float(len(total) - 1)
+                else:
+                    t = 0.5
+                color = ai_hud.mix(self.ai_colors[0], self.ai_colors[1], t)
+                # Ореол: те же буквы на ±1 px и приглушённые к фону.
+                halo = ai_hud.mix(self._bg, color, 0.35)
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    self.ai_canvas.create_text(
+                        x + dx, height / 2 + dy, text=char, anchor="w",
+                        font=self.ai_font, fill=halo, tags="ai_glow")
+                self.ai_canvas.create_text(
+                    x, height / 2, text=char, anchor="w",
+                    font=self.ai_font, fill=color, tags="ai_char")
+                x += widths[index]
+            # Тонкая световая линия под AI — «лёгкая подсветка» без blur.
+            self.ai_canvas.create_line(
+                self._px(1), height - self._px(1), x, height - self._px(1),
+                fill=ai_hud.mix(ai_hud.MAGENTA, ai_hud.PANEL, 0.45),
+                tags="ai_glow", width=1)
+        except tk.TclError:
+            pass
+
+    def drawn_colors(self):
+        """Цвета букв на Canvas — для тестов формата вордмарка."""
+        try:
+            return [self.ai_canvas.itemcget(item, "fill")
+                    for item in self.ai_canvas.find_withtag("ai_char")]
+        except tk.TclError:
+            return []
 
 
 class AiChatPanel(tk.Frame):
@@ -1400,6 +1520,28 @@ class AiChatPanel(tk.Frame):
         self._window_fitted = False
         self._inspector_open = True
         self._inspector_job = None
+
+        # ---- скан-линии и анимации (пункт 4 плана)
+        # Скан-линии включены по умолчанию; состояние живёт в конфиге
+        # ``ai_scanlines``. Пульсация точки «Думает…» уважает ``anim_level``:
+        # при выключенных анимациях точка статична.
+        self._scanlines = True
+        self.scanlines_enabled = True
+        self._animations = True
+        if self._config is not None:
+            try:
+                self._scanlines = bool(self._config.get("ai_scanlines", True))
+                level = str(self._config.get("anim_level", "full") or "full")
+                self._animations = (level != "off"
+                                    and bool(self._config.get("animations", True)))
+            except Exception:
+                self._scanlines = True
+                self._animations = True
+        self.scanlines_enabled = bool(self._scanlines)
+        self.animations_enabled = bool(self._animations)
+        self._pulse_job = None
+        self._pulse_step = 0
+        self._pulse_active = False
 
         # ---- показатели инспектора «Пульт»
         # За ход: вход/выход берём из usage движка, «списано» — по разнице
@@ -1632,14 +1774,8 @@ class AiChatPanel(tk.Frame):
 
         self._build_composer(center)
 
-        # Правовой дисклеймер: короткой строкой под композером.
-        self.warning = tk.Label(
-            center, text=WARNING, bg=p["bg"], fg=p["dim"],
-            font=self._mono(7), anchor="w", justify="left",
-            wraplength=self._px(560))
-        self.warning.grid(row=4, column=0, sticky="ew", padx=self._px(18),
-                          pady=(self._px(3), self._px(7)))
-
+        # Подпись под композером убрана: короткая строка о том, где
+        # выполняются инструменты, живёт в «Пульте» (секция ИНСТРУМЕНТЫ).
         self._build_inspector(body)
         self._build_statusbar()
         # Состояние «Пульта» (свёрнут/развёрнут) — из ai_mode.json/конфига.
@@ -1681,16 +1817,13 @@ class AiChatPanel(tk.Frame):
 
         titles = tk.Frame(left, bg=p["panel"])
         titles.pack(side=tk.LEFT)
-        self.title_label = tk.Label(
-            titles, text="ECO BURO · AI", bg=p["panel"], fg=p["text"],
-            font=self._head(13), anchor="w")
-        self.title_label.pack(anchor="w")
-        # Вордмарк и есть заголовок окна; алиас оставлен для старых тестов.
+        # Вордмарк: «ECO BURO» обычным начертанием и крупный AI с градиентом.
+        # Строка-подпись под ним убрана — заголовок говорит сам за себя.
+        self.wordmark = _Wordmark(titles, self._scale, bg=p["panel"])
+        self.wordmark.pack(anchor="w")
+        self.title_label = self.wordmark.eco_label
         self.brand_label = self.title_label
-        self.subtitle_label = tk.Label(
-            titles, text=CHAT_SUBTITLE, bg=p["panel"], fg=p["muted"],
-            font=self._mono(7), anchor="w")
-        self.subtitle_label.pack(anchor="w")
+        self.ai_label = self.wordmark.ai_canvas
 
         self.mode_switch = _ModeSwitch(self.topbar, self, self.set_mode)
         self.mode_switch.grid(row=0, column=1)
@@ -1928,14 +2061,62 @@ class AiChatPanel(tk.Frame):
             step = self._px(32)
             if width <= 1 or height <= 1:
                 return
-            if (width, height) == self._grid_size:
+            state = (width, height, bool(self._scanlines))
+            if state == self._grid_size:
                 return
-            self._grid_size = (width, height)
+            self._grid_size = state
             ai_hud.paint_grid(self.feed_grid, width, height, step=step,
                               color=self.p["grid"])
+            if self._scanlines:
+                ai_hud.paint_scanlines(
+                    self.feed_grid, width, height, step=ai_hud.SCAN_STEP,
+                    color_a=ai_hud.SCAN_A, color_b=ai_hud.SCAN_B)
+            else:
+                self.feed_grid.delete("scanlines")
             self.feed_grid.lower()
         except tk.TclError:
             pass
+
+    # ------------------------------------------------ скан-линии (пункт 4)
+    def set_scanlines(self, enabled, save=True):
+        """Включить/выключить скан-линии и запомнить выбор в конфиге."""
+        self._scanlines = bool(enabled)
+        self.scanlines_enabled = self._scanlines
+        self._render_scanline_controls()
+        # Форсируем перерисовку: сигнатура кэша включает флаг линий.
+        self._grid_size = (0, 0)
+        self._schedule_feed_grid()
+        if save and self._config is not None:
+            try:
+                self._config["ai_scanlines"] = bool(self._scanlines)
+                self._config.save()
+            except Exception:
+                pass
+        return self._scanlines
+
+    def toggle_scanlines(self):
+        return self.set_scanlines(not self._scanlines)
+
+    def _render_scanline_controls(self):
+        btn = getattr(self, "btn_scanlines", None)
+        if btn is None:
+            return
+        try:
+            btn.set_text("СКАН-ЛИНИИ: " + ("ВКЛ" if self._scanlines else "ВЫКЛ"))
+            btn._fg = self.p["magenta"] if self._scanlines else self.p["dim"]
+            btn._accent = self.p["magenta"] if self._scanlines else self.p["border"]
+            btn._draw()
+        except (tk.TclError, AttributeError):
+            pass
+        hint = getattr(self, "scanlines_hint", None)
+        if hint is not None:
+            try:
+                hint.configure(
+                    text=("имитация ЭЛТ · шаг 3 px · ~4 %"
+                          if self._scanlines else "выключено — читать проще"),
+                    fg=self.p["dim"])
+            except tk.TclError:
+                pass
 
     def _install_wheel(self):
         """Развесить колесо по зонам один раз (повторный вызов безопасен)."""
@@ -2037,8 +2218,9 @@ class AiChatPanel(tk.Frame):
     def _on_center_configure(self, event):
         """Переносы длинных подписей считаем от реальной ширины центра."""
         width = max(180, int(event.width) - self._px(36))
-        for widget, reserve in ((self.warning, 0),
-                                (self.banner_text, self._px(130))):
+        for widget, reserve in ((self.banner_text, self._px(130)),):
+            if widget is None:
+                continue
             try:
                 widget.configure(wraplength=max(120, width - reserve))
             except (tk.TclError, AttributeError):
@@ -2078,11 +2260,20 @@ class AiChatPanel(tk.Frame):
             self.agent_bar, text="", bg=p["panel"], fg=p["muted"],
             font=self._mono(8), anchor="w")
         self.workspace_label.grid(row=0, column=1, sticky="ew")
+        self.agent_status_box = tk.Frame(self.agent_bar, bg=p["panel"])
+        self.agent_status_box.grid(row=0, column=2, sticky="e",
+                                   padx=(self._px(6), 0))
+        # Пульсирующая точка «Думает…»: маленький Canvas, который после
+        # перерисовывается по таймеру (см. _pulse_tick).
+        self.agent_status_dot = tk.Canvas(
+            self.agent_status_box, width=self._px(12), height=self._px(12),
+            bg=p["panel"], highlightthickness=0, bd=0, takefocus=0)
+        self.agent_status_dot.pack(side=tk.LEFT, padx=(0, self._px(4)))
+        self._draw_status_dot(self.p["cyan"], 2)
         self.agent_status = tk.Label(
-            self.agent_bar, text="Готов", bg=p["panel"], fg=p["muted"],
+            self.agent_status_box, text="Готов", bg=p["panel"], fg=p["muted"],
             font=self._mono(8, True), anchor="e")
-        self.agent_status.grid(row=0, column=2, sticky="e",
-                               padx=(self._px(6), 0))
+        self.agent_status.pack(side=tk.LEFT)
         self.btn_workspace = ai_hud.HudButton(
             self.agent_bar, self._scale, "СМЕНИТЬ", self.change_workspace,
             variant="subtle", height=self._px(20), padx=6,
@@ -2166,15 +2357,20 @@ class AiChatPanel(tk.Frame):
 
     def _on_input_focus(self, _event=None):
         try:
-            self.composer.set_border(self.p["cyan"])
+            # Двухслойное свечение рамки + магентовая кнопка отправки:
+            # акценты активных элементов — магента, данные остаются цианом.
+            self.composer.set_glow(self.p["cyan"])
+            self.btn_send.set_accent(self.p["magenta"])
         except (tk.TclError, AttributeError):
             pass
 
     def _on_input_blur(self, _event=None):
         try:
+            self.composer.clear_glow()
             self.composer.set_border(
                 ai_hud.mix(ai_hud.mode_color(self._mode),
                            self.p["border"], 0.45))
+            self.btn_send.set_accent(self.p["cyan"])
         except (tk.TclError, AttributeError):
             pass
 
@@ -2374,7 +2570,7 @@ class AiChatPanel(tk.Frame):
         self._inspector_body = body
 
         # ---- СЕССИЯ
-        section = ai_hud.Section(body, self._scale, "СЕССИЯ", color=p["cyan"])
+        section = ai_hud.Section(body, self._scale, "СЕССИЯ", color=p["magenta"])
         section.pack(fill=tk.X, pady=(0, self._px(6)))
         self.insp_session_id = ai_hud.StatRow(
             section.body, self._scale, "ID", "—")
@@ -2399,7 +2595,7 @@ class AiChatPanel(tk.Frame):
         # Список из state["models"]: одна модель — неизменяемая строка с ценой,
         # несколько — кликабельные строки. Выбор хранится в конфиге (ai_model)
         # и передаётся в AgentEngine(model=...).
-        section = ai_hud.Section(body, self._scale, "МОДЕЛЬ", color=p["cyan"])
+        section = ai_hud.Section(body, self._scale, "МОДЕЛЬ", color=p["magenta"])
         section.pack(fill=tk.X, pady=(0, self._px(6)))
         self.insp_models_frame = tk.Frame(section.body, bg=p["panel"])
         self.insp_models_frame.pack(fill=tk.X)
@@ -2433,9 +2629,24 @@ class AiChatPanel(tk.Frame):
         self.insp_thinking_hint.pack(fill=tk.X, pady=(self._px(3), 0))
         self._render_thinking_controls()
 
+        # ---- ВИД: скан-линии ленты (включаются/выключаются на лету)
+        section = ai_hud.Section(body, self._scale, "ВИД", color=p["magenta"])
+        section.pack(fill=tk.X, pady=(0, self._px(6)))
+        self.btn_scanlines = ai_hud.HudButton(
+            section.body, self._scale, "СКАН-ЛИНИИ: ВКЛ",
+            self.toggle_scanlines, variant="ghost", height=self._px(24),
+            padx=6, font=self._mono(7, True), fg=p["magenta"],
+            bg=p["panel"])
+        self.btn_scanlines.pack(fill=tk.X)
+        self.scanlines_hint = tk.Label(
+            section.body, text="имитация ЭЛТ · шаг 3 px · ~4 %",
+            bg=p["panel"], fg=p["dim"], font=self._mono(7), anchor="w")
+        self.scanlines_hint.pack(fill=tk.X, pady=(self._px(3), 0))
+        self._render_scanline_controls()
+
         # ---- ТОКЕНЫ
         section = ai_hud.Section(body, self._scale, "ТОКЕНЫ · ХОД",
-                                 color=p["lime"])
+                                 color=p["magenta"])
         section.pack(fill=tk.X, pady=(0, self._px(6)))
         self.insp_turn_in = ai_hud.StatRow(
             section.body, self._scale, "ВХОД", "0")
@@ -2463,7 +2674,7 @@ class AiChatPanel(tk.Frame):
 
         # ---- ИНСТРУМЕНТЫ
         section = ai_hud.Section(body, self._scale, "ИНСТРУМЕНТЫ",
-                                 color=p["amber"])
+                                 color=p["magenta"])
         section.pack(fill=tk.X, pady=(0, self._px(6)))
         self.insp_tools_frame = tk.Frame(section.body, bg=p["panel"])
         self.insp_tools_frame.pack(fill=tk.X)
@@ -2471,6 +2682,13 @@ class AiChatPanel(tk.Frame):
         self.insp_tools_total = tk.Label(
             section.body, text="0 вызовов", bg=p["panel"], fg=p["dim"],
             font=self._mono(7), anchor="w")
+        # Короткая строка вместо подписи под композером: где именно
+        # выполняются инструменты. Текст зависит от режима (см. _apply_mode).
+        self.insp_local_note = tk.Label(
+            section.body, text="инструменты выполняются на этом ПК",
+            bg=p["panel"], fg=p["dim"], font=self._mono(7), anchor="w",
+            justify="left", wraplength=self._px(228))
+        self.insp_local_note.pack(fill=tk.X, pady=(self._px(3), 0))
 
         # ---- ПОДТВЕРЖДЕНИЯ
         section = ai_hud.Section(body, self._scale, "ПОДТВЕРЖДЕНИЯ",
@@ -2491,7 +2709,7 @@ class AiChatPanel(tk.Frame):
         self.insp_approvals_last.pack_forget()
 
         # ---- СВЯЗЬ
-        section = ai_hud.Section(body, self._scale, "СВЯЗЬ", color=p["muted"])
+        section = ai_hud.Section(body, self._scale, "СВЯЗЬ", color=p["magenta"])
         section.pack(fill=tk.X)
         self.insp_server = ai_hud.StatRow(
             section.body, self._scale, "СЕРВЕР", "—")
@@ -3045,19 +3263,13 @@ class AiChatPanel(tk.Frame):
             self.statusbar, text=STATUS_HINT, bg=p["panel"], fg=p["dim"],
             font=self._mono(7), anchor="center")
         self.status_hint.grid(row=0, column=1, sticky="ew")
-        self.status_right = tk.Label(
-            self.statusbar,
-            text=f"ECO BURO SYSTEM {APP_VERSION} · {DEFAULT_AGENT_MODEL.upper()}",
-            bg=p["panel"], fg=p["muted"], font=self._mono(7), anchor="e")
-        self.status_right.grid(row=0, column=2, sticky="e",
-                               padx=(0, self._px(12)))
+        # Правая часть («ECO BURO SYSTEM … · DEEPSEEK-FLASH») убрана: версия
+        # и модель живут в «Пульте», а статус-строка — только состояние и
+        # подсказки, без дублирования.
 
     def _update_statusbar(self):
-        """Правая часть статус-строки: версия и фактическая модель."""
+        """Левая часть статус-строки: фактическое состояние рантайма."""
         try:
-            self.status_right.configure(
-                text=(f"ECO BURO SYSTEM {APP_VERSION} · "
-                      f"{self._agent_model().upper()}"))
             runtime = self._runtime_state
             self.status_left.configure(
                 text=f"DSH · sdk · runtime {runtime}",
@@ -3146,23 +3358,33 @@ class AiChatPanel(tk.Frame):
     def _build_chat_row(self, parent, chat, active):
         """Строка сессии: заголовок, время и «≈ токены» моно, левая неон-полоса.
 
-        Активная строка получает двухпиксельную циановую полосу слева и
-        подложку panel2; при наведении подсвечивается бордер.
+        Активная строка получает магентовую полосу слева, магентовую подложку
+        и двухслойную рамку: внешняя тёмная + внутренняя магентовая (свечение
+        без blur). При наведении подсвечивается внешний бордер.
         """
         p = self.p
         chat_id = chat.get("id")
         selected = chat_id == active
-        bg = ai_hud.tint(p["cyan"], 0.10) if selected else p["panel"]
-        border = p["cyan"] if selected else p["panel"]
+        bg = ai_hud.tint(p["magenta"], 0.10) if selected else p["panel"]
+        outer_border = (ai_hud.mix(p["magenta"], p["bg"], 0.55)
+                        if selected else p["panel"])
         row = tk.Frame(parent, bg=bg, cursor="hand2", highlightthickness=1,
-                       highlightbackground=border, bd=0)
+                       highlightbackground=outer_border, bd=0)
         row.pack(fill=tk.X, padx=self._px(5), pady=self._px(2))
 
-        bar = tk.Frame(row, bg=p["cyan"] if selected else bg,
+        # Внутренний слой свечения: горит только у активного чата.
+        glow = tk.Frame(
+            row, bg=bg, cursor="hand2",
+            highlightthickness=(1 if selected else 0),
+            highlightbackground=(p["magenta"] if selected else bg), bd=0)
+        glow.pack(fill=tk.BOTH, expand=True, padx=self._px(1),
+                  pady=self._px(1))
+
+        bar = tk.Frame(glow, bg=p["magenta"] if selected else bg,
                        width=self._px(2))
         bar.pack(side=tk.LEFT, fill=tk.Y)
 
-        body = tk.Frame(row, bg=bg, cursor="hand2")
+        body = tk.Frame(glow, bg=bg, cursor="hand2")
         body.pack(side=tk.LEFT, fill=tk.X, expand=True,
                   padx=(self._px(7), self._px(6)),
                   pady=(self._px(4), self._px(4)))
@@ -3192,7 +3414,7 @@ class AiChatPanel(tk.Frame):
             except tk.TclError:
                 pass
 
-        for widget in (row, bar, body, title, meta):
+        for widget in (row, glow, bar, body, title, meta):
             widget.bind("<Button-1>",
                         lambda _event, cid=chat_id: self.activate_chat(cid))
             # Правый клик — контекстное меню именно этого чата.
@@ -3202,13 +3424,14 @@ class AiChatPanel(tk.Frame):
             widget.bind("<Enter>", hover, add="+")
             widget.bind("<Leave>", lambda _e: hover(on=False), add="+")
             self._bind_wheel(widget, "chats")
-        return {"id": chat_id, "row": row, "title": title, "time": meta,
+        return {"id": chat_id, "row": row, "glow": glow, "bar": bar,
+                "title": title, "time": meta,
                 "mode": chat.get("mode") or MODE_CHAT}
 
     def _update_chat_section_headers(self):
-        """Заголовок активного режима — неоновый, второй — приглушённый."""
+        """Заголовок активного режима — магентовый, второй — приглушённый."""
         for mode_key, header in getattr(self, "chat_section_headers", {}).items():
-            color = ai_hud.mode_color(mode_key)
+            color = self.p["magenta"]
             active = mode_key == self._mode
             try:
                 header.configure(fg=(color if active else self.p["dim"]))
@@ -3889,9 +4112,11 @@ class AiChatPanel(tk.Frame):
         agent = mode == MODE_AGENT
         try:
             self.mode_switch.set_mode(mode)
-            self.subtitle_label.configure(
-                text=AGENT_SUBTITLE if agent else CHAT_SUBTITLE)
-            self.warning.configure(text=AGENT_WARNING if agent else WARNING)
+            # Короткая строка о том, где выполняются инструменты, — в
+            # «Пульте», вместо прежней подписи под композером.
+            self.insp_local_note.configure(
+                text=("инструменты выполняются на этом ПК" if agent
+                      else "сообщения идут через сервер Eco Buro System"))
             # Неоновая полоса композера окрашивается в цвет режима.
             self.composer.set_border(
                 ai_hud.mix(ai_hud.mode_color(mode), self.p["border"], 0.45))
@@ -4356,6 +4581,63 @@ class AiChatPanel(tk.Frame):
                 text=text, fg=color or self.p["text_dim"])
         except tk.TclError:
             pass
+        # Точка пульсирует только в «Думает…» и только при включённых
+        # анимациях. В остальных состояниях она статична.
+        if str(text or "").startswith("Думает"):
+            self._start_status_pulse()
+        else:
+            self._stop_status_pulse()
+
+    # -------------------------------------------- пульсирующая точка (п. 4)
+    def _draw_status_dot(self, color, radius):
+        """Перерисовать точку статуса: ореол + ядро, без blur (Tk не умеет)."""
+        canvas = getattr(self, "agent_status_dot", None)
+        if canvas is None:
+            return
+        try:
+            width = max(1, canvas.winfo_width())
+            height = max(1, canvas.winfo_height())
+            if width <= 1:
+                width = height = self._px(12)
+            canvas.delete("all")
+            ai_hud.draw_dot(canvas, width / 2.0, height / 2.0, color,
+                            radius=max(1, self._px(radius)), glow=True)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _start_status_pulse(self):
+        self._pulse_active = True
+        if not self._animations or self._closed:
+            # Анимации выключены — показываем спокойную точку.
+            self._draw_status_dot(self.p["muted"], 2)
+            return
+        if self._pulse_job is None:
+            self._pulse_step = 0
+            self._pulse_tick()
+
+    def _stop_status_pulse(self):
+        self._pulse_active = False
+        job, self._pulse_job = self._pulse_job, None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._draw_status_dot(self.p["muted"], 2)
+
+    def _pulse_tick(self):
+        self._pulse_job = None
+        if (self._closed or not self._pulse_active
+                or not self._animations):
+            return
+        self._pulse_step = (self._pulse_step + 1) % 24
+        phase = (1.0 - math.cos(2.0 * math.pi * self._pulse_step / 24.0)) / 2.0
+        color = ai_hud.mix(self.p["cyan"], self.p["magenta"], phase)
+        self._draw_status_dot(color, 2.0 + 2.0 * phase)
+        try:
+            self._pulse_job = self.after(90, self._pulse_tick)
+        except tk.TclError:
+            self._pulse_job = None
 
     # ------------------------------------------- индикатор хода (секунды)
     def _agent_begin_phase(self, phase, reset=False):
@@ -6067,7 +6349,7 @@ class AiChatPanel(tk.Frame):
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
                      "_agent_job", "_agent_ui_job", "_agent_tick_job",
                      "_grid_job", "_geometry_job", "_inspector_job",
-                     "_scroll_job"):
+                     "_pulse_job", "_scroll_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -6092,7 +6374,15 @@ class AiChatPanel(tk.Frame):
 
 
 class _TopupDialog(tk.Toplevel):
-    """Пополнение баланса: реквизиты, сумма, заявка, история заявок."""
+    """Пополнение баланса в HUD-стиле.
+
+    Панель с уголками, крупная сумма, быстрые кнопки, живой расчёт токенов,
+    реквизиты в моно-блоке с копированием и список последних заявок с
+    цветными статусами. Ошибки показываются строкой внутри диалога — никаких
+    модальных окон. Окно целиком тёмное, включая заголовок и поля ввода.
+    """
+
+    QUICK_AMOUNTS = (500, 1000, 3000)
 
     def __init__(self, panel):
         super().__init__(panel)
@@ -6102,13 +6392,14 @@ class _TopupDialog(tk.Toplevel):
         self._busy = False
         self._q = queue.Queue()
         self._job = None
+        self._toast_job = None
         self._requests = []
+        self.request_rows = []
         self._scale = panel._scale
+        self._tariff = 150
 
-        self.title("Пополнить баланс — AI-ассистент")
-        # фон = surface, как у панели: GradientButton рисует подложку того же
-        # цвета, и вокруг кнопки не появляется чужой прямоугольник
-        self.configure(bg=self.p["surface"])
+        self.title("Пополнение баланса — AI-ассистент")
+        self.configure(bg=self.p["bg"])
         try:
             self.transient(panel.winfo_toplevel())
         except tk.TclError:
@@ -6119,19 +6410,19 @@ class _TopupDialog(tk.Toplevel):
         self._apply_state(panel.ai_state)
 
         self.update_idletasks()
-        width = max(self._px(500), self.winfo_reqwidth())
-        height = max(self._px(520), self.winfo_reqheight())
+        width = max(self._px(560), self.winfo_reqwidth())
+        height = max(self._px(600), self.winfo_reqheight())
         try:
             screen_w = self.winfo_screenwidth()
             screen_h = self.winfo_screenheight()
-            width = min(width, int(screen_w * 0.92))
-            height = min(height, int(screen_h * 0.88))
+            width = min(width, int(screen_w * 0.94))
+            height = min(height, int(screen_h * 0.9))
             x = max(0, panel.winfo_rootx() + (panel.winfo_width() - width) // 2)
             y = max(0, panel.winfo_rooty() + (panel.winfo_height() - height) // 2)
         except tk.TclError:
             x = y = 0
         self.geometry(f"{width}x{height}+{x}+{y}")
-        self.minsize(min(width, self._px(460)), min(height, self._px(440)))
+        self.minsize(min(width, self._px(500)), min(height, self._px(520)))
         try:
             schedule_dark_titlebar(self, dark=True, caption_color=self.p["bg"],
                                    text_color=self.p["text"],
@@ -6153,119 +6444,171 @@ class _TopupDialog(tk.Toplevel):
                 else (self.panel._family, size))
 
     def _label(self, parent, text, size=9, color=None, bold=False, **kwargs):
-        return tk.Label(parent, text=text, bg=kwargs.pop("bg", self.p["surface"]),
-                        fg=color or self.p["text_dim"], font=self._font(size, bold),
+        return tk.Label(parent, text=text, bg=kwargs.pop("bg", self.p["panel"]),
+                        fg=color or self.p["muted"], font=self._font(size, bold),
                         anchor=kwargs.pop("anchor", "w"),
-                        justify=kwargs.pop("justify", "left"), **kwargs)
+                        justify=kwargs.pop("justify", "left"), bd=0, **kwargs)
 
     # ---------------------------------------------------------------- вид
     def _build(self):
         p = self.p
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(4, weight=1)
+        self.panel_frame = ai_hud.HudPanel(
+            self, self._scale, bg=p["panel"], border=p["border"],
+            brackets=True)
+        self.panel_frame.pack(fill=tk.BOTH, expand=True,
+                              padx=self._px(10), pady=self._px(10))
+        body = tk.Frame(self.panel_frame.content, bg=p["panel"])
+        body.pack(fill=tk.BOTH, expand=True,
+                  padx=self._px(16), pady=self._px(12))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(6, weight=1)
 
-        head = tk.Frame(self, bg=p["surface"])
-        head.grid(row=0, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(16), 0))
-        tk.Label(head, text="Пополнить баланс", bg=p["surface"], fg=p["text"],
-                 font=self._font(17, True)).pack(anchor="w")
-        tk.Label(head, text="Переведите сумму и создайте заявку — администратор "
-                            "подтвердит оплату.",
-                 bg=p["surface"], fg=p["text_dim"], font=self._font(9)).pack(
-                     anchor="w", pady=(self._px(2), 0))
+        # ---- заголовок и баланс
+        head = tk.Frame(body, bg=p["panel"])
+        head.grid(row=0, column=0, sticky="ew")
+        head.grid_columnconfigure(0, weight=1)
+        self.heading = tk.Label(
+            head, text="ПОПОЛНЕНИЕ", bg=p["panel"], fg=p["text"],
+            font=ai_hud.font_head(15), anchor="w")
+        self.heading.grid(row=0, column=0, sticky="w")
+        self.balance_top = tk.Label(
+            head, text="—", bg=p["panel"], fg=p["cyan"],
+            font=ai_hud.font_mono(8, True), anchor="e")
+        self.balance_top.grid(row=0, column=1, sticky="e")
+        self._label(body, "Переведите сумму и создайте заявку — администратор "
+                          "подтвердит оплату.", size=8,
+                    color=p["dim"]).grid(row=1, column=0, sticky="w",
+                                         pady=(self._px(2), 0))
 
-        # ---- реквизиты
-        details_card = tk.Frame(self, bg=p["surface_alt"],
-                                highlightthickness=1,
-                                highlightbackground=p["border"])
-        details_card.grid(row=1, column=0, sticky="ew", padx=self._px(20),
-                          pady=(self._px(10), 0))
-        self._label(details_card, "РЕКВИЗИТЫ ДЛЯ ОПЛАТЫ", size=8,
-                    color=p["text_faint"], bold=True,
-                    bg=p["surface_alt"]).pack(
-                        anchor="w", padx=self._px(12), pady=(self._px(8), 0))
-        self.details_label = self._label(
-            details_card, NO_DETAILS, size=10, color=p["text"],
-            bg=p["surface_alt"], wraplength=self._px(470))
-        self.details_label.pack(anchor="w", padx=self._px(12),
-                                pady=(self._px(2), self._px(9)))
-
-        # ---- сумма
-        form = tk.Frame(self, bg=p["surface"])
-        form.grid(row=2, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(10), 0))
-        form.grid_columnconfigure(1, weight=1)
-        self._label(form, "Сумма, ₽", size=9, color=p["text_dim"]).grid(
-            row=0, column=0, sticky="w", padx=(0, self._px(10)))
+        # ---- крупная сумма
+        amount_row = tk.Frame(body, bg=p["panel"])
+        amount_row.grid(row=2, column=0, sticky="ew", pady=(self._px(10), 0))
         self.amount_entry = tk.Entry(
-            form, width=10, bd=0, relief="flat",
-            bg=p["surface_alt"], fg=p["text"], insertbackground=p["text"],
-            highlightthickness=1, highlightbackground=p["border"],
-            highlightcolor=p["accent"], font=self._font(10))
+            amount_row, width=8, bd=0, relief="flat", justify="right",
+            bg=p["panel2"], fg=p["text"], insertbackground=p["cyan"],
+            selectbackground=ai_hud.tint(p["magenta"], 0.35),
+            selectforeground=p["text"], highlightthickness=1,
+            highlightbackground=p["border"], highlightcolor=p["magenta"],
+            font=ai_hud.font_head(24))
+        self.amount_entry.pack(side=tk.LEFT, ipady=self._px(4))
         self.amount_entry.insert(0, "300")
-        self.amount_entry.grid(row=0, column=1, sticky="w")
-        # Никаких tk.StringVar: Tk-переменные, дожившие до сборки мусора в
-        # рабочем потоке, роняют процесс на Tcl_AsyncDelete (см. журнал тестов).
+        tk.Label(amount_row, text="₽", bg=p["panel"], fg=p["lime"],
+                 font=ai_hud.font_head(18)).pack(side=tk.LEFT,
+                                                 padx=(self._px(7), 0))
+        # Без StringVar: Tk-переменные, пережившие окно, роняют процесс на
+        # Tcl_AsyncDelete в фоновом потоке.
         self.amount_entry.bind("<KeyRelease>", lambda _e: self._update_preview())
         self.amount_entry.bind("<FocusOut>", lambda _e: self._update_preview())
-        self.preview = self._label(form, "", size=10, color=icons.NEON["cyan"],
-                                   bold=True)
-        self.preview.grid(row=1, column=0, columnspan=2, sticky="w",
-                          pady=(self._px(6), 0))
 
-        note_row = tk.Frame(form, bg=p["surface"])
-        note_row.grid(row=2, column=0, columnspan=2, sticky="ew",
-                      pady=(self._px(6), 0))
-        self._label(note_row, "Комментарий", size=8,
-                    color=p["text_faint"]).pack(side=tk.LEFT,
-                                                padx=(0, self._px(8)))
+        quick = tk.Frame(body, bg=p["panel"])
+        quick.grid(row=3, column=0, sticky="ew", pady=(self._px(7), 0))
+        self._label(quick, "БЫСТРО", size=7, color=p["dim"], bold=True).pack(
+            side=tk.LEFT, padx=(0, self._px(7)))
+        self.btn_quick = {}
+        for amount, title in ((500, "500"), (1000, "1 000"), (3000, "3 000 ₽")):
+            button = ai_hud.HudButton(
+                quick, self._scale, title,
+                lambda a=amount: self.set_amount(a),
+                variant="ghost", height=self._px(24), padx=8,
+                font=ai_hud.font_mono(8, True), fg=p["cyan"], bg=p["panel"])
+            button.pack(side=tk.LEFT, padx=(0, self._px(5)))
+            self.btn_quick[amount] = button
+
+        self.preview = tk.Label(
+            body, text="", bg=p["panel"], fg=p["lime"],
+            font=ai_hud.font_mono(9, True), anchor="w")
+        self.preview.grid(row=4, column=0, sticky="w", pady=(self._px(6), 0))
+
+        # ---- реквизиты в моно-блоке + копирование
+        details_card = tk.Frame(body, bg=p["panel2"], highlightthickness=1,
+                                highlightbackground=p["border"], bd=0)
+        details_card.grid(row=5, column=0, sticky="ew", pady=(self._px(9), 0))
+        details_card.grid_columnconfigure(0, weight=1)
+        self._label(details_card, "РЕКВИЗИТЫ ДЛЯ ОПЛАТЫ", size=7,
+                    color=p["dim"], bold=True, bg=p["panel2"]).grid(
+                        row=0, column=0, columnspan=2, sticky="w",
+                        padx=self._px(11), pady=(self._px(7), 0))
+        self.details_label = tk.Label(
+            details_card, text=NO_DETAILS, bg=p["panel2"], fg=p["text"],
+            font=ai_hud.font_mono(9), anchor="w", justify="left",
+            wraplength=self._px(360))
+        self.details_label.grid(row=1, column=0, sticky="ew",
+                                padx=self._px(11), pady=(self._px(3),
+                                                         self._px(8)))
+        self.btn_copy = ai_hud.HudButton(
+            details_card, self._scale, "СКОПИРОВАТЬ", self.copy_details,
+            variant="ghost", height=self._px(24), padx=7,
+            font=ai_hud.font_mono(7, True), fg=p["cyan"], bg=p["panel2"])
+        self.btn_copy.grid(row=1, column=1, sticky="ne",
+                           padx=(0, self._px(9)), pady=(self._px(3), 0))
+        self.toast_label = tk.Label(
+            details_card, text="", bg=p["panel2"], fg=p["lime"],
+            font=ai_hud.font_mono(7, True), anchor="e")
+        self.toast_label.grid(row=2, column=1, sticky="e",
+                              padx=(0, self._px(9)), pady=(0, self._px(6)))
+
+        # ---- комментарий
+        note_row = tk.Frame(body, bg=p["panel"])
+        note_row.grid(row=6, column=0, sticky="new", pady=(self._px(8), 0))
+        note_row.grid_columnconfigure(1, weight=1)
+        self._label(note_row, "КОММЕНТАРИЙ", size=7, color=p["dim"],
+                    bold=True).grid(row=0, column=0, sticky="w",
+                                    padx=(0, self._px(8)))
         self.note_entry = tk.Entry(
-            note_row, bd=0, relief="flat", bg=p["surface_alt"], fg=p["text"],
-            insertbackground=p["text"], highlightthickness=1,
-            highlightbackground=p["border"], highlightcolor=p["accent"],
+            note_row, bd=0, relief="flat", bg=p["panel2"], fg=p["text"],
+            insertbackground=p["cyan"],
+            selectbackground=ai_hud.tint(p["magenta"], 0.35),
+            selectforeground=p["text"], highlightthickness=1,
+            highlightbackground=p["border"], highlightcolor=p["magenta"],
             font=self._font(9))
-        self.note_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
-                             ipady=self._px(4))
+        self.note_entry.grid(row=0, column=1, sticky="ew", ipady=self._px(4))
 
-        actions = tk.Frame(self, bg=p["surface"])
-        actions.grid(row=3, column=0, sticky="ew", padx=self._px(20),
-                     pady=(self._px(10), 0))
-        actions.grid_columnconfigure(0, weight=1)
-        self.btn_paid = GradientButton(
-            actions, p, text="Я оплатил", icon="check", height=self._px(40),
-            command=self._pay)
+        # ---- действия и строка ошибки (без модальных окон)
+        actions = tk.Frame(body, bg=p["panel"])
+        actions.grid(row=7, column=0, sticky="ew", pady=(self._px(10), 0))
+        actions.grid_columnconfigure(1, weight=1)
+        self.btn_paid = ai_hud.HudButton(
+            actions, self._scale, "Я ОПЛАТИЛ", self._pay,
+            variant="primary", accent=p["lime"], height=self._px(34),
+            padx=14, font=ai_hud.font_mono(9, True), bg=p["panel"])
         self.btn_paid.grid(row=0, column=0, sticky="w")
-        self.status = self._label(actions, "", size=9, color=p["text_dim"])
-        self.status.grid(row=0, column=1, sticky="w", padx=(self._px(12), 0))
+        self.status = tk.Label(
+            actions, text="", bg=p["panel"], fg=p["muted"],
+            font=self._font(9), anchor="w", justify="left",
+            wraplength=self._px(360))
+        self.status.grid(row=0, column=1, sticky="w", padx=(self._px(10), 0))
 
         # ---- последние заявки
-        requests_card = tk.Frame(self, bg=p["surface"], highlightthickness=1,
-                                 highlightbackground=p["border"])
-        requests_card.grid(row=4, column=0, sticky="nsew", padx=self._px(20),
+        requests_card = tk.Frame(body, bg=p["panel"], highlightthickness=1,
+                                 highlightbackground=p["border"], bd=0)
+        requests_card.grid(row=8, column=0, sticky="nsew",
                            pady=(self._px(10), 0))
         requests_card.grid_columnconfigure(0, weight=1)
         requests_card.grid_rowconfigure(1, weight=1)
-        self._label(requests_card, "ПОСЛЕДНИЕ ЗАЯВКИ", size=8,
-                    color=p["text_faint"], bold=True,
-                    bg=p["surface"]).grid(
-                        row=0, column=0, sticky="w", padx=self._px(12),
-                        pady=(self._px(7), self._px(3)))
+        req_head = tk.Frame(requests_card, bg=p["panel"])
+        req_head.grid(row=0, column=0, sticky="ew", padx=self._px(10),
+                      pady=(self._px(7), self._px(3)))
+        req_head.grid_columnconfigure(1, weight=1)
+        self._label(req_head, "ПОСЛЕДНИЕ ЗАЯВКИ", size=7, color=p["dim"],
+                    bold=True).grid(row=0, column=0, sticky="w")
+        self._label(req_head, "ОЖИДАЕТ · ЗАЧИСЛЕНО · ОТКЛОНЕНО", size=7,
+                    color=p["dim"]).grid(row=0, column=1, sticky="e")
 
-        holder = tk.Frame(requests_card, bg=p["surface"])
-        holder.grid(row=1, column=0, sticky="nsew", padx=self._px(10),
-                    pady=(0, self._px(8)))
+        holder = tk.Frame(requests_card, bg=p["panel"])
+        holder.grid(row=1, column=0, sticky="nsew", padx=self._px(6),
+                    pady=(0, self._px(6)))
         holder.grid_columnconfigure(0, weight=1)
         holder.grid_rowconfigure(0, weight=1)
-        self.req_canvas = tk.Canvas(holder, bg=p["surface"],
+        self.req_canvas = tk.Canvas(holder, bg=p["panel"],
                                     highlightthickness=0, bd=0,
-                                    height=self._px(110))
+                                    height=self._px(120))
         self.req_canvas.grid(row=0, column=0, sticky="nsew")
         req_scroll = ttk.Scrollbar(holder, orient="vertical",
                                    command=self.req_canvas.yview,
                                    style="Vertical.TScrollbar")
         req_scroll.grid(row=0, column=1, sticky="ns", padx=(self._px(2), 0))
         self.req_canvas.configure(yscrollcommand=req_scroll.set)
-        self.req_inner = tk.Frame(self.req_canvas, bg=p["surface"])
+        self.req_inner = tk.Frame(self.req_canvas, bg=p["panel"])
         self._req_window = self.req_canvas.create_window(
             (0, 0), window=self.req_inner, anchor="nw")
         self.req_inner.bind(
@@ -6276,15 +6619,13 @@ class _TopupDialog(tk.Toplevel):
                 self._req_window, width=max(1, e.width)), add="+")
         enable_mousewheel(self.req_canvas)
 
-        bottom = tk.Frame(self, bg=p["surface"])
-        bottom.grid(row=5, column=0, sticky="ew", padx=self._px(20),
-                    pady=(self._px(10), self._px(14)))
-        tk.Button(bottom, text="Закрыть", command=self.close, bd=0,
-                  relief="flat", cursor="hand2", bg=p["surface_alt"],
-                  fg=p["text"], activebackground=p["surface_hi"],
-                  activeforeground=p["text"], font=self._font(9),
-                  padx=self._px(16), pady=self._px(7),
-                  highlightthickness=0, takefocus=0).pack(side=tk.RIGHT)
+        bottom = tk.Frame(body, bg=p["panel"])
+        bottom.grid(row=9, column=0, sticky="ew", pady=(self._px(9), 0))
+        self.btn_close = ai_hud.HudButton(
+            bottom, self._scale, "ЗАКРЫТЬ", self.close, variant="ghost",
+            height=self._px(26), padx=10, font=ai_hud.font_mono(8),
+            fg=p["muted"], bg=p["panel"])
+        self.btn_close.pack(side=tk.RIGHT)
 
         self._update_preview()
 
@@ -6306,6 +6647,13 @@ class _TopupDialog(tk.Toplevel):
             self._tariff = float(state.get("rub_per_million") or 150)
         except (TypeError, ValueError):
             self._tariff = 150
+        balance = state.get("balance")
+        try:
+            self.balance_top.configure(
+                text=("БАЛАНС · " + format_number(balance) + " t"
+                      if balance is not None else "БАЛАНС · —"))
+        except (tk.TclError, AttributeError):
+            pass
         self._update_preview()
         self.refresh_requests(state.get("requests") or [])
 
@@ -6320,38 +6668,56 @@ class _TopupDialog(tk.Toplevel):
         except tk.TclError:
             return
         p = self.p
+        self.request_rows = []
         if not self._requests:
-            self._label(self.req_inner, "Заявок пока нет", size=9,
-                        color=p["text_faint"], bg=p["surface"]).pack(
-                            anchor="w", padx=self._px(2), pady=self._px(4))
+            self._label(self.req_inner, "Заявок пока нет", size=8,
+                        color=p["dim"]).pack(anchor="w",
+                                             padx=self._px(4),
+                                             pady=self._px(4))
             return
         for request in self._requests[:20]:
-            row = tk.Frame(self.req_inner, bg=p["surface"])
-            row.pack(fill=tk.X, pady=self._px(2))
+            status = str(request.get("status") or "").lower()
+            status_text, color_key = STATUS_TEXT.get(
+                status, ((status or "—").upper(), "dim"))
+            color = p.get(color_key, p["dim"])
+            row = tk.Frame(self.req_inner, bg=p["panel2"],
+                           highlightthickness=1,
+                           highlightbackground=p["border"], bd=0)
+            row.pack(fill=tk.X, pady=self._px(2), padx=self._px(2))
+            row.grid_columnconfigure(1, weight=1)
             date = _format_ts(request.get("ts"))
             amount = format_number(request.get("amount_rub"))
             tokens = format_number(request.get("tokens"))
-            status = str(request.get("status") or "").lower()
-            status_text, color_key = STATUS_TEXT.get(
-                status, (status or "—", "text_dim"))
             self._label(row, f"{date} · {amount} ₽" if date else f"{amount} ₽",
-                        size=9, color=p["text"], bg=p["surface"]).pack(
-                            side=tk.LEFT)
-            self._label(row, f"{tokens} токенов", size=8,
-                        color=p["text_faint"], bg=p["surface"]).pack(
-                            side=tk.LEFT, padx=(self._px(10), 0))
-            self._label(row, status_text, size=8,
-                        color=p[color_key], bold=True,
-                        bg=p["surface"]).pack(side=tk.RIGHT)
+                        size=8, color=p["text"], bg=p["panel2"]).grid(
+                            row=0, column=0, sticky="w", padx=self._px(8),
+                            pady=self._px(5))
+            self._label(row, f"{tokens} t", size=7, color=p["dim"],
+                        bg=p["panel2"]).grid(row=0, column=1, sticky="w",
+                                             padx=(self._px(8), 0))
+            status_label = tk.Label(
+                row, text=status_text, bg=ai_hud.tint(color, 0.14),
+                fg=color, font=ai_hud.font_mono(7, True), padx=self._px(6),
+                pady=self._px(1), bd=0)
+            status_label.grid(row=0, column=2, sticky="e",
+                              padx=self._px(8), pady=self._px(3))
+            self.request_rows.append({"row": row, "status": status_text,
+                                      "status_label": status_label,
+                                      "color": color,
+                                      "tokens": tokens})
 
     # ------------------------------------------------------------ сумма
     def get_amount_text(self):
         return self.amount_entry.get()
 
     def set_amount(self, value):
-        """Записать сумму из кода/теста и сразу пересчитать токены."""
+        """Записать сумму (из кнопки/теста) и сразу пересчитать токены."""
+        text = str(value).strip()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits:
+            text = format_number(int(digits))
         self.amount_entry.delete(0, "end")
-        self.amount_entry.insert(0, str(value))
+        self.amount_entry.insert(0, text)
         self._update_preview()
 
     def _amount(self):
@@ -6365,11 +6731,54 @@ class _TopupDialog(tk.Toplevel):
         amount = self._amount()
         if amount <= 0:
             text = "Введите сумму, чтобы увидеть количество токенов"
+            color = self.p["dim"]
         else:
             tokens = tokens_for_rub(amount, getattr(self, "_tariff", 150))
-            text = f"Получите {format_number(tokens)} токенов"
+            text = f"получите {format_number(tokens)} t"
+            color = self.p["lime"]
         try:
-            self.preview.configure(text=text)
+            self.preview.configure(text=text, fg=color)
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ буфер
+    def copy_details(self):
+        """Скопировать реквизиты в буфер и показать тост «Скопировано»."""
+        try:
+            text = str(self.details_label.cget("text") or "").strip()
+        except tk.TclError:
+            return False
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        self._show_toast("Скопировано")
+        return True
+
+    def _show_toast(self, text="Скопировано"):
+        try:
+            self.toast_label.configure(text=str(text))
+        except (tk.TclError, AttributeError):
+            return
+        if self._toast_job is not None:
+            try:
+                self.after_cancel(self._toast_job)
+            except Exception:
+                pass
+            self._toast_job = None
+        try:
+            self._toast_job = self.after(1600, self._hide_toast)
+        except tk.TclError:
+            self._toast_job = None
+
+    def _hide_toast(self):
+        self._toast_job = None
+        if self._closed:
+            return
+        try:
+            self.toast_label.configure(text="")
         except tk.TclError:
             pass
 
@@ -6379,11 +6788,11 @@ class _TopupDialog(tk.Toplevel):
             return
         amount = self._amount()
         if amount <= 0:
-            self._set_status(MESSAGES["bad_amount"], self.p["danger"])
+            self._set_status(MESSAGES["bad_amount"], self.p["red"])
             return
         self._busy = True
         self.btn_paid.set_enabled(False)
-        self._set_status("Создаём заявку…", self.p["text_dim"])
+        self._set_status("Создаём заявку…", self.p["muted"])
         note = self.note_entry.get().strip()
         client, results = self.panel.client, self._q
 
@@ -6417,11 +6826,11 @@ class _TopupDialog(tk.Toplevel):
         self.btn_paid.set_enabled(True)
         if kind == "ok":
             self._set_status("Заявка создана. Ждём подтверждения администратора.",
-                             self.p["success"])
+                             self.p["lime"])
             self._remember_request(payload)
             self.panel.refresh_state()
         else:
-            self._set_status(payload.message, self.p["danger"])
+            self._set_status(payload.message, self.p["red"])
 
     def _remember_request(self, payload):
         """Сразу показываем заявку из ответа, не дожидаясь обновления state."""
@@ -6445,12 +6854,14 @@ class _TopupDialog(tk.Toplevel):
         if self._closed:
             return
         self._closed = True
-        if self._job is not None:
-            try:
-                self.after_cancel(self._job)
-            except Exception:
-                pass
-            self._job = None
+        for job_name in ("_job", "_toast_job"):
+            job = getattr(self, job_name, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, job_name, None)
         try:
             self.grab_release()
         except tk.TclError:

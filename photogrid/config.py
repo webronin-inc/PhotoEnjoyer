@@ -15,6 +15,12 @@ DEFAULTS = {
     "theme": "dark",                # dark | light
     "animations": True,             # анимации интерфейса (старый флаг)
     "anim_level": "full",           # full | soft | off
+    # Окно AI: режим, модель, глубокое мышление и скан-линии. Ключи лежат
+    # в DEFAULTS, чтобы тип значения проверялся при загрузке конфига.
+    "ai_mode": "chat",              # chat | agent
+    "ai_model": "deepseek-flash",
+    "ai_thinking": False,
+    "ai_scanlines": True,
 }
 
 LAYOUTS = {

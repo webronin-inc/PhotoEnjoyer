@@ -589,7 +589,8 @@ def test_panel_draws_balance_and_greeting(root):
     assert "6,3 ₽" in panel.balance_label.cget("text")
     assert panel.input.cget("state") == "normal"
     assert not panel.blocked
-    assert panel.title_label.cget("text") == "ECO BURO · AI"
+    assert panel.title_label.cget("text") == "ECO BURO"
+    assert panel.wordmark.ai_canvas is not None
     assert any("Здравствуйте" in text for text in _bubble_texts(panel))
     # пузырь получил реальную высоту после переноса, а не схлопнулся в строку
     assert panel._bubbles[0].winfo_height() > 20
@@ -735,8 +736,10 @@ def test_mode_switch_is_persisted_and_swaps_agent_bar(root, tmp_path):
     pump(root, 0.2)
     assert panel.mode == MODE_AGENT
     assert panel.agent_bar.winfo_manager() != ""        # строка агента показана
-    assert "Harness" in panel.subtitle_label.cget("text")
-    assert "Harness" in panel.warning.cget("text")
+    # Подписи под вордмарком и композером убраны; вместо второй — строка в «Пульте».
+    assert getattr(panel, "subtitle_label", None) is None
+    assert getattr(panel, "warning", None) is None
+    assert "этом ПК" in panel.insp_local_note.cget("text")
     assert "Рабочая папка" in panel.workspace_label.cget("text")
     saved = json.loads(mode_file.read_text(encoding="utf-8"))
     assert saved["mode"] == MODE_AGENT
@@ -1063,8 +1066,11 @@ def test_agent_status_switches_to_answering_on_first_text(root, tmp_path):
                                         for text in _bubble_texts(panel)))
     assert panel._agent_phase == "answering"
     assert panel.agent_status.cget("text").startswith("Отвечает")
-    # Таймер ответа считается от первого текста, а не от отправки.
+    # Таймер ответа считается от первого текста, а не от отправки. Рендерим
+    # статус сразу: ждать тика — гонка на границе 12→13 секунд.
     panel._agent_started_at = time.monotonic() - 12
+    panel._agent_status_render()
+    assert "0:12" in panel.agent_status.cget("text")
     assert pump_until(root, lambda: "0:12" in panel.agent_status.cget("text"),
                       timeout=3)
 
@@ -2296,7 +2302,7 @@ def test_feed_mousewheel_and_page_keys_scroll(root, tmp_path):
         pass
     root.deiconify()
     root.update()
-    canvas.focus_set()
+    canvas.focus_force()
     root.update()
     try:
         canvas.yview_moveto(0.4)
@@ -2638,9 +2644,11 @@ def test_panel_chat_and_agent_sections_keep_lists_separate(root, tmp_path):
     assert [row["title"].cget("text") for row in chat_rows] == ["Обычный чат"]
     assert [row["title"].cget("text") for row in agent_rows] == ["Агентская сессия"]
 
-    # Активный чат подсвечен именно в своём разделе.
+    # Активный чат подсвечен магентой: полоса + двухслойная рамка.
     active_row = next(row for row in chat_rows if row["id"] == chat_chat["id"])
-    assert active_row["row"].cget("highlightbackground") == HUD["cyan"]
+    assert active_row["bar"].cget("bg") == HUD["magenta"]
+    assert active_row["glow"].cget("highlightbackground") == HUD["magenta"]
+    assert active_row["row"].cget("highlightbackground") != HUD["cyan"]
 
     # «Новый чат» создаёт чат в активном режиме (сейчас «Чат»).
     new_chat = panel.new_chat()
@@ -2659,7 +2667,8 @@ def test_panel_chat_and_agent_sections_keep_lists_separate(root, tmp_path):
         assert row["row"].master is panel.chat_section_bodies[row["mode"]]
     active_row = next(row for row in panel._chat_rows
                       if row["id"] == new_agent["id"])
-    assert active_row["row"].cget("highlightbackground") == HUD["cyan"]
+    assert active_row["bar"].cget("bg") == HUD["magenta"]
+    assert active_row["glow"].cget("highlightbackground") == HUD["magenta"]
     # Сначала идут все чаты, затем все агенты — разделы не чередуются.
     assert [row["mode"] for row in panel._chat_rows] == [
         MODE_CHAT, MODE_CHAT, MODE_AGENT, MODE_AGENT]
@@ -2708,10 +2717,12 @@ def test_hud_shell_has_topbar_rail_inspector_statusbar(root):
     assert panel.sidebar.winfo_reqwidth() == panel._px(232)
     assert panel.inspector.winfo_reqwidth() == panel._px(264)
     # вордмарк, режимы и подпись DSH в статус-строке
-    assert panel.title_label.cget("text") == "ECO BURO · AI"
+    assert panel.wordmark.eco_label.cget("text") == "ECO BURO"
     assert set(panel.mode_switch._buttons) == {MODE_CHAT, MODE_AGENT}
     assert panel.status_hint.cget("text") == ai_chat.STATUS_HINT
-    assert "ECO BURO SYSTEM" in panel.status_right.cget("text")
+    # Правой части статус-строки больше нет — только состояние и подсказки.
+    assert getattr(panel, "status_right", None) is None
+    assert "ECO BURO SYSTEM" not in panel.status_hint.cget("text")
     assert "DSH" in panel.status_left.cget("text")
     # рейл: счётчики разделов и две маленькие кнопки
     assert panel.chat_section_headers[MODE_CHAT].cget("text") == "ЧАТЫ"
@@ -2872,3 +2883,177 @@ def test_ai_hud_palette_and_icon_mapping():
     assert ai_hud.tool_icon("read_file") == "text"
     assert ai_hud.tool_icon("run_shell") == "server"
     assert ai_hud.tool_icon("web_fetch") == "cloud"
+
+
+# ====================================== HUD v3: вордмарк, скан-линии, диалоги
+def test_wordmark_has_gradient_ai_and_no_extra_captions(root):
+    """ECO BURO обычным начертанием, AI крупнее и с градиентом циан→магента."""
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.3)
+    mark = panel.wordmark
+    assert mark.eco_label.cget("text") == "ECO BURO"
+    assert mark.AI_TEXT == "AI"
+    assert 4 <= (mark.ai_size - mark.eco_size) <= 6
+    colors = [str(color).lower() for color in mark.drawn_colors()]
+    assert colors == [HUD["cyan"].lower(), HUD["magenta"].lower()]
+    assert mark.ai_canvas.find_withtag("ai_glow")      # лёгкая подсветка/ореол
+    # Строка под вордмарком и подпись под композером убраны, а короткая
+    # строка о месте выполнения инструментов переехала в «Пульт».
+    assert getattr(panel, "subtitle_label", None) is None
+    assert getattr(panel, "warning", None) is None
+    assert panel.insp_local_note.winfo_manager() != ""
+    assert "сервер" in panel.insp_local_note.cget("text")
+    panel.destroy()
+
+
+def test_scanlines_toggle_default_on_and_persisted(root):
+    """Скан-линии включены по умолчанию, переключаются и живут в конфиге."""
+    config = FakeConfig(anim_level="full", animations=True)
+    panel = _panel(root, FakeAiClient(STATE), config=config)
+    pump(root, 0.4)
+    assert panel._scanlines is True          # по умолчанию включены
+    assert panel.btn_scanlines.cget("text") == "СКАН-ЛИНИИ: ВКЛ"
+    assert panel.feed_grid.find_withtag("scanlines")     # линии нарисованы
+
+    panel.btn_scanlines._invoke()
+    pump(root, 0.3)
+    assert panel._scanlines is False
+    assert config["ai_scanlines"] is False and config.saved >= 1
+    assert panel.feed_grid.find_withtag("scanlines") == ()
+    assert panel.btn_scanlines.cget("text") == "СКАН-ЛИНИИ: ВЫКЛ"
+
+    panel.btn_scanlines._invoke()
+    pump(root, 0.3)
+    assert panel._scanlines is True
+    assert config["ai_scanlines"] is True
+    assert panel.feed_grid.find_withtag("scanlines")
+    panel.destroy()
+
+
+@pytest.mark.parametrize("level,pulses", [("full", True), ("off", False)])
+def test_thinking_dot_pulses_only_with_animations(root, tmp_path, level, pulses):
+    release = threading.Event()
+
+    def run(engine):
+        release.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path,
+                        config=FakeConfig(anim_level=level, animations=True))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Подумай")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_phase == "thinking"
+                      and panel._pulse_active)
+    pump(root, 0.2)
+    if pulses:
+        assert panel._animations is True
+        assert panel._pulse_job is not None
+    else:
+        assert panel._animations is False
+        assert panel._pulse_job is None
+    panel.stop_agent()
+    release.set()
+    pump(root, 0.2)
+    panel.destroy()
+
+
+def test_topup_dialog_hud_status_colors_copy_and_inline_error(root):
+    """Пополнение: быстрые суммы, статусы заявок, копирование, ошибка строкой."""
+    state = dict(STATE, requests=[
+        {"id": 1, "amount_rub": 500, "tokens": 3333333, "status": "pending",
+         "ts": time.time()},
+        {"id": 2, "amount_rub": 1000, "tokens": 6666666, "status": "approved",
+         "ts": time.time()},
+        {"id": 3, "amount_rub": 3000, "tokens": 20000000, "status": "rejected",
+         "ts": time.time()},
+    ])
+    panel = _panel(root, FakeAiClient(state))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    dialog = panel.open_topup()
+    pump(root, 0.3)
+    assert dialog.heading.cget("text") == "ПОПОЛНЕНИЕ"
+    assert dialog.panel_frame.winfo_exists()
+    assert dialog.amount_entry.cget("bg") == HUD["panel2"]
+    assert dialog.winfo_toplevel().cget("bg") == HUD["bg"]
+    assert "42 000" in dialog.balance_top.cget("text")
+
+    # Быстрая сумма заполняет поле и пересчитывает токены на лету.
+    dialog.btn_quick[3000]._invoke()
+    pump(root, 0.1)
+    assert dialog._amount() == 3000
+    assert "20 000 000" in dialog.preview.cget("text")
+
+    # Статусы заявок: цвет и подпись.
+    assert [row["status"] for row in dialog.request_rows] == [
+        "ОЖИДАЕТ", "ЗАЧИСЛЕНО", "ОТКЛОНЕНО"]
+    assert [row["color"] for row in dialog.request_rows] == [
+        HUD["amber"], HUD["lime"], HUD["red"]]
+
+    # Копирование реквизитов и тост.
+    assert dialog.copy_details() is True
+    pump(root, 0.1)
+    assert dialog.toast_label.cget("text") == "Скопировано"
+    assert "Сбербанк" in dialog.clipboard_get()
+
+    # Ошибка — строкой в диалоге, без модального окна.
+    dialog.set_amount("0")
+    dialog._pay()
+    pump(root, 0.1)
+    assert dialog.status.cget("text") == ai.MESSAGES["bad_amount"]
+    assert dialog._busy is False
+    dialog.close()
+    panel.destroy()
+
+
+def test_approval_dialog_hud_chip_args_and_enter(root, tmp_path):
+    """Подтверждение: чип инструмента, обрезанные аргументы, Enter = разрешить."""
+    long_arg = "C:/вне/рабочей/папки/" + "очень-длинный-путь/" * 8
+
+    def run(engine):
+        value = engine.on_approval({
+            "tool": "write_file",
+            "args": {"path": long_arg, "mode": "write"},
+            "reason": "Нужно сохранить отчёт вне рабочей папки",
+        })
+        engine.answers.append(value)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Сохрани отчёт")
+    panel.send()
+    assert pump_until(root, lambda: panel._approval_dialog is not None)
+    dialog = panel._approval_dialog
+
+    assert dialog.heading.cget("text") == "РАЗРЕШИТЬ ДЕЙСТВИЕ?"
+    assert dialog.tool_chip.label.cget("text") == "write_file"
+    assert dialog.args_label.cget("text").startswith("Аргументы:")
+    assert "…" in dialog.args_label.cget("text")       # длинный путь обрезан
+    assert "вне рабочей папки" in dialog.scope_label.cget("text")
+    assert dialog.outside is True
+    assert dialog.btn_allow.cget("text") == "РАЗРЕШИТЬ"
+    assert dialog.btn_today.cget("text") == "НА СЕГОДНЯ"
+    assert dialog.btn_reject.cget("text") == "ЗАПРЕТИТЬ"
+    assert dialog.btn_allow._accent == HUD["lime"]
+    assert dialog.btn_today._accent == HUD["cyan"]
+    assert dialog.btn_reject.variant == "danger"
+    assert dialog.args_label.cget("bg") == HUD["panel2"]
+    assert dialog.bind("<Return>") and dialog.bind("<Escape>")
+
+    # Enter — разрешить. Событие шлём прямо в окно подтверждения; корень
+    # на время теста показываем, иначе Toplevel не получает фокус.
+    root.deiconify()
+    dialog.deiconify()
+    dialog.focus_force()
+    pump(root, 0.2)
+    dialog.event_generate("<Return>", when="now")
+    assert pump_until(root, lambda: engine.answers == ["once"])
+    assert panel._approval_dialog is None
+    try:
+        root.withdraw()
+    except tk.TclError:
+        pass
+    panel.destroy()
