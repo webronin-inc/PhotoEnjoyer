@@ -354,14 +354,24 @@ def _apply_limits(body, settings, agent):
             body["stream_options"] = {**options, "include_usage": True}
 
 
-def _apply_thinking(body, settings, agent):
-    """Агенту по умолчанию выключаем reasoning — иначе первый токен идёт вечность.
+def _thinking_allowed(settings):
+    """Разрешено ли глубокое мышление (админская настройка ``ai_agent_thinking``).
 
-    DSH включает ``thinking`` по умолчанию, и DeepSeek может «думать» десятки
-    секунд, пока прокси и клиент считают соединение простаивающим. Значение
-    ``ai_agent_thinking=1`` возвращает поведение клиента: поле не трогаем.
+    Настройка живёт только на сервере и не приходит от клиента, поэтому
+    подделанный флаг из ``/api/v1/ai/state`` или тела запроса её не меняет.
     """
-    if agent and str(settings.get("ai_agent_thinking", "0")) != "1":
+    return str(settings.get("ai_agent_thinking", "0")) == "1"
+
+
+def _apply_thinking(body, settings):
+    """Принудительно выключает reasoning, если администратор запретил.
+
+    При запрете поле перезаписывается на ``disabled`` для любого запроса —
+    и агентского, и обычного: клиент не может включить мышление у себя.
+    При разрешении поле клиента не трогаем; если он его не прислал, решает
+    модель (поле не добавляем).
+    """
+    if not _thinking_allowed(settings):
         body["thinking"] = {"type": "disabled"}
 
 
@@ -435,16 +445,14 @@ def _apply_anthropic_limits(body, settings, agent):
     body["max_tokens"] = min(value, limit)
 
 
-def _apply_anthropic_thinking(body, settings, agent):
-    """Добавляет ``thinking`` disabled, если DSH его не прислал.
+def _apply_anthropic_thinking(body, settings):
+    """То же для ``/v1/messages``: при запрете админа thinking всегда disabled.
 
-    DSH обычно присылает поле сам, поэтому существующее значение (включая
-    ``enabled``) не перезаписываем — иначе сломали бы выбор клиента.
-    ``ai_agent_thinking=1`` оставляет поведение DeepSeek по умолчанию.
+    DSH обычно присылает поле сам. При разрешённом мышлении существующее
+    значение (включая ``enabled``) не перезаписываем; если поля нет, не
+    добавляем его вовсе — пусть решает модель.
     """
-    if "thinking" in body:
-        return
-    if agent and str(settings.get("ai_agent_thinking", "0")) != "1":
+    if not _thinking_allowed(settings):
         body["thinking"] = {"type": "disabled"}
 
 
@@ -1316,7 +1324,7 @@ def chat_completions(app, req, con):
     agent = _is_agent_request(body)
     _validate_messages(body, agent)
     _apply_limits(body, settings, agent)
-    _apply_thinking(body, settings, agent)
+    _apply_thinking(body, settings)
     stream = bool(body.get("stream"))
 
     if ai.rate_limited(con, user["id"], limit=RATE_LIMIT, window=RATE_WINDOW):
@@ -1420,7 +1428,7 @@ def messages(app, req, con):
     agent = _is_agent_request(body)
     _validate_anthropic_messages(body, agent)
     _apply_anthropic_limits(body, settings, agent)
-    _apply_anthropic_thinking(body, settings, agent)
+    _apply_anthropic_thinking(body, settings)
     stream = bool(body.get("stream"))
 
     if ai.rate_limited(con, user["id"], limit=RATE_LIMIT, window=RATE_WINDOW):

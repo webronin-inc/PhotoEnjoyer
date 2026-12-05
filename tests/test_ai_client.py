@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -587,7 +588,9 @@ def test_agent_streams_text_into_single_bubble(root, tmp_path):
     assert pump_until(root, lambda: any("Сначала" in t for t in _bubble_texts(panel)))
     assert panel._agent_busy
     assert panel.btn_stop.winfo_manager() != ""
-    assert "Думает" in panel.agent_status.cget("text")
+    # Текст уже пошёл — фаза «Отвечает…»; таймер ответа пошёл с первого
+    # текста, а не с отправки.
+    assert "Отвечает" in panel.agent_status.cget("text")
     assert [t for t in _bubble_texts(panel) if "Сначала" in t] == ["Сначала "]
     assert not any("потом" in t for t in _bubble_texts(panel))
 
@@ -811,7 +814,7 @@ def test_agent_stop_restores_input_state(root, tmp_path):
 
 
 def test_agent_status_shows_elapsed_seconds_and_slow_hint(root, tmp_path):
-    """«Думает… 0:37» обновляется раз в секунду, через 90 с — подсказка."""
+    """«Думает… 0:37» обновляется раз в секунду, через 3 минуты — подсказка."""
     gate = threading.Event()
 
     def run(engine):
@@ -834,17 +837,75 @@ def test_agent_status_shows_elapsed_seconds_and_slow_hint(root, tmp_path):
                       timeout=3)
     assert panel._agent_tick_job is not None
 
-    # 90 секунд без событий — в строке статуса появляется предупреждение.
-    panel._agent_last_event = time.monotonic() - (ai_chat.AGENT_SLOW_SECONDS + 5)
+    # Движок присылает status/slow через 3 минуты — появляется приписка,
+    # но ход продолжается (ошибки нет).
+    engine.on_event({"type": "status", "state": "slow", "seconds": 181})
     assert pump_until(
-        root, lambda: "возможно, сервер не отвечает"
+        root, lambda: "модель размышляет — это может занять время"
         in panel.agent_status.cget("text"), timeout=3)
+    assert panel._agent_busy and panel._agent_phase == "thinking"
 
     gate.set()
     assert pump_until(root, lambda: not panel._agent_busy)
     # При завершении счётчик сбрасывается и таймер обновления снят.
     assert panel.agent_status.cget("text").startswith("Готово")
     assert panel._agent_tick_job is None
+    panel.destroy()
+
+
+def test_agent_status_switches_to_answering_on_first_text(root, tmp_path):
+    """Первый текст: «Думает…» → «Отвечает… 0:12» со своим таймером."""
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "thinking"})
+        engine.on_event({"type": "text", "text": "Начинаю отвечать"})
+        gate.wait(5)
+        engine.on_done({"text": "Начинаю отвечать"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Вопрос")
+    panel.send()
+    assert pump_until(root, lambda: any("Начинаю отвечать" in text
+                                        for text in _bubble_texts(panel)))
+    assert panel._agent_phase == "answering"
+    assert panel.agent_status.cget("text").startswith("Отвечает")
+    # Таймер ответа считается от первого текста, а не от отправки.
+    panel._agent_started_at = time.monotonic() - 12
+    assert pump_until(root, lambda: "0:12" in panel.agent_status.cget("text"),
+                      timeout=3)
+
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
+    panel.destroy()
+
+
+def test_agent_ui_watchdog_does_not_fire_before_silence_limit(root, tmp_path,
+                                                             monkeypatch):
+    """UI-страховка не должна рубить ход раньше 20-минутного лимита движка."""
+    # Страховка окна по умолчанию больше жёсткого лимита тишины движка.
+    assert ai_chat.AGENT_UI_WATCHDOG_MS > 20 * 60 * 1000
+    monkeypatch.setattr(ai_chat, "AGENT_UI_WATCHDOG_MS", 250)
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "status", "state": "thinking"})
+        gate.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Долгая задача")
+    panel.send()
+    assert pump_until(root, lambda: engine.runs)
+    pump(root, 0.15)                     # меньше порога страховки
+    assert panel._agent_busy
+    assert panel.agent_status.cget("text") != "Ошибка"
+    gate.set()
+    assert pump_until(root, lambda: not panel._agent_busy)
     panel.destroy()
 
 
@@ -1139,6 +1200,28 @@ def test_store_agent_chat_has_session_id_and_mode():
     ai_store.save("anna", data)
     again = ai_store.load("anna")["chats"][0]
     assert again["dsh_session_id"] == chat["dsh_session_id"]
+
+
+def test_store_scroll_position_and_pin_roundtrip():
+    """``scroll`` и ``pinned`` сохраняются в файле и нормализуются."""
+    data = ai_store.empty_data()
+    chat = ai_store.new_chat(data, "chat")
+    assert chat["scroll"] == 1.0 and chat["pinned"] is False
+
+    assert ai_store.set_scroll(data, chat["id"], 0.375)
+    assert ai_store.set_pinned(data, chat["id"], True)
+    ai_store.save("anna", data)
+    saved = ai_store.load("anna")["chats"][0]
+    assert saved["scroll"] == 0.375
+    assert saved["pinned"] is True
+
+    # Мусор в поле позиции не ломает загрузку: 0..1 и «внизу» по умолчанию.
+    raw = json.loads(ai_store.store_path("anna").read_text(encoding="utf-8"))
+    raw["chats"][0]["scroll"] = "не число"
+    ai_store.store_path("anna").write_text(
+        json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    assert ai_store.load("anna")["chats"][0]["scroll"] == 1.0
+    assert ai_store.toggle_pinned(data, chat["id"]) is False
 
 
 def test_store_rename_delete_touch_and_active_fallback():
@@ -1884,6 +1967,231 @@ def test_feed_scrollbar_appears_only_on_overflow(root, tmp_path):
     pump(root, 0.5)
     assert panel.feed_scroll.winfo_manager() != ""
     panel.destroy()
+
+
+# ============================================ UI: зоны колеса и позиция ленты
+def test_mousewheel_routes_to_one_zone_only(root, tmp_path):
+    """Колесо над лентой/чатами/«Пультом» крутит только свою зону."""
+    path = tmp_path / "anna.json"
+    _seed_store(path, [("Чат", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_CHAT, mode_file=tmp_path / "mode.json")
+    pump(root, 0.3)
+    calls = {"feed": [], "chats": [], "inspector": []}
+    panel.feed_canvas.yview_scroll = (
+        lambda *a: calls["feed"].append(a))
+    panel.chat_canvas.yview_scroll = (
+        lambda *a: calls["chats"].append(a))
+    panel.inspector_canvas.yview_scroll = (
+        lambda *a: calls["inspector"].append(a))
+
+    panel.feed_canvas.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.05)
+    assert calls["feed"] and not calls["chats"] and not calls["inspector"]
+
+    calls = {key: [] for key in calls}
+    row_title = panel._chat_rows[0]["title"]
+    row_title.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.05)
+    assert calls["chats"] and not calls["feed"] and not calls["inspector"]
+
+    calls = {key: [] for key in calls}
+    panel.insp_session_id.label.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.05)
+    assert calls["inspector"] and not calls["feed"] and not calls["chats"]
+
+    # Поле ввода не двигает ни одну из трёх зон (там своя прокрутка текста).
+    calls = {key: [] for key in calls}
+    panel.input.event_generate("<MouseWheel>", delta=-120)
+    pump(root, 0.05)
+    assert not calls["feed"] and not calls["chats"] and not calls["inspector"]
+    panel.destroy()
+
+
+def test_wheel_step_is_same_at_150_percent():
+    """Windows при 150 % шлёт delta 180/240 — шаг не должен удваиваться."""
+    def event(delta=0, num=None):
+        return SimpleNamespace(delta=delta, num=num)
+
+    assert AiChatPanel._wheel_steps(event(delta=120)) == -1
+    assert AiChatPanel._wheel_steps(event(delta=180)) == -1
+    assert AiChatPanel._wheel_steps(event(delta=240)) == -1
+    assert AiChatPanel._wheel_steps(event(delta=-120)) == 1
+    assert AiChatPanel._wheel_steps(event(delta=-180)) == 1
+    assert AiChatPanel._wheel_steps(event(delta=0, num=4)) == -1
+    assert AiChatPanel._wheel_steps(event(delta=0, num=5)) == 1
+
+
+def test_feed_scroll_position_is_saved_per_chat(root, tmp_path):
+    """У каждого чата своя позиция ленты: переключились — вернулись туда же."""
+    messages = [(role, f"Сообщение {index}: " + "длинный текст " * 8)
+                for index in range(12)
+                for role in ("user", "assistant")]
+    path = tmp_path / "anna.json"
+    data = _seed_store(path, [
+        ("Первый", "chat", messages, ""),
+        ("Второй", "chat", messages, ""),
+    ])
+    first, second = data["chats"]
+    data["active"] = second["id"]
+    ai_store.save("anna", data, path=path)
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_CHAT, mode_file=tmp_path / "mode.json")
+    assert pump_until(root, lambda: len(panel._bubbles) >= 20)
+    pump(root, 0.4)
+
+    # Уходим в середину второго чата и фиксируем позицию.
+    panel.feed_canvas.yview_moveto(0.3)
+    pump(root, 0.1)
+    panel._flush_scroll()
+    saved = ai_store.get_chat(panel._store, second["id"])
+    assert 0.25 <= float(saved["scroll"]) <= 0.35
+
+    # Первый открывается внизу (по умолчанию), затем возвращаемся ко второму.
+    assert panel.activate_chat(first["id"])
+    pump(root, 0.5)
+    assert panel._active_chat()["id"] == first["id"]
+    assert panel.activate_chat(second["id"])
+    pump(root, 1.0)
+    assert 0.25 <= float(panel.feed_canvas.yview()[0]) <= 0.35
+    assert ai_store.get_chat(panel._store, first["id"])["scroll"] is not None
+    panel.destroy()
+
+
+def test_chat_scrollbar_visible_only_on_overflow(root, tmp_path, monkeypatch):
+    path = tmp_path / "anna.json"
+    _seed_store(path, [("Чат", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    pump(root, 0.2)
+    monkeypatch.setattr(panel.chat_canvas, "winfo_height", lambda: 200)
+    monkeypatch.setattr(panel.chat_list, "winfo_reqheight", lambda: 120)
+    panel._chat_scroll_visible = True
+    panel._sync_chat_scrollbar()
+    assert panel.chat_scroll.winfo_manager() == ""
+    monkeypatch.setattr(panel.chat_list, "winfo_reqheight", lambda: 400)
+    panel._sync_chat_scrollbar()
+    assert panel.chat_scroll.winfo_manager() != ""
+    panel.destroy()
+
+
+# ================================================= UI: контекстное меню чата
+def test_chat_context_menu_closes_on_escape_and_outside_click(root, tmp_path):
+    path = tmp_path / "anna.json"
+    _seed_store(path, [("Чат", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    pump(root, 0.2)
+    chat_id = panel._active_chat()["id"]
+    event = SimpleNamespace(x_root=40, y_root=40)
+
+    menu = panel._show_chat_menu(event, chat_id)
+    assert menu is not None and menu.winfo_exists()
+    labels = [child.cget("text") for child in menu.winfo_children()
+              if isinstance(child, tk.Label)]
+    assert "Переименовать" in labels and "Удалить" in labels
+    assert "Закрепить" in labels
+    panel.event_generate("<Escape>")
+    pump(root, 0.1)
+    assert panel._chat_menu is None
+
+    # Клик вне меню (по панели) тоже закрывает.
+    assert panel._show_chat_menu(event, chat_id) is not None
+    panel.event_generate("<Button-1>", x=2, y=2)
+    pump(root, 0.1)
+    assert panel._chat_menu is None
+    panel.destroy()
+
+
+def test_chat_context_menu_actions_rename_and_pin(root, tmp_path):
+    path = tmp_path / "anna.json"
+    _seed_store(path, [("Старое имя", "chat", [("user", "Привет")], "")])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    pump(root, 0.2)
+    chat_id = panel._active_chat()["id"]
+
+    assert panel.rename_chat("Новое имя", chat_id=chat_id)
+    assert panel._active_chat()["title"] == "Новое имя"
+
+    assert panel.toggle_chat_pin(chat_id) is True
+    assert ai_store.get_chat(panel._store, chat_id)["pinned"] is True
+    row = next(row for row in panel._chat_rows if row["id"] == chat_id)
+    assert row["title"].cget("text").startswith("📌")
+    assert ai_store.sorted_chats(panel._store)[0]["id"] == chat_id
+    # Повторное нажатие снимает закрепление.
+    assert panel.toggle_chat_pin(chat_id) is False
+    panel.destroy()
+
+
+def test_menu_opens_up_when_no_room_below():
+    """Дропдаун/меню у нижней границы экрана раскрывается вверх."""
+    x, y = AiChatPanel._fit_menu_position(100, 1000, 200, 300, 1920, 1080)
+    assert (x, y) == (100, 700)
+    # И не вылезает за правый/нижний край.
+    x, y = AiChatPanel._fit_menu_position(1900, 1070, 200, 300, 1920, 1080)
+    assert x <= 1920 - 200 and y >= 0 and y + 300 <= 1080
+
+
+# =============================================== UI: +Чат/+Агент и режимы
+def test_quick_create_buttons_reveal_created_chat(root, tmp_path):
+    path = tmp_path / "anna.json"
+    _seed_store(path, [(f"Чат {index}", "chat",
+                        [("user", f"Вопрос {index}")], "")
+                       for index in range(12)])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_CHAT, mode_file=tmp_path / "mode.json")
+    pump(root, 0.3)
+    new_agent = panel.new_chat(MODE_AGENT)
+    pump(root, 0.2)
+    assert new_agent["mode"] == MODE_AGENT
+    assert panel.mode == MODE_AGENT
+    assert panel._last_revealed_chat == new_agent["id"]
+    new_chat = panel.new_chat(MODE_CHAT)
+    pump(root, 0.2)
+    assert new_chat["mode"] == MODE_CHAT
+    assert panel._last_revealed_chat == new_chat["id"]
+    panel.destroy()
+
+
+def test_mode_switch_does_not_rebuild_window(root, tmp_path):
+    """Сегменты ЧАТ/АГЕНТ не перерисовывают окно: те же виджеты остаются."""
+    panel = _panel(root, FakeAiClient(STATE), mode=MODE_CHAT,
+                   mode_file=tmp_path / "mode.json",
+                   workspace=tmp_path / "ws", home_dir=tmp_path / "home")
+    pump(root, 0.2)
+    feed = str(panel.feed_canvas)
+    topbar = str(panel.topbar)
+    sidebar = str(panel.sidebar)
+    panel.set_mode(MODE_AGENT)
+    pump(root, 0.2)
+    assert str(panel.feed_canvas) == feed and panel.feed_canvas.winfo_exists()
+    assert str(panel.topbar) == topbar and panel.topbar.winfo_exists()
+    assert str(panel.sidebar) == sidebar and panel.sidebar.winfo_exists()
+    panel.destroy()
+
+
+def test_inspector_collapsed_state_is_remembered(root, tmp_path):
+    """«ПУЛЬТ» сворачивается и помнит состояние в ai_mode.json."""
+    mode_file = tmp_path / "ai_mode.json"
+    panel = _panel(root, FakeAiClient(STATE), mode=MODE_CHAT,
+                   mode_file=mode_file, workspace=tmp_path / "ws",
+                   home_dir=tmp_path / "home")
+    pump(root, 0.2)
+    assert panel.inspector.winfo_manager() == "grid"
+    assert panel.toggle_inspector() is False
+    assert panel.inspector.winfo_manager() == ""
+    saved = json.loads(mode_file.read_text(encoding="utf-8"))
+    assert saved["inspector_open"] is False
+    panel.destroy()
+
+    again = _panel(root, FakeAiClient(STATE), mode=MODE_CHAT,
+                   mode_file=mode_file, workspace=tmp_path / "ws",
+                   home_dir=tmp_path / "home")
+    pump(root, 0.2)
+    assert again._inspector_open is False
+    assert again.inspector.winfo_manager() == ""
+    assert again.btn_inspector.cget("text") == "ПУЛЬТ ◂"
+    again.toggle_inspector()
+    assert again.inspector.winfo_manager() == "grid"
+    again.destroy()
 
 
 # ============================================== UI: разделы чатов/агентов

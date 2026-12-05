@@ -542,7 +542,7 @@ def test_events_are_normalized(make_engine):
     assert raw and raw[0]["event"]["type"] == "mystery/thing"
 
     statuses = [e["state"] for e in case.events if e["type"] == "status"]
-    assert statuses == ["thinking", "idle"]
+    assert statuses == ["thinking", "answering", "idle"]
     assert case.dones and case.dones[0]["text"] == "Привет, мир"
     assert case.errors == []
 
@@ -759,11 +759,74 @@ def test_empty_prompt_is_rejected(make_engine):
         case.engine.run("   ")
 
 
-# ------------------------------------------------------ watchdog зависания
-def test_watchdog_reports_timeout_once_and_stops_runtime(make_engine,
-                                                         monkeypatch):
-    """Ход без событий дольше лимита: stop() + ровно один on_error(timeout)."""
-    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.15)
+# --------------------------------------- сторож: slow и лимит тишины
+def test_status_phase_answering_starts_with_first_text(make_engine):
+    """thinking → answering на первом тексте; running не откатывает фазу."""
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].notifications = [
+        _note("session.status", {"sessionId": "sess-1", "status": "running"}),
+        _event("assistant/message", {
+            "message": {"content": [{"type": "text", "text": "Привет"}]},
+        }),
+        # Рантайм может прислать running уже во время ответа — не «Думает».
+        _note("session.status", {"sessionId": "sess-1", "status": "running"}),
+        _event("tool/call", {"callId": "c1", "name": "read_file",
+                             "arguments": "{}"}),
+        _note("session.status", {"sessionId": "sess-1", "status": "idle"}),
+    ]
+    thread = case.engine.run("x")
+    thread.join(3)
+    statuses = [e["state"] for e in case.events if e["type"] == "status"]
+    assert statuses == ["thinking", "answering", "idle"]
+    assert case.errors == []
+
+
+def test_tool_call_without_text_switches_to_answering(make_engine):
+    case = make_engine()
+    assert case.engine.start() is True
+    FakeHarness.instances[-1].notifications = [
+        _event("tool/call", {"callId": "c1", "name": "list_directory",
+                             "arguments": "{}"}),
+    ]
+    thread = case.engine.run("x")
+    thread.join(3)
+    statuses = [e["state"] for e in case.events if e["type"] == "status"]
+    assert statuses[:2] == ["thinking", "answering"]
+
+
+def test_slow_status_does_not_abort_the_run(make_engine, monkeypatch):
+    """3 минуты тишины — только подсказка slow, ход продолжается."""
+    monkeypatch.setattr(ai_engine, "SLOW_AFTER_SECONDS", 0.12)
+    monkeypatch.setattr(ai_engine, "RUN_SILENCE_LIMIT", 5.0)
+    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
+    case = make_engine()
+    assert case.engine.start() is True
+    harness = FakeHarness.instances[-1]
+    release = threading.Event()
+    case.engine._sdk_session = _SlowSession(release, text="готово")
+
+    thread = case.engine.run("модель думает долго")
+    assert _wait(lambda: any(e.get("state") == "slow" for e in case.events))
+    # slow — не ошибка и не остановка: поток всё ещё ждёт сервер.
+    assert thread.is_alive()
+    assert case.errors == []
+    assert not harness.closed
+
+    release.set()                     # сервер наконец ответил
+    thread.join(3)
+    assert not thread.is_alive()
+    assert case.dones
+    assert case.errors == []
+    slow = [e for e in case.events if e.get("state") == "slow"]
+    assert len(slow) == 1             # один раз на порог, не каждую секунду
+    assert isinstance(slow[0]["seconds"], int)
+
+
+def test_silence_limit_stops_runtime_and_reports_once(make_engine, monkeypatch):
+    """20 минут полной тишины: stop() + ровно один on_error(silence_timeout)."""
+    monkeypatch.setattr(ai_engine, "SLOW_AFTER_SECONDS", 0.1)
+    monkeypatch.setattr(ai_engine, "RUN_SILENCE_LIMIT", 0.45)
     monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
     case = make_engine()
     assert case.engine.start() is True
@@ -774,8 +837,8 @@ def test_watchdog_reports_timeout_once_and_stops_runtime(make_engine,
     thread = case.engine.run("долгий запрос")
     thread.join(5)
     assert not thread.is_alive()
-    assert [error["code"] for error in case.errors] == ["timeout"]
-    assert "за 180" in case.errors[0]["message"] or case.errors[0]["message"]
+    assert [error["code"] for error in case.errors] == ["silence_timeout"]
+    assert "остановлен" in case.errors[0]["message"]
     assert case.dones == []
     assert harness.closed >= 1                  # рантайм действительно погашен
     assert case.engine.is_running is False
@@ -783,9 +846,22 @@ def test_watchdog_reports_timeout_once_and_stops_runtime(make_engine,
     assert case.engine.start() is True
 
 
+def test_silence_limit_env_value_is_parsed(monkeypatch):
+    """ECOBURO_AI_SILENCE_LIMIT задаёт жёсткий лимит (для тестов/стендов)."""
+    monkeypatch.setenv("ECOBURO_AI_SILENCE_LIMIT", "42.5")
+    assert ai_engine._seconds_from_env("ECOBURO_AI_SILENCE_LIMIT", 1200) == 42.5
+    monkeypatch.setenv("ECOBURO_AI_SILENCE_LIMIT", "0")
+    assert ai_engine._seconds_from_env("ECOBURO_AI_SILENCE_LIMIT", 1200) == 1200
+    monkeypatch.setenv("ECOBURO_AI_SILENCE_LIMIT", "мусор")
+    assert ai_engine._seconds_from_env("ECOBURO_AI_SILENCE_LIMIT", 1200) == 1200
+    # По умолчанию жёсткий предел — 20 минут, а не 180 секунд.
+    assert ai_engine.RUN_SILENCE_LIMIT >= 20 * 60
+
+
 def test_watchdog_waits_while_approval_is_pending(make_engine, monkeypatch):
-    """Пока человек выбирает «Разрешить», таймаут не срабатывает."""
-    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.2)
+    """Пока человек выбирает «Разрешить», лимит тишины не срабатывает."""
+    monkeypatch.setattr(ai_engine, "SLOW_AFTER_SECONDS", 0.2)
+    monkeypatch.setattr(ai_engine, "RUN_SILENCE_LIMIT", 0.4)
     monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
     asked, gate, release = threading.Event(), threading.Event(), threading.Event()
 
@@ -802,7 +878,7 @@ def test_watchdog_waits_while_approval_is_pending(make_engine, monkeypatch):
 
     case.engine._sdk_session = _SlowSession(release)
     thread = case.engine.run("нужен shell")
-    time.sleep(0.45)                     # больше двух порогов watchdog
+    time.sleep(0.65)                     # больше порога slow и лимита тишины
     assert case.errors == []             # ждём человека, а не таймаут
     assert thread.is_alive()
 
@@ -815,15 +891,17 @@ def test_watchdog_waits_while_approval_is_pending(make_engine, monkeypatch):
 
 
 def test_watchdog_silent_when_run_finishes(make_engine, monkeypatch):
-    monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_SECONDS", 0.2)
+    monkeypatch.setattr(ai_engine, "SLOW_AFTER_SECONDS", 0.2)
+    monkeypatch.setattr(ai_engine, "RUN_SILENCE_LIMIT", 0.4)
     monkeypatch.setattr(ai_engine, "RUN_WATCHDOG_POLL", 0.02)
     case = make_engine()
     assert case.engine.start() is True
     FakeHarness.instances[-1].final_response = "ответ"
     thread = case.engine.run("быстрый")
     thread.join(3)
-    time.sleep(0.3)                             # даём сторожу шанс сработать
+    time.sleep(0.5)                             # даём сторожу шанс сработать
     assert case.errors == []
+    assert not [e for e in case.events if e.get("state") == "silence_timeout"]
     assert case.dones and case.dones[0]["text"] == "ответ"
 
 

@@ -10,9 +10,13 @@
     {"version": 1, "active": "<id>",
      "chats": [{"id": "<uuid>", "title": "...", "mode": "chat" | "agent",
                 "created": <ts>, "updated": <ts>, "dsh_session_id": "...",
+                "pinned": false, "scroll": 1.0,
                 "messages": [{"role": "user" | "assistant", "text": "...",
                               "ts": <ts>, "attachments": [
                                   {"name": "...", "size": 0, "kind": "..."}]}]}]}
+
+``scroll`` — доля 0..1: верхняя позиция ленты в чате (1.0 — «в самом
+низу»). ``pinned`` — закреплённый чат поднимается в списке.
 
 Запись атомарная: временный файл рядом + ``os.replace``. Битый JSON не
 удаляется: он уезжает в ``<файл>.bak``, а пользователь получает пустую
@@ -124,6 +128,17 @@ def _clean_title(value) -> str:
     return _one_line(value, RENAME_LIMIT) or DEFAULT_TITLE
 
 
+def _clean_ratio(value, default=1.0) -> float:
+    """Доля прокрутки 0..1 (1.0 — лента внизу); мусор → ``default``."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if number != number:                       # NaN
+        return float(default)
+    return max(0.0, min(1.0, number))
+
+
 def _clean_attachment(item):
     """Одно вложение из файла → безопасные метаданные (без пути/содержимого)."""
     if not isinstance(item, dict):
@@ -184,6 +199,8 @@ def _clean_chat(item):
         "created": created,
         "updated": _as_ts(item.get("updated"), created),
         "dsh_session_id": str(item.get("dsh_session_id") or "").strip(),
+        "pinned": bool(item.get("pinned")),
+        "scroll": _clean_ratio(item.get("scroll"), 1.0),
         "messages": messages,
     }
 
@@ -217,9 +234,10 @@ def get_chat(data, chat_id=None):
 
 
 def sorted_chats(data):
-    """Чаты для списка: свежие сверху."""
+    """Чаты для списка: закреплённые сверху, дальше свежие."""
     chats = [c for c in (data.get("chats") or []) if isinstance(c, dict)]
-    return sorted(chats, key=lambda c: (float(c.get("updated") or 0),
+    return sorted(chats, key=lambda c: (bool(c.get("pinned")),
+                                        float(c.get("updated") or 0),
                                         float(c.get("created") or 0)),
                   reverse=True)
 
@@ -250,6 +268,9 @@ def new_chat(data, mode="chat", title=None) -> dict:
         "created": now,
         "updated": now,
         "dsh_session_id": uuid.uuid4().hex if mode == "agent" else "",
+        "pinned": False,
+        # Новый чат открывается внизу ленты.
+        "scroll": 1.0,
         "messages": [],
     }
     data.setdefault("version", VERSION)
@@ -287,6 +308,33 @@ def touch(data, chat_id) -> bool:
         return False
     chat["updated"] = _now()
     return True
+
+
+def set_scroll(data, chat_id, value) -> bool:
+    """Запомнить позицию ленты чата (доля 0..1, 1.0 — внизу)."""
+    chat = get_chat(data, chat_id)
+    if chat is None:
+        return False
+    chat["scroll"] = round(_clean_ratio(value, 1.0), 4)
+    return True
+
+
+def set_pinned(data, chat_id, pinned) -> bool:
+    """Закрепить/открепить чат (закреплённые идут первыми в списке)."""
+    chat = get_chat(data, chat_id)
+    if chat is None:
+        return False
+    chat["pinned"] = bool(pinned)
+    return True
+
+
+def toggle_pinned(data, chat_id) -> bool | None:
+    """Переключить закрепление; возвращает новое состояние или None."""
+    chat = get_chat(data, chat_id)
+    if chat is None:
+        return None
+    chat["pinned"] = not bool(chat.get("pinned"))
+    return chat["pinned"]
 
 
 def append_message(data, chat_id, message):

@@ -85,40 +85,12 @@ WHEEL_SEQUENCES = ("<MouseWheel>", "<Button-4>", "<Button-5>")
 # «Совсем внизу» для ручной прокрутки: 0.95 — допуск автоскролла, а это —
 # признак, что человек вернулся к концу ленты и снова можно следовать за ней.
 FEED_BOTTOM_EPS = 0.9995
-# Всё, что вешается на «all» внутри панели (колесо + клавиши ленты).
-PANEL_SEQUENCES = WHEEL_SEQUENCES + FEED_KEYS
-# bind_all живёт на всём интерпретаторе Tk. Помним, кто поставил привязки:
-# закрытие старой панели не должно снимать колесо у новой (тесты и хаб
-# создают панели подряд).
-_wheel_owner = {}
 
 
-def _bind_panel_wheel(panel):
-    """Повесить колесо и клавиши ленты на всю панель (bind_all)."""
-    for sequence in WHEEL_SEQUENCES:
-        try:
-            panel.bind_all(sequence, panel._on_wheel)
-        except tk.TclError:
-            continue
-        _wheel_owner[sequence] = panel
-    for sequence in FEED_KEYS:
-        try:
-            panel.bind_all(sequence, panel._on_feed_key_global)
-        except tk.TclError:
-            continue
-        _wheel_owner[sequence] = panel
-
-
-def _release_panel_wheel(panel):
-    """Снять привязки колеса/клавиш, если их ставила именно эта панель."""
-    for sequence in PANEL_SEQUENCES:
-        if _wheel_owner.get(sequence) is not panel:
-            continue
-        _wheel_owner.pop(sequence, None)
-        try:
-            panel.unbind_all(sequence)
-        except tk.TclError:
-            pass
+# Колесо мыши теперь вешается не через bind_all, а точечно на каждую зону
+# (лента/список чатов/«Пульт»/поле ввода) помощником ``_bind_wheel``. Так
+# колесо над одной зоной не двигает соседнюю и не зависит от того, какое окно
+# сейчас в фокусе.
 
 AGENT_SUBTITLE = "Локальный DeepSeek Harness: файлы и инструменты"
 AGENT_HINT = ("Агент работает в выбранной папке. Опасные действия он "
@@ -131,15 +103,17 @@ AGENT_GREETING = ("Режим «Агент» включён. Я работаю �
 MODE_FILE_NAME = "ai_mode.json"
 DEFAULT_AGENT_MODEL = "deepseek-flash"
 AGENT_MAX_TOKENS = 8192
-# Страховка UI поверх watchdog движка (у него 180 с): если движок почему-то
-# не прислал ни on_done, ни on_error, окно само снимает «Думает…» и
-# разблокирует ввод. Берём с запасом, чтобы не перебить штатный таймаут.
-AGENT_UI_WATCHDOG_MS = 200_000
-# Индикатор хода: секунды рядом с «Думает…» обновляются раз в секунду, а после
-# 90 с тишины в строке появляется подсказка — похоже, завис сервер/прокси.
+# Страховка UI поверх движка. Жёсткий лимит тишины в движке — 20 минут
+# (ECOBURO_AI_SILENCE_LIMIT); окно не должно показывать ошибку раньше него,
+# поэтому берём на минуту больше. Это только подстраховка от «движок вообще
+# не прислал ни on_done, ни on_error», а не рабочий таймаут.
+AGENT_UI_WATCHDOG_MS = 21 * 60 * 1000
+# Индикатор хода: секунды рядом с «Думает…»/«Отвечает…» обновляются раз в
+# секунду. Через 3 минуты тишины движок присылает status/slow — тогда (или по
+# нашему собственному счётчику) появляется приписка, но ход не рвётся.
 AGENT_TICK_MS = 1000
-AGENT_SLOW_SECONDS = 90.0
-AGENT_SLOW_HINT = "(долго — возможно, сервер не отвечает)"
+AGENT_SLOW_SECONDS = 180.0
+AGENT_SLOW_HINT = "(модель размышляет — это может занять время)"
 # Статус, пока движок после падения рантайма поднимает новый процесс.
 AGENT_RETRY_TEXT = "Перезапускаю движок…"
 AGENT_RETRY_LINE = "Рантайм перезапущен, повторяю запрос…"
@@ -154,6 +128,8 @@ ENGINE_MESSAGES = {
                 "и перезапустите программу."),
     "timeout": ("Агент не ответил вовремя. Попробуйте ещё раз или упростите "
                 "запрос."),
+    "silence_timeout": ("Сервер долго не присылал событий — ход остановлен, "
+                        "чтобы не держать окно. Попробуйте ещё раз."),
     "network": MESSAGES["network"],
     "server": "Движок не смог обработать запрос. Попробуйте ещё раз.",
 }
@@ -564,6 +540,8 @@ def _engine_error_info(exc):
     # Коды самого движка DSH (photogrid.ai_engine) — их тексты уже русские.
     if code in ("not_installed", "runtime_missing"):
         return "engine_missing", message or ENGINE_MESSAGES["engine_missing"]
+    if code == "silence_timeout":
+        return "silence_timeout", message or ENGINE_MESSAGES["silence_timeout"]
     if code in ("timeout", "start_timeout"):
         return "timeout", message or ENGINE_MESSAGES["timeout"]
     if code == "workspace_error":
@@ -866,11 +844,9 @@ class _Bubble:
         widget.bind("<Control-c>", lambda _e, w=widget: panel._copy_selection(w))
         widget.bind("<Control-C>", lambda _e, w=widget: panel._copy_selection(w))
         widget.bind("<Control-a>", lambda _e, w=widget: panel._select_all(w))
-        widget.bind("<MouseWheel>", panel._on_wheel)
-        widget.bind("<Button-4>", panel._on_wheel)
-        widget.bind("<Button-5>", panel._on_wheel)
-        for sequence in FEED_KEYS:
-            widget.bind(sequence, panel._on_feed_key)
+        # Колесо и PageUp/PageDown над текстом пузыря крутят ленту, а не сам
+        # Text: общий помощник вешает их точечно и безопасно для Tk.
+        panel._bind_wheel(widget, "feed")
 
     def add_attachments(self, attachments):
         """Чипы «📎 имя (размер)» под текстом уже отправленного сообщения."""
@@ -1440,6 +1416,7 @@ class AiChatPanel(tk.Frame):
         self._agent_phase = "idle"
         self._agent_started_at = None
         self._agent_last_event = None
+        self._agent_slow = False
         self._agent_tick_job = None
         self._agent_stop_thread = None
         self._engine = None
@@ -1462,6 +1439,17 @@ class AiChatPanel(tk.Frame):
         self._chat_rows = []
         self._inflight_chat_id = None
         self._store = {}
+        # Прокрутка: отложенное сохранение позиции ленты, точечные привязки
+        # колеса и скроллбар списка чатов, который виден только при
+        # переполнении.
+        self._scroll_job = None
+        self._restore_jobs = []
+        self._chat_scroll_visible = True
+        self._wheel_bindings = []
+        self._wheel_bound = set()
+        self._chat_menu = None
+        self._menu_bindings = []
+        self._last_revealed_chat = None
 
         # ---- режим по умолчанию и хранилище
         stored = self._read_mode_state()
@@ -1472,6 +1460,10 @@ class AiChatPanel(tk.Frame):
         if store_target is None and self._store_dir is not None:
             store_target = self._store_dir / f"{ai_store.sanitize_login(self._store_login)}.json"
         self._store = ai_store.load(self._store_login, path=store_target)
+        # Состояние «Пульта» переживает перезапуск окна (и режима).
+        saved_inspector = stored.get("inspector_open")
+        self._inspector_open = (True if saved_inspector is None
+                                else bool(saved_inspector))
         if not self._store.get("chats"):
             # Новый пользователь: чат создаём в памяти, файл появится при
             # первом сохранении (открытие окна не должно писать на диск).
@@ -1612,12 +1604,14 @@ class AiChatPanel(tk.Frame):
 
         self._build_inspector(body)
         self._build_statusbar()
+        # Состояние «Пульта» (свёрнут/развёрнут) — из ai_mode.json/конфига.
+        self._apply_inspector_open()
 
-        # Колесо мыши на всей панели. bind_all нужен потому, что лента — Canvas
-        # с внутренним Frame и Text-пузырями: события приходят то в дочерний
-        # виджет, то в Canvas, и привязка только к Canvas их не ловит.
+        # Колесо мыши — точечно по зонам: лента, список чатов, «Пульт», поле
+        # ввода. Никаких bind_all: колесо над одной зоной не двигает другую.
         self._install_wheel()
         self._sync_feed_scrollbar()
+        self._sync_chat_scrollbar()
         self._refresh_inspector()
         self._set_online(False)
 
@@ -1809,10 +1803,101 @@ class AiChatPanel(tk.Frame):
             pass
 
     def _install_wheel(self):
-        """Поставить (или вернуть) глобальные привязки колеса внутри панели."""
+        """Развесить колесо по зонам один раз (повторный вызов безопасен)."""
         if self._closed:
             return
-        _bind_panel_wheel(self)
+        for widget, target in (
+                (getattr(self, "feed_canvas", None), "feed"),
+                (getattr(self, "feed_inner", None), "feed"),
+                (getattr(self, "feed_grid", None), "feed"),
+                (getattr(self, "chat_canvas", None), "chats"),
+                (getattr(self, "chat_list", None), "chats"),
+                (getattr(self, "inspector_canvas", None), "inspector"),
+                (getattr(self, "_inspector_body", None), "inspector"),
+                (getattr(self, "input", None), "input")):
+            self._bind_wheel(widget, target)
+        # PageUp/PageDown/Home/End: привязка на окно (не bind_all!), а
+        # ``_on_feed_key_global`` решает по фокусу, листать ли ленту.
+        try:
+            top = self.winfo_toplevel()
+        except (tk.TclError, AttributeError):
+            return
+        for sequence in FEED_KEYS:
+            try:
+                funcid = top.bind(sequence, self._on_feed_key_global, add="+")
+            except tk.TclError:
+                continue
+            self._wheel_bindings.append((top, sequence, funcid))
+
+    def _bind_wheel(self, widget, target):
+        """Помощник прокрутки: повесить колесо на ``widget`` и его потомков.
+
+        ``target`` — что крутить: ``feed`` (лента), ``chats`` (список чатов),
+        ``inspector`` («Пульт») или ``input`` (поле ввода — там колесо
+        прокручивает текст штатными привязками Tk, мы его не перехватываем).
+
+        Привязки точечные, без ``bind_all``: событие над одной зоной не
+        уходит в соседнюю. Для ленты сюда же добавляются PageUp/PageDown/
+        Home/End — они листают ленту только когда фокус в ней.
+        """
+        if widget is None or self._closed:
+            return None
+        try:
+            if not widget.winfo_exists():
+                return None
+            key = str(widget)
+        except tk.TclError:
+            return None
+        if key not in self._wheel_bound:
+            self._wheel_bound.add(key)
+            for sequence in WHEEL_SEQUENCES:
+                try:
+                    funcid = widget.bind(
+                        sequence,
+                        # ``*args`` — страховка от Tk, который в редких
+                        # случаях зовёт команду без объекта события.
+                        lambda *args, t=target: self._on_zone_wheel(
+                            args[0] if args else None, t),
+                        add="+")
+                except tk.TclError:
+                    continue
+                self._wheel_bindings.append((widget, sequence, funcid))
+            if target == "feed":
+                for sequence in FEED_KEYS:
+                    try:
+                        widget.bind(sequence, self._on_feed_key, add="+")
+                    except tk.TclError:
+                        pass
+        # Новые дочерние виджеты (пузыри, карточки инструментов, строки
+        # чатов) появляются позже — их тоже привязываем.
+        try:
+            children = list(widget.winfo_children())
+        except tk.TclError:
+            children = []
+        for child in children:
+            self._bind_wheel(child, target)
+        return None
+
+    def _on_zone_wheel(self, event, target):
+        """Колесо над конкретной зоной: крутим только её и гасим событие."""
+        try:
+            if target == "input":
+                # У Text своя прокрутка текста — не мешаем классовой привязке.
+                return None
+            if target == "inspector":
+                self._scroll_inspector(event)
+                return "break"
+            if target == "chats":
+                self._scroll_chat_list(event)
+                return "break"
+            steps = self._wheel_steps(event)
+            if not steps:
+                return None
+            self._apply_feed_scroll(steps, "units")
+            self._after_feed_nav()
+            return "break"
+        except tk.TclError:
+            return None
 
     def _on_center_configure(self, event):
         """Переносы длинных подписей считаем от реальной ширины центра."""
@@ -1902,6 +1987,7 @@ class AiChatPanel(tk.Frame):
             bottom, text="📎", command=self.choose_attachments, bd=0,
             relief="flat", cursor="hand2", bg=p["panel"], fg=p["muted"],
             activebackground=p["panel2"], activeforeground=p["cyan"],
+            disabledforeground=p["dim"],
             font=(self._family, 11), padx=self._px(7), pady=self._px(3),
             highlightthickness=1, highlightbackground=p["border"],
             highlightcolor=p["cyan"], takefocus=0)
@@ -2040,17 +2126,15 @@ class AiChatPanel(tk.Frame):
         self.chat_scroll = ttk.Scrollbar(
             list_holder, orient="vertical", command=self.chat_canvas.yview,
             style="Vertical.TScrollbar")
-        self.chat_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._chat_scroll_visible = True
         self.chat_canvas.configure(yscrollcommand=self.chat_scroll.set)
         self.chat_list = tk.Frame(self.chat_canvas, bg=p["panel"])
         self._chat_window = self.chat_canvas.create_window(
             (0, 0), window=self.chat_list, anchor="nw")
         self.chat_list.bind(
-            "<Configure>", lambda _e: self.chat_canvas.configure(
-                scrollregion=self.chat_canvas.bbox("all")), add="+")
+            "<Configure>", lambda _e: self._on_chat_list_configure(), add="+")
         self.chat_canvas.bind(
-            "<Configure>", lambda e: self.chat_canvas.itemconfigure(
-                self._chat_window, width=max(1, e.width)), add="+")
+            "<Configure>", lambda e: self._on_chat_canvas_configure(e), add="+")
 
         # ---- два постоянных раздела: «ЧАТЫ» и «АГЕНТЫ»
         self.chat_sections = {}
@@ -2300,6 +2384,13 @@ class AiChatPanel(tk.Frame):
         if self._closed:
             return self._inspector_open
         self._inspector_open = not self._inspector_open
+        self._apply_inspector_open()
+        # Состояние «Пульта» запоминается вместе с режимом.
+        self._save_mode_state()
+        return self._inspector_open
+
+    def _apply_inspector_open(self):
+        """Показать/скрыть инспектор по ``self._inspector_open``."""
         try:
             if self._inspector_open:
                 self.inspector.grid()
@@ -2316,7 +2407,6 @@ class AiChatPanel(tk.Frame):
             self.after_idle(self._sync_inspector_scroll)
         except tk.TclError:
             pass
-        return self._inspector_open
 
     def _refresh_inspector(self):
         """Обновить показатели «Пульта» из состояния окна."""
@@ -2389,6 +2479,8 @@ class AiChatPanel(tk.Frame):
                 pass
         except (tk.TclError, AttributeError, KeyError, TypeError, ValueError):
             pass
+        # Динамические строки «Пульта» тоже должны принимать колесо.
+        self._bind_wheel(getattr(self, "_inspector_body", None), "inspector")
 
     def _render_tool_stats(self):
         """Список инструментов в инспекторе: имя и число вызовов."""
@@ -2422,6 +2514,8 @@ class AiChatPanel(tk.Frame):
                          fg=self.p["text"], font=self._mono(7),
                          anchor="e").pack(side=tk.RIGHT)
             self.insp_tools_total.configure(text=f"{total} вызовов")
+            # Новые строки инструментов тоже должны крутить «Пульт».
+            self._bind_wheel(frame, "inspector")
             try:
                 self._tools_section.chip.set_text(
                     f"ИНСТРУМЕНТЫ · {total}" if total else "ИНСТРУМЕНТЫ")
@@ -2561,6 +2655,7 @@ class AiChatPanel(tk.Frame):
                               max(1, self.chat_list.winfo_reqheight())))
         except tk.TclError:
             pass
+        self._sync_chat_scrollbar()
 
     def _build_chat_row(self, parent, chat, active):
         """Строка сессии: заголовок, время и «≈ токены» моно, левая неон-полоса.
@@ -2586,7 +2681,8 @@ class AiChatPanel(tk.Frame):
                   padx=(self._px(7), self._px(6)),
                   pady=(self._px(4), self._px(4)))
         title = tk.Label(
-            body, text=_one_line(chat.get("title") or ai_store.DEFAULT_TITLE, 22),
+            body, text=("📌 " if chat.get("pinned") else "")
+            + _one_line(chat.get("title") or ai_store.DEFAULT_TITLE, 22),
             bg=bg, fg=(p["text"] if selected else p["muted"]),
             font=ai_hud.font_text(9, selected), anchor="w", justify="left",
             cursor="hand2")
@@ -2613,11 +2709,13 @@ class AiChatPanel(tk.Frame):
         for widget in (row, bar, body, title, meta):
             widget.bind("<Button-1>",
                         lambda _event, cid=chat_id: self.activate_chat(cid))
+            # Правый клик — контекстное меню именно этого чата.
+            widget.bind("<Button-3>",
+                        lambda event, cid=chat_id: self._show_chat_menu(
+                            event, cid), add="+")
             widget.bind("<Enter>", hover, add="+")
             widget.bind("<Leave>", lambda _e: hover(on=False), add="+")
-            widget.bind("<MouseWheel>", self._on_chat_list_wheel)
-            widget.bind("<Button-4>", self._on_chat_list_wheel)
-            widget.bind("<Button-5>", self._on_chat_list_wheel)
+            self._bind_wheel(widget, "chats")
         return {"id": chat_id, "row": row, "title": title, "time": meta,
                 "mode": chat.get("mode") or MODE_CHAT}
 
@@ -2668,10 +2766,51 @@ class AiChatPanel(tk.Frame):
         except (tk.TclError, TypeError, ValueError):
             pass
 
-    def _on_chat_list_wheel(self, event):
-        """Колесо над строками чатов прокручивает список, а не ленту."""
-        self._scroll_chat_list(event)
-        return "break"
+    def _on_chat_list_configure(self):
+        """Список чатов изменился: пересчитать scrollregion и скроллбар."""
+        try:
+            width = max(1, int(self.chat_canvas.winfo_width()))
+            self.chat_canvas.configure(
+                scrollregion=self.chat_canvas.bbox("all") or
+                (0, 0, width, max(1, self.chat_list.winfo_reqheight())))
+        except tk.TclError:
+            return
+        self._sync_chat_scrollbar()
+
+    def _on_chat_canvas_configure(self, event):
+        try:
+            self.chat_canvas.itemconfigure(self._chat_window,
+                                           width=max(1, event.width))
+        except tk.TclError:
+            return
+        self._sync_chat_scrollbar()
+
+    def _sync_chat_scrollbar(self):
+        """Скроллбар списка чатов виден только при переполнении."""
+        if self._closed:
+            return
+        try:
+            content = int(self.chat_list.winfo_reqheight())
+            visible = int(self.chat_canvas.winfo_height())
+            if visible <= 1:
+                visible = int(self.chat_canvas.cget("height") or 1)
+            need = content > visible + 1
+        except (tk.TclError, TypeError, ValueError):
+            return
+        self._set_chat_scrollbar_visible(need)
+
+    def _set_chat_scrollbar_visible(self, visible):
+        visible = bool(visible)
+        if visible == self._chat_scroll_visible:
+            return
+        self._chat_scroll_visible = visible
+        try:
+            if visible:
+                self.chat_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                self.chat_scroll.pack_forget()
+        except tk.TclError:
+            pass
 
     def _scroll_chat_list(self, event):
         """Прокрутить боковой список на шаг колеса (без исключений)."""
@@ -2682,6 +2821,203 @@ class AiChatPanel(tk.Frame):
             self.chat_canvas.yview_scroll(steps, "units")
         except tk.TclError:
             pass
+
+    # ------------------------------------------------ меню списка чатов
+    def _show_chat_menu(self, event, chat_id):
+        """Контекстное меню чата: переименовать, закрепить, удалить.
+
+        Это внутриоконный HUD-оверлей, а не нативный ``tk.Menu``: нативный
+        ``tk_popup`` уходит в собственный цикл событий и блокирует код, а
+        оверлей рисуется поверх панели, попадает на скриншот и полностью
+        управляется нами. Закрывается по Esc, клику вне меню и по выбору
+        пункта; при нехватке места снизу раскрывается вверх.
+        """
+        chat = ai_store.get_chat(self._store, chat_id)
+        if chat is None or self._closed:
+            return None
+        self._close_chat_menu()
+        p = self.p
+        try:
+            menu = tk.Frame(
+                self, bg=p["panel2"], highlightthickness=1,
+                highlightbackground=p["borderHi"], bd=0)
+        except tk.TclError:
+            return None
+        self._chat_menu = menu
+        pinned = bool(chat.get("pinned"))
+        items = (
+            ("Переименовать",
+             lambda cid=chat_id: self.rename_chat_dialog(cid)),
+            ("Открепить" if pinned else "Закрепить",
+             lambda cid=chat_id: self.toggle_chat_pin(cid)),
+            None,
+            ("Удалить", lambda cid=chat_id: self.delete_chat_dialog(cid)),
+        )
+        for item in items:
+            if item is None:
+                tk.Frame(menu, bg=p["border"], height=1).pack(
+                    fill=tk.X, padx=self._px(6), pady=self._px(3))
+                continue
+            text, command = item
+            row = tk.Label(
+                menu, text=text, bg=p["panel2"], fg=p["text"],
+                font=self._mono(8), anchor="w", cursor="hand2",
+                padx=self._px(12), pady=self._px(5))
+            row.pack(fill=tk.X)
+
+            def invoke(_event=None, cmd=command):
+                # Сначала закрываем оверлей, затем выполняем действие:
+                # диалог переименования/удаления откроется уже без меню.
+                self._close_chat_menu()
+                cmd()
+                return "break"
+
+            def hover(_event=None, widget=row, on=True):
+                try:
+                    widget.configure(
+                        bg=(ai_hud.tint(p["cyan"], 0.18) if on
+                            else p["panel2"]))
+                except tk.TclError:
+                    pass
+
+            row.bind("<Button-1>", invoke, add="+")
+            row.bind("<Enter>", hover, add="+")
+            row.bind("<Leave>", lambda _e, w=row: hover(w, on=False),
+                     add="+")
+        # Esc и клик вне меню закрывают оверлей.
+        try:
+            top = self.winfo_toplevel()
+            funcid = top.bind("<Escape>",
+                              lambda _e: self._close_chat_menu(), add="+")
+            self._menu_bindings.append((top, "<Escape>", funcid))
+            funcid = top.bind("<Button-1>",
+                              lambda e: self._on_menu_click_outside(e), add="+")
+            self._menu_bindings.append((top, "<Button-1>", funcid))
+        except (tk.TclError, AttributeError):
+            pass
+        # Раскладываем и поднимаем меню над остальными виджетами панели.
+        try:
+            menu.update_idletasks()
+            width = max(1, int(menu.winfo_reqwidth()))
+            height = max(1, int(menu.winfo_reqheight()))
+            panel_w = max(1, int(self.winfo_width()))
+            panel_h = max(1, int(self.winfo_height()))
+            try:
+                x = int(event.x_root) - int(self.winfo_rootx())
+                y = int(event.y_root) - int(self.winfo_rooty())
+            except (AttributeError, TypeError, ValueError, tk.TclError):
+                x = y = 0
+            x, y = self._fit_menu_position(x, y, width, height,
+                                           panel_w, panel_h)
+            menu.place(x=x, y=y)
+            menu.lift()
+        except tk.TclError:
+            self._close_chat_menu()
+            return None
+        return menu
+
+    def _on_menu_click_outside(self, event):
+        """Клик по панели: меню закрывается, клик по самому меню — нет."""
+        menu = getattr(self, "_chat_menu", None)
+        if menu is None:
+            return None
+        try:
+            widget = event.widget
+            window = str(widget)
+            root = str(menu)
+        except (AttributeError, tk.TclError):
+            return None
+        if window == root or window.startswith(root + "."):
+            return None
+        self._close_chat_menu()
+        return None
+
+    @staticmethod
+    def _fit_menu_position(x, y, width, height, screen_w, screen_h):
+        """Точка меню: не вылезает за экран и открывается вверх при нехватке."""
+        x = max(0, min(int(x), max(0, int(screen_w) - int(width) - 2)))
+        if int(y) + int(height) > int(screen_h) - 2:
+            # Снизу места нет — раскрываем вверх от курсора.
+            y = max(0, int(y) - int(height))
+        y = max(0, min(int(y), max(0, int(screen_h) - int(height) - 2)))
+        return int(x), int(y)
+
+    def _close_chat_menu(self):
+        """Закрыть контекстное меню и снять временные привязки."""
+        menu, self._chat_menu = getattr(self, "_chat_menu", None), None
+        for widget, sequence, funcid in getattr(self, "_menu_bindings", []):
+            try:
+                widget.unbind(sequence, funcid)
+            except (tk.TclError, AttributeError):
+                pass
+        self._menu_bindings = []
+        if menu is not None:
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
+        return None
+
+    def toggle_chat_pin(self, chat_id):
+        """Закрепить/открепить чат (пункт контекстного меню)."""
+        pinned = ai_store.toggle_pinned(self._store, chat_id)
+        if pinned is None:
+            return None
+        self._save_store()
+        self._render_chat_list()
+        try:
+            self._reveal_chat(chat_id)
+        except tk.TclError:
+            pass
+        self._flash_notice("Чат закреплён." if pinned else "Чат откреплён.")
+        return pinned
+
+    def _reveal_chat(self, chat_id):
+        """Прокрутить список так, чтобы строка чата была видна целиком."""
+        if self._closed:
+            return False
+        row = next((item for item in self._chat_rows
+                    if item.get("id") == chat_id), None)
+        if row is None:
+            return False
+        self._last_revealed_chat = chat_id
+        try:
+            self.after_idle(lambda r=row: self._scroll_row_into_view(r))
+        except tk.TclError:
+            return False
+        return True
+
+    def _scroll_row_into_view(self, row):
+        """Довести список до строки: вверх/вниз ровно на нехватку места."""
+        if self._closed:
+            return
+        try:
+            canvas = self.chat_canvas
+            widget = row.get("row")
+            if widget is None or not widget.winfo_exists():
+                return
+            # Суммируем y по предкам до chat_list: row живёт внутри раздела.
+            top = 0
+            node = widget
+            ancestor = self.chat_list
+            while node is not None and node is not ancestor:
+                top += int(node.winfo_y())
+                node = node.master
+            if node is not ancestor:
+                return
+            bottom = top + int(widget.winfo_height())
+            view_top = int(canvas.canvasy(0))
+            view_h = max(1, int(canvas.winfo_height()))
+            total = max(1, int(self.chat_list.winfo_reqheight()))
+            if top < view_top:
+                target = top
+            elif bottom > view_top + view_h:
+                target = bottom - view_h
+            else:
+                return
+            canvas.yview_moveto(max(0.0, min(1.0, target / total)))
+        except (tk.TclError, TypeError, ValueError, AttributeError):
+            return
 
     def _clear_feed(self):
         """Очистить ленту перед показом другого чата (сетка остаётся)."""
@@ -2734,9 +3070,9 @@ class AiChatPanel(tk.Frame):
             self.after(300, self._apply_bubble_width)
         except tk.TclError:
             pass
-        # При открытии/переключении чата лента всегда внизу — это не тот
-        # случай, когда нужно беречь позицию чтения.
-        self._scroll_to_bottom(force=True)
+        # При открытии/переключении чата возвращаем сохранённую позицию
+        # ленты (новый чат хранит 1.0 — «внизу»).
+        self._restore_feed_scroll(chat)
 
     def _close_engine(self):
         """Закрыть движок текущего чата (в фоне) перед переключением."""
@@ -2763,6 +3099,8 @@ class AiChatPanel(tk.Frame):
         if self._agent_busy or self.busy:
             self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
             return False
+        # Позицию чтения старого чата фиксируем до смены active.
+        self._flush_scroll()
         self._close_engine()
         self._store["active"] = chat_id
         self._save_store()
@@ -2789,6 +3127,7 @@ class AiChatPanel(tk.Frame):
             self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
             return None
         target_mode = mode if mode in MODES else self._mode
+        self._flush_scroll()
         self._close_engine()
         chat = ai_store.new_chat(self._store, target_mode)
         self._save_store()
@@ -2799,13 +3138,16 @@ class AiChatPanel(tk.Frame):
         self._clear_feed()
         self._render_active_chat()
         self._render_chat_list()
+        # +Чат/+Агент: список прокручивается к только что созданной строке.
+        self._reveal_chat(chat["id"])
         self._save_mode_state()
         self._flash_notice("Создан новый чат.")
         return chat
 
-    def rename_chat_dialog(self):
-        """Спросить новое имя чата и сохранить его."""
-        chat = self._active_chat()
+    def rename_chat_dialog(self, chat_id=None):
+        """Спросить новое имя чата и сохранить его (``chat_id`` — из меню)."""
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
         if chat is None or self._closed:
             return False
         try:
@@ -2817,11 +3159,12 @@ class AiChatPanel(tk.Frame):
             return False
         if title is None:
             return False
-        return self.rename_chat(title)
+        return self.rename_chat(title, chat_id=chat.get("id"))
 
-    def rename_chat(self, title):
-        """Переименовать активный чат (без диалога — для тестов)."""
-        chat = self._active_chat()
+    def rename_chat(self, title, chat_id=None):
+        """Переименовать чат (без диалога — для тестов и меню)."""
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
         if chat is None or self._closed:
             return False
         if not str(title or "").strip():
@@ -2832,9 +3175,10 @@ class AiChatPanel(tk.Frame):
         self._render_chat_list()
         return True
 
-    def delete_chat_dialog(self):
-        """Спросить подтверждение и удалить активный чат."""
-        chat = self._active_chat()
+    def delete_chat_dialog(self, chat_id=None):
+        """Спросить подтверждение и удалить чат (``chat_id`` — из меню)."""
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
         if chat is None or self._closed:
             return False
         if self._agent_busy or self.busy:
@@ -2848,21 +3192,34 @@ class AiChatPanel(tk.Frame):
                 parent=self.winfo_toplevel())
         except Exception:
             confirmed = False
-        return self.delete_chat() if confirmed else False
+        return self.delete_chat(chat.get("id")) if confirmed else False
 
-    def delete_chat(self):
-        """Удалить активный чат; если чатов не осталось — создать новый."""
-        chat = self._active_chat()
+    def delete_chat(self, chat_id=None):
+        """Удалить чат; если чатов не осталось — создать новый.
+
+        Удаление неактивного чата из контекстного меню не трогает ленту и
+        движок открытого чата.
+        """
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
         if chat is None or self._closed:
             return False
         if self._agent_busy or self.busy:
             self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
             return False
-        self._close_engine()
+        removed_active = (chat["id"] == self._store.get("active"))
+        if removed_active:
+            self._flush_scroll()
+            self._close_engine()
         ai_store.delete_chat(self._store, chat["id"])
         if not self._store.get("chats"):
             ai_store.new_chat(self._store, self._mode)
         self._save_store()
+        if not removed_active:
+            # Открытый чат остался прежним: перерисовываем только список.
+            self._render_chat_list()
+            self._flash_notice("Чат удалён.")
+            return True
         self._pending_attachments = []
         self._render_pending_attachments()
         self._agent_greeted = False
@@ -3004,7 +3361,8 @@ class AiChatPanel(tk.Frame):
         if self._config is not None:
             try:
                 state = {"mode": self._config.get("ai_mode"),
-                         "workspace": self._config.get("ai_workspace")}
+                         "workspace": self._config.get("ai_workspace"),
+                         "inspector_open": self._config.get("ai_inspector_open")}
                 approvals = self._config.get("ai_approvals")
                 if approvals is not None:
                     state["approvals"] = approvals
@@ -3016,12 +3374,14 @@ class AiChatPanel(tk.Frame):
     def _save_mode_state(self):
         """Сохранить режим (и папку) в конфиг или ``ai_mode.json``."""
         payload = {"mode": self._mode, "workspace": str(self._workspace),
-                   "approvals": dict(self._approvals)}
+                   "approvals": dict(self._approvals),
+                   "inspector_open": bool(self._inspector_open)}
         if self._config is not None:
             try:
                 self._config["ai_mode"] = self._mode
                 self._config["ai_workspace"] = str(self._workspace)
                 self._config["ai_approvals"] = dict(self._approvals)
+                self._config["ai_inspector_open"] = bool(self._inspector_open)
                 self._config.save()
                 return
             except Exception:
@@ -3072,6 +3432,7 @@ class AiChatPanel(tk.Frame):
             return
         chat = self._active_chat()
         if chat is not None:
+            self._flush_scroll()
             chat["mode"] = mode
             if mode == MODE_AGENT and not chat.get("dsh_session_id"):
                 # Сессия DSH привязывается к чату; движок создастся при отправке.
@@ -3412,6 +3773,7 @@ class AiChatPanel(tk.Frame):
             self._agent_phase = "idle"
             self._agent_started_at = None
             self._agent_last_event = None
+            self._agent_slow = False
             self._cancel_agent_tick()
             self._disarm_agent_watchdog()
             if self._runtime_state != "ОШИБКА":
@@ -3458,7 +3820,8 @@ class AiChatPanel(tk.Frame):
             threading.Thread(target=self._shutdown_engine, args=(engine,),
                              daemon=True, name="ai-agent-timeout").start()
         self._handle_engine_error(
-            {"code": "timeout", "message": ENGINE_MESSAGES["timeout"]},
+            {"code": "silence_timeout",
+             "message": ENGINE_MESSAGES["silence_timeout"]},
             from_start=False)
 
     def _update_send_state(self):
@@ -3496,24 +3859,41 @@ class AiChatPanel(tk.Frame):
 
     # ------------------------------------------- индикатор хода (секунды)
     def _agent_begin_phase(self, phase, reset=False):
-        """Переключить фазу статуса агента и запустить часы хода.
+        """Переключить фазу статуса агента и запустить часы фазы.
 
-        Фазы: ``thinking`` — «Думает… 0:37», ``retrying`` — «Перезапускаю
+        Фазы: ``thinking`` — «Думает… 0:37» (до первого текста), ``answering``
+        — «Отвечает… 0:12» (первый text/tool), ``retrying`` — «Перезапускаю
         движок…», ``approval`` — ждём человека, ``idle`` — ход завершён.
-        ``reset=True`` начинает счёт заново (новый ход); авто-повтор счёт не
-        сбрасывает, чтобы пользователь видел полное время ожидания.
+
+        ``reset=True`` начинает новый ход. Переход thinking→answering (и
+        обратно после повтора) тоже перезапускает счётчик: таймер «Отвечает»
+        считается от первого текста, а не от отправки.
         """
+        if self._closed:
+            return
         now = time.monotonic()
+        previous = self._agent_phase
         self._agent_phase = phase
-        if reset or self._agent_started_at is None:
+        phase_changed = phase != previous
+        # Часы перезапускаем на новом ходу, при входе в «Отвечает…» и после
+        # перезапуска рантайма. Возврат из «Ждёт подтверждения» продолжает
+        # прежний счётчик «Думает…».
+        restart_clock = (reset or self._agent_started_at is None
+                         or (phase_changed and (
+                             phase == "answering"
+                             or previous in ("idle", "retrying"))))
+        if restart_clock:
             self._agent_started_at = now
         self._agent_last_event = now
+        if phase in ("thinking", "answering"):
+            # Любая активность сервера снимает «slow»-приписку.
+            self._agent_slow = False
         self._agent_status_render()
         self._arm_agent_tick()
 
     def _agent_status_render(self):
         """Собрать текст статуса: секунды, повтор и подсказка о тишине."""
-        if self._agent_phase not in ("thinking", "retrying"):
+        if self._agent_phase not in ("thinking", "answering", "retrying"):
             return
         if self._agent_phase == "retrying":
             text = AGENT_RETRY_TEXT
@@ -3521,11 +3901,21 @@ class AiChatPanel(tk.Frame):
         else:
             started = self._agent_started_at or time.monotonic()
             elapsed = max(0, int(time.monotonic() - started))
-            text = f"Думает… {elapsed // 60}:{elapsed % 60:02d}"
-            color = icons.NEON["cyan"]
+            clock = f"{elapsed // 60}:{elapsed % 60:02d}"
+            if self._agent_phase == "answering":
+                text = f"Отвечает… {clock}"
+                color = self.p["lime"]
+            else:
+                text = f"Думает… {clock}"
+                color = icons.NEON["cyan"]
+        # Подсказка: либо движок прислал status/slow, либо мы сами видим, что
+        # событий нет 3 минуты. Ход при этом НЕ прерывается.
+        slow = self._agent_slow
         last = self._agent_last_event
-        if last is not None and time.monotonic() - last >= AGENT_SLOW_SECONDS:
-            # 90 секунд без единого события — вероятно, сервер/прокси завис.
+        if (not slow and last is not None and self._agent_phase != "retrying"
+                and time.monotonic() - last >= AGENT_SLOW_SECONDS):
+            slow = True
+        if slow and self._agent_phase != "retrying":
             text += " " + AGENT_SLOW_HINT
         self._agent_set_status(text, color)
 
@@ -3534,7 +3924,7 @@ class AiChatPanel(tk.Frame):
         self._cancel_agent_tick()
         if self._closed or not self._agent_busy:
             return
-        if self._agent_phase not in ("thinking", "retrying"):
+        if self._agent_phase not in ("thinking", "answering", "retrying"):
             return
         try:
             self._agent_tick_job = self.after(AGENT_TICK_MS, self._agent_tick)
@@ -3554,7 +3944,7 @@ class AiChatPanel(tk.Frame):
         self._agent_tick_job = None
         if self._closed or not self._agent_busy:
             return
-        if self._agent_phase not in ("thinking", "retrying"):
+        if self._agent_phase not in ("thinking", "answering", "retrying"):
             return
         self._agent_status_render()
         self._arm_agent_tick()
@@ -3620,21 +4010,31 @@ class AiChatPanel(tk.Frame):
     def _agent_on_event(self, event):
         if not isinstance(event, dict):
             return
-        # Любое событие движка продлевает жизнь подсказке о «долгом» молчании.
-        self._agent_last_event = time.monotonic()
         kind = str(event.get("type") or event.get("kind") or "")
-        if kind == "text":
-            chunk = event.get("text")
-            if chunk is None:
-                chunk = event.get("delta")
-            if chunk:
-                self._agent_append_text(str(chunk))
-        elif kind == "tool":
-            self._agent_on_tool(event)
-        elif kind == "status":
+        if kind == "status":
+            state = str(event.get("state") or "")
+            if state == "slow":
+                # Модель долго молчит, но работает: показываем приписку и
+                # НЕ считаем это событием сервера (иначе таймер сбрасывался
+                # бы сам собой).
+                if self._agent_busy:
+                    self._agent_slow = True
+                    self._agent_status_render()
+                return
+        # Любое настоящее событие движка продлевает жизнь подсказке о
+        # «долгом» молчании.
+        self._agent_last_event = time.monotonic()
+        if kind == "status":
             state = str(event.get("state") or "")
             if state == "thinking" and self._agent_busy:
-                self._agent_begin_phase("thinking")
+                # Не откатываем «Отвечает…» назад в «Думает…»: движок может
+                # прислать session.status running и во время ответа.
+                if self._agent_phase != "answering":
+                    self._agent_slow = False
+                    self._agent_begin_phase("thinking")
+            elif state == "answering" and self._agent_busy:
+                self._agent_slow = False
+                self._agent_begin_phase("answering")
             elif state == "retrying" and self._agent_busy:
                 # Движок перезапускает рантайм и повторит тот же prompt.
                 # Даём повторной попытке полное окно страховки UI.
@@ -3649,9 +4049,22 @@ class AiChatPanel(tk.Frame):
                 self._agent_phase = "done"
                 self._cancel_agent_tick()
                 self._agent_set_status("Готово", self.p["success"])
+        elif kind == "text":
+            chunk = event.get("text")
+            if chunk is None:
+                chunk = event.get("delta")
+            if chunk:
+                self._agent_slow = False
+                self._agent_append_text(str(chunk))
+        elif kind == "tool":
+            self._agent_slow = False
+            self._agent_on_tool(event)
 
     def _agent_on_tool(self, event):
         """Вызов инструмента → карточка в ленте (старт и конец)."""
+        if self._agent_busy and self._agent_phase == "thinking":
+            # Первый инструмент — тоже начало ответа.
+            self._agent_begin_phase("answering")
         phase = str(event.get("phase") or "start").lower()
         name = str(event.get("name") or event.get("tool") or "tool")
         args = event.get("args")
@@ -3660,6 +4073,7 @@ class AiChatPanel(tk.Frame):
             if card is None:                  # конец без старта — не теряем событие
                 self._count_tool(name)
                 card = _ToolCard(self, name, args, phase="start")
+                self._bind_wheel(card.frame, "feed")
                 self._tool_cards.append(card)
             failed = phase == "error" or _tool_failed(event)
             card.finish(event.get("result"), error=failed)
@@ -3669,6 +4083,7 @@ class AiChatPanel(tk.Frame):
             self._agent_text_widget = None
             self._count_tool(name)
             card = _ToolCard(self, name, args, phase="start")
+            self._bind_wheel(card.frame, "feed")
             self._tool_cards.append(card)
         if self._agent_busy and self._agent_phase == "thinking":
             self._agent_status_render()
@@ -3688,6 +4103,9 @@ class AiChatPanel(tk.Frame):
         return None
 
     def _agent_append_text(self, chunk):
+        if self._agent_busy and self._agent_phase == "thinking":
+            # Первый текст — фаза «Отвечает…», таймер ответа с нуля.
+            self._agent_begin_phase("answering")
         widget = self._agent_text_widget
         if widget is None:
             # Новый пузырь не должен начинаться с пустых строк: иначе после
@@ -3802,7 +4220,8 @@ class AiChatPanel(tk.Frame):
         self._agent_set_status("Ошибка", self.p["danger"])
         self._show_retry()              # «Повторить» есть у любой ошибки
         blocking = code in ("no_balance", "ai_disabled", "not_updated", "unauthorized")
-        if code in ("timeout", "runtime_stopped", "runtime_error", "upstream_error"):
+        if code in ("silence_timeout", "timeout", "runtime_stopped",
+                    "runtime_error", "upstream_error"):
             # Рантайм мог быть погашен (watchdog/«Стоп»): следующий запрос
             # должен поднять его заново, а не идти в мёртвый процесс.
             self._engine_ready = False
@@ -4254,6 +4673,8 @@ class AiChatPanel(tk.Frame):
         self._clear_follow_if_at_bottom()
         bubble = _Bubble(self, role, str(text), kind=kind, who=who,
                          attachments=attachments, ts=ts)
+        # Новый пузырь — новая зона колеса: подписываем его и всех детей.
+        self._bind_wheel(getattr(bubble, "frame", None), "feed")
         self.after_idle(self._scroll_to_bottom)
         self._schedule_feed_geometry()
         return bubble.text_widget
@@ -4479,16 +4900,20 @@ class AiChatPanel(tk.Frame):
 
     def _mark_user_scroll(self, _event=None):
         """Запомнить, что ленту двигает человек, а не новый текст."""
+        self._cancel_scroll_restore()
         self._feed_user_scrolled = True
+        self._schedule_scroll_save()
         return None
 
     def _after_feed_nav(self):
         """Обновить флаг «пользователь ушёл из низа» после прокрутки."""
+        self._cancel_scroll_restore()
         try:
             self._feed_user_scrolled = (
                 float(self.feed_canvas.yview()[1]) < FEED_BOTTOM_EPS)
         except (tk.TclError, TypeError, ValueError, IndexError):
             self._feed_user_scrolled = True
+        self._schedule_scroll_save()
 
     def _clear_follow_if_at_bottom(self):
         """Лента в самом низу — снова можно следовать за новыми сообщениями."""
@@ -4559,7 +4984,110 @@ class AiChatPanel(tk.Frame):
                 canvas.yview_moveto(1.0)
             except tk.TclError:
                 pass
+            self._schedule_scroll_save()
         except Exception:               # noqa: BLE001 — фоновая прокрутка не критична
+            return
+
+    # --------------------------------------- позиция скролла в хранилище
+    def _read_feed_scroll(self):
+        """Текущая позиция ленты: 1.0 — внизу, иначе верхняя доля 0..1."""
+        try:
+            view = self.feed_canvas.yview()
+            top = float(view[0])
+            bottom = float(view[1])
+        except (tk.TclError, TypeError, ValueError, IndexError, AttributeError):
+            return None
+        if bottom >= FEED_BOTTOM_EPS:
+            return 1.0
+        return max(0.0, min(1.0, top))
+
+    def _schedule_scroll_save(self):
+        """Отложенно сохранить позицию ленты (не чаще раза в 0.6 с)."""
+        if self._closed or self._scroll_job is not None:
+            return
+        try:
+            self._scroll_job = self.after(600, self._save_active_scroll)
+        except tk.TclError:
+            self._scroll_job = None
+
+    def _save_active_scroll(self):
+        """Записать позицию скролла активного чата в ``ai_store``."""
+        self._scroll_job = None
+        chat = self._active_chat()
+        value = self._read_feed_scroll()
+        if chat is None or value is None:
+            return False
+        if abs(float(chat.get("scroll", 1.0)) - value) < 0.002:
+            return False
+        ai_store.set_scroll(self._store, chat["id"], value)
+        self._save_store()
+        return True
+
+    def _flush_scroll(self):
+        """Сразу сохранить позицию (перед переключением/закрытием чата)."""
+        job, self._scroll_job = self._scroll_job, None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        return self._save_active_scroll()
+
+    def _restore_feed_scroll(self, chat=None):
+        """Вернуть позицию ленты чата после перерисовки.
+
+        Сначала ставим флаг «читаю выше», чтобы автоскролл от новой
+        раскладки не прыгнул вниз, затем несколько раз применяем сохранённую
+        долю: геометрия пузырей досчитывается после idle, а высота полотна
+        меняется ещё несколько сотен миллисекунд.
+        """
+        if self._closed:
+            return
+        self._cancel_scroll_restore()
+        chat = chat if isinstance(chat, dict) else (self._active_chat() or {})
+        try:
+            value = float(chat.get("scroll", 1.0))
+        except (TypeError, ValueError):
+            value = 1.0
+        value = max(0.0, min(1.0, value))
+        self._feed_user_scrolled = value < FEED_BOTTOM_EPS
+        if value >= FEED_BOTTOM_EPS:
+            # Обычный случай (новый/старый чат без позиции) — сразу вниз, без
+            # отложенных задач, которые могли бы дёрнуть ленту позже.
+            self._scroll_to_bottom(force=True)
+            return
+        for delay in (0, 120, 360, 700):
+            try:
+                job = self.after(delay, lambda v=value: self._apply_saved_scroll(v))
+            except tk.TclError:
+                return
+            self._restore_jobs.append(job)
+
+    def _cancel_scroll_restore(self):
+        """Пользователь сам взялся за колесо — отложенное восстановление снять."""
+        for job in getattr(self, "_restore_jobs", []):
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._restore_jobs = []
+
+    def _apply_saved_scroll(self, value):
+        """Применить сохранённую долю к ленте (с защитой от TclError)."""
+        if self._closed:
+            return
+        try:
+            canvas = self.feed_canvas
+            if not canvas.winfo_exists():
+                return
+            canvas.update_idletasks()
+            if value >= FEED_BOTTOM_EPS:
+                self._feed_user_scrolled = False
+                canvas.yview_moveto(1.0)
+            else:
+                self._feed_user_scrolled = True
+                canvas.yview_moveto(max(0.0, min(1.0, float(value))))
+        except (tk.TclError, TypeError, ValueError, AttributeError):
             return
 
     def _focus_feed(self, _event=None):
@@ -4590,7 +5118,7 @@ class AiChatPanel(tk.Frame):
         return "break"
 
     def _on_feed_key_global(self, event):
-        """Клавиши ленты через bind_all: только когда фокус не в поле ввода.
+        """Клавиши ленты с привязки на окне: только когда фокус не в поле ввода.
 
         Нужны, чтобы PageUp/PageDown работали и когда фокус остался на окне
         (например, после клика по пустому месту), и когда он на пузыре.
@@ -4629,59 +5157,6 @@ class AiChatPanel(tk.Frame):
                 return None
         return self._on_feed_key(event)
 
-    def _on_wheel(self, event):
-        """Колесо мыши: лента или список чатов; в поле ввода не мешаем.
-
-        На Windows колесо приходит как ``<MouseWheel>`` с ``event.delta`` и
-        без ``event.num``, на X11 — как ``<Button-4>``/``<Button-5>`` с
-        ``num``. Оба варианта обрабатывает :meth:`_wheel_steps`.
-        """
-        area = self._wheel_area(event)
-        if area is None or area == "input":
-            # Поле ввода прокручивает свой текст штатными привязками Tk.
-            return None
-        if area == "inspector":
-            self._scroll_inspector(event)
-            return "break"
-        if area == "chats":
-            self._scroll_chat_list(event)
-            return "break"
-        steps = self._wheel_steps(event)
-        if not steps:
-            return None
-        self._apply_feed_scroll(steps, "units")
-        self._after_feed_nav()
-        return "break"
-
-    def _wheel_area(self, event):
-        """Куда адресовано колесо: ``feed``, ``chats``, ``input`` или None."""
-        widget = getattr(event, "widget", None)
-        if widget is None:
-            return "feed"
-        try:
-            if widget.winfo_toplevel() is not self.winfo_toplevel():
-                # Диалоги пополнения/подтверждения — отдельные окна: их
-                # колесо не должно двигать ленту за ними.
-                return None
-            window = str(widget)
-            own = str(self)
-        except tk.TclError:
-            return None
-        if window != own and not window.startswith(own + "."):
-            return None
-        for target in (getattr(self, "input", None),
-                       getattr(self, "input_frame", None)):
-            if target is not None and self._is_inside(window, target):
-                return "input"
-        for target in (getattr(self, "chat_canvas", None),
-                       getattr(self, "_chat_list_holder", None)):
-            if target is not None and self._is_inside(window, target):
-                return "chats"
-        for target in (getattr(self, "inspector", None),):
-            if target is not None and self._is_inside(window, target):
-                return "inspector"
-        return "feed"
-
     @staticmethod
     def _is_inside(window, ancestor):
         """Является ли Tk-путь ``window`` потомком ``ancestor`` (или им самим)."""
@@ -4690,7 +5165,12 @@ class AiChatPanel(tk.Frame):
 
     @staticmethod
     def _wheel_steps(event):
-        """Событие колеса → число строк (X11 num или Windows delta)."""
+        """Событие колеса → число строк (X11 num или Windows delta).
+
+        На 150 % DPI Windows иногда присылает delta 180/240 вместо 120;
+        деление на 120 давало «двойной шаг». Считаем один щелчок одной
+        строкой при любом масштабе — прокрутка остаётся одинаковой.
+        """
         num = getattr(event, "num", None)
         if num == 4:
             return -1
@@ -4702,10 +5182,7 @@ class AiChatPanel(tk.Frame):
             delta = 0
         if not delta:
             return 0
-        steps = int(-delta / 120)
-        if steps == 0:                # «плавное» колесо с маленьким delta
-            steps = -1 if delta > 0 else 1
-        return max(-3, min(3, steps))
+        return -1 if delta > 0 else 1
 
     def _copy_selection(self, widget):
         try:
@@ -5014,9 +5491,23 @@ class AiChatPanel(tk.Frame):
         if event.widget is not self:
             return
         self._closed = True
-        # bind_all колеса живёт на интерпретаторе: без отвязки после destroy
-        # Tk ругался бы «invalid command name» на каждый поворот.
-        _release_panel_wheel(self)
+        # Точечные привязки колеса живут на конкретных виджетах; при их
+        # уничтожении Tk сам снимает команды, но чистим и наш список, чтобы
+        # не держать ссылки на мёртвые виджеты.
+        for widget, sequence, funcid in getattr(self, "_wheel_bindings", []):
+            try:
+                widget.unbind(sequence, funcid)
+            except (tk.TclError, AttributeError):
+                pass
+        self._wheel_bindings = []
+        self._wheel_bound = set()
+        self._cancel_scroll_restore()
+        self._close_chat_menu()
+        # Позицию чтения активного чата сохраняем, пока лента ещё жива.
+        try:
+            self._save_active_scroll()
+        except Exception:               # noqa: BLE001 - закрытие не должно падать
+            pass
         for sequence, funcid in getattr(self, "_hotkey_ids", []):
             try:
                 self._hotkey_window.unbind(sequence, funcid)
@@ -5024,7 +5515,8 @@ class AiChatPanel(tk.Frame):
                 pass
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
                      "_agent_job", "_agent_ui_job", "_agent_tick_job",
-                     "_grid_job", "_geometry_job", "_inspector_job"):
+                     "_grid_job", "_geometry_job", "_inspector_job",
+                     "_scroll_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:

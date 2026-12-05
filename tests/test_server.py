@@ -493,6 +493,30 @@ def test_ai_trial_balance_and_state(app):
     assert st["pay"]["details"] == "СБП +7 900 000-00-00"
 
 
+def test_ai_state_exposes_thinking_flag_and_models(app):
+    """Клиент получает админский флаг мышления и модели с ценой за 1M."""
+    adm = admin_token(app)
+    enable_ai(app, adm, ai_agent_thinking="0")
+    r = register(app, make_key(app, adm))
+    st = ai_state(app, r.json["token"])
+    assert st["thinking_allowed"] is False
+    assert st["thinking_default"] is False
+    assert st["models"] == [{"id": "deepseek-flash", "price_per_million": 150}]
+
+    # разрешили и сменили модель/тариф — поля состояния обновились
+    enable_ai(app, adm, ai_agent_thinking="1",
+              ai_model="deepseek-pro", ai_rub_per_million=300)
+    st = ai_state(app, r.json["token"])
+    assert st["thinking_allowed"] is True
+    assert st["thinking_default"] is True
+    assert st["model"] == "deepseek-pro"
+    assert st["models"] == [{"id": "deepseek-pro", "price_per_million": 300}]
+
+    # булево значение из API нормализуется в "1", а не превращается в "True"
+    enable_ai(app, adm, ai_agent_thinking=True)
+    assert ai_state(app, r.json["token"])["thinking_allowed"] is True
+
+
 def test_ai_disabled_by_default_no_trial(app):
     adm = admin_token(app)
     r = register(app, make_key(app, adm))
@@ -1683,33 +1707,48 @@ def _thinking_payload():
             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
 
 
-def test_openai_proxy_agent_thinking_is_disabled_by_default(app, monkeypatch):
-    """Агентский запрос: thinking клиента перезаписывается на disabled."""
+def test_openai_proxy_thinking_is_forced_off_by_admin(app, monkeypatch):
+    """При ai_agent_thinking=0 thinking выключен, что бы клиент ни прислал."""
     adm, tok, uid = _proxy_user(app, monkeypatch)
     transport = _ProxyTransport(_ProxyUpstream(_thinking_payload()))
     monkeypatch.setattr(openai_proxy, "open_request", transport)
+    # клиент видит запрет в /ai/state, но всё равно пробует включить мышление
+    st = ai_state(app, tok)
+    assert st["thinking_allowed"] is False
     tools = [{"type": "function", "function": {"name": "noop", "parameters": {}}}]
-    body = _proxy_body(tools=tools, thinking={"type": "enabled"})
+    body = _proxy_body(tools=tools, thinking={"type": "enabled"},
+                       thinking_allowed=True)
     assert call(app, "POST", "/v1/chat/completions", body, tok).status == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
+    # обычный чат без tools — админский запрет действует так же
+    plain = _proxy_body(thinking={"type": "enabled"})
+    assert call(app, "POST", "/v1/chat/completions", plain, tok).status == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
+    # клиент вообще не прислал поле — сервер добавляет disabled сам
+    assert call(app, "POST", "/v1/chat/completions", _proxy_body(), tok).status == 200
     assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
     # настройка видна в админке и по умолчанию выключена
     st = call(app, "GET", "/api/v1/admin/ai/settings", token=adm).json["settings"]
     assert st["ai_agent_thinking"] == "0"
-    # обычный чат поле клиента не трогает
-    plain = _proxy_body(thinking={"type": "enabled"})
-    assert call(app, "POST", "/v1/chat/completions", plain, tok).status == 200
-    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
 
 
-def test_openai_proxy_agent_thinking_respects_admin_setting(app, monkeypatch):
+def test_openai_proxy_thinking_respects_admin_permission(app, monkeypatch):
     """ai_agent_thinking=1 — thinking клиента уходит в upstream как есть."""
     adm, tok, uid = _proxy_user(app, monkeypatch, ai_agent_thinking="1")
     transport = _ProxyTransport(_ProxyUpstream(_thinking_payload()))
     monkeypatch.setattr(openai_proxy, "open_request", transport)
+    st = ai_state(app, tok)
+    assert st["thinking_allowed"] is True and st["thinking_default"] is True
     tools = [{"type": "function", "function": {"name": "noop", "parameters": {}}}]
-    body = _proxy_body(tools=tools, thinking={"type": "enabled"})
+    want = {"type": "enabled", "budget_tokens": 2000}
+    body = _proxy_body(tools=tools, thinking=want)
     assert call(app, "POST", "/v1/chat/completions", body, tok).status == 200
-    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
+    assert transport.calls[-1]["body"]["thinking"] == want
+    # клиент поле не прислал — не добавляем, пусть решает модель
+    assert call(app, "POST", "/v1/chat/completions",
+                _proxy_body(tools=tools), tok).status == 200
+    assert "thinking" not in transport.calls[-1]["body"]
+    # настройка видна в админке
     st = call(app, "GET", "/api/v1/admin/ai/settings", token=adm).json["settings"]
     assert st["ai_agent_thinking"] == "1"
 
@@ -2113,7 +2152,8 @@ def test_messages_max_tokens_required_and_clamped(app, monkeypatch):
     assert _anthropic_call(app, _anthropic_body(max_tokens=999999),
                            api_key=tok)["status"] == 200
     assert transport.calls[-1]["body"]["max_tokens"] == 1200
-    assert "thinking" not in transport.calls[-1]["body"]
+    # ai_agent_thinking=0 — мышление выключено и для обычного запроса
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
 
     # агентский (tools) — лимит ai_agent_max_tokens = 1000, thinking disabled
     tools = [{"name": "read_file", "description": "Прочитать файл",
@@ -2128,21 +2168,48 @@ def test_messages_max_tokens_required_and_clamped(app, monkeypatch):
     assert sent["thinking"] == {"type": "disabled"}
 
 
-def test_messages_thinking_is_only_added_when_absent(app, monkeypatch):
-    """Присланный клиентом thinking не перезаписываем; настройка уважается."""
+def test_messages_thinking_is_forced_off_by_admin(app, monkeypatch):
+    """При ai_agent_thinking=0 thinking disabled, даже если клиент прислал enabled."""
     adm, tok, uid = _proxy_user(app, monkeypatch)
     transport = _ProxyTransport(_ProxyUpstream(_anthropic_payload()))
     monkeypatch.setattr(openai_proxy, "open_request", transport)
+    # клиент узнал из /ai/state, что мышление запрещено, но пробует включить
+    st = ai_state(app, tok)
+    assert st["thinking_allowed"] is False
     tools = [{"name": "noop", "input_schema": {"type": "object"}}]
-    body = _anthropic_body(tools=tools, thinking={"type": "enabled"})
+    body = _anthropic_body(tools=tools, thinking={"type": "enabled"},
+                           thinking_allowed=True)
     assert _anthropic_call(app, body, api_key=tok)["status"] == 200
-    assert transport.calls[-1]["body"]["thinking"] == {"type": "enabled"}
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
+    # без поля клиента сервер тоже ставит disabled
+    assert _anthropic_call(app, _anthropic_body(tools=tools),
+                           api_key=tok)["status"] == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
+    # обычный запрос без tools — тот же админский запрет
+    assert _anthropic_call(app, _anthropic_body(thinking={"type": "enabled"}),
+                           api_key=tok)["status"] == 200
+    assert transport.calls[-1]["body"]["thinking"] == {"type": "disabled"}
 
+
+def test_messages_thinking_respects_admin_permission(app, monkeypatch):
+    """При ai_agent_thinking=1 поле клиента сохраняется, отсутствующее не добавляем."""
+    adm, tok, uid = _proxy_user(app, monkeypatch, ai_agent_thinking="1")
+    transport = _ProxyTransport(_ProxyUpstream(_anthropic_payload()))
+    monkeypatch.setattr(openai_proxy, "open_request", transport)
+    st = ai_state(app, tok)
+    assert st["thinking_allowed"] is True and st["thinking_default"] is True
+    tools = [{"name": "noop", "input_schema": {"type": "object"}}]
+    want = {"type": "enabled", "budget_tokens": 2048}
+    body = _anthropic_body(tools=tools, thinking=want)
+    assert _anthropic_call(app, body, api_key=tok)["status"] == 200
+    assert transport.calls[-1]["body"]["thinking"] == want
     # ai_agent_thinking=1 — поле не добавляем вовсе
-    enable_ai(app, adm, ai_agent_thinking="1")
     assert _anthropic_call(app, _anthropic_body(tools=tools),
                            api_key=tok)["status"] == 200
     assert "thinking" not in transport.calls[-1]["body"]
+    # настройка видна в админке
+    st = call(app, "GET", "/api/v1/admin/ai/settings", token=adm).json["settings"]
+    assert st["ai_agent_thinking"] == "1"
 
 
 def test_messages_upstream_error_is_502_in_anthropic_format(app, monkeypatch):

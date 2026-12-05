@@ -41,6 +41,7 @@ class _AiStub:
         self.settings = {"ai_enabled": "1", "ai_model": "deepseek-flash",
                          "ai_trial_tokens": "50000", "ai_rub_per_million": "150",
                          "ai_max_tokens": "1200", "ai_min_charge": "500",
+                         "ai_agent_thinking": "0",
                          "ai_pay_details": "СБП: 8 900 000-00-00", "ai_system_prompt": "Ты — ассистент."}
         # ответ /admin/ai/ping: тесты подменяют его на ошибку прокси
         self.ping_result = {"ok": True, "model": "deepseek-flash", "latency_ms": 42}
@@ -567,6 +568,39 @@ def test_ai_settings_reject_negative_rate_and_save_valid(world, ai_server):
     assert body["ai_rub_per_million"] == "200"
     assert body["ai_enabled"] == "1" and body["ai_model"] == "deepseek-flash"
     assert pump_until(world.root, lambda: ai_server.settings["ai_rub_per_million"] == "200", 6)
+    assert pump_until(world.root, lambda: "Сохранено" in str(page.ai_status.cget("text")), 6)
+    assert not world.errors, world.errors
+
+
+def test_ai_thinking_toggle_reflects_state_and_saves(world, ai_server):
+    """Тумблер мышления: показывает админскую настройку, шлёт её и перечитывает."""
+    ai_server.settings["ai_agent_thinking"] = "1"      # администратор разрешил
+    app, view, seg = _admin_view_at(world, ai_server.base)
+    users, _topups = _ai_tab(world, seg, view)
+    page = _ai_page(users)
+    assert pump_until(world.root, lambda: page.ai_thinking.get() == "on", 6)
+    hint = str(page.ai_thinking_hint.cget("text"))
+    assert "Дороже в 2–3 раза" in hint
+    assert "не смогут включить" in hint
+
+    # выключаем и сохраняем: на сервер уходит ai_agent_thinking="0"
+    page.ai_thinking.set("off")
+    _button(view, "Сохранить").invoke()
+    settings_path = "/api/v1/admin/ai/settings"
+
+    def settings_posts():
+        return [c for c in ai_server.calls if c[0] == "POST" and c[1] == settings_path]
+
+    assert pump_until(world.root, lambda: settings_posts(), 6)
+    post = settings_posts()[-1]
+    assert post[2]["ai_agent_thinking"] == "0"
+    assert ai_server.settings["ai_agent_thinking"] == "0"
+    # после сохранения вкладка перечитывает настройки, а не верит форме
+    position = ai_server.calls.index(post)
+    assert pump_until(world.root, lambda: any(
+        c[0] == "GET" and c[1] == settings_path
+        for c in ai_server.calls[position + 1:]), 6)
+    assert pump_until(world.root, lambda: page.ai_thinking.get() == "off", 6)
     assert pump_until(world.root, lambda: "Сохранено" in str(page.ai_status.cget("text")), 6)
     assert not world.errors, world.errors
 

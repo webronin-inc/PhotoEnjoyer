@@ -781,6 +781,23 @@ def build_admin_view(parent, app):
                  font=("Segoe UI", 10), width=30, anchor="w").pack(side=tk.LEFT)
         SegmentedControl(row, p, [("off", "Выкл"), ("on", "Вкл")],
                          variable=enabled).pack(side=tk.LEFT)
+        # Глубокое мышление: пользовательский тумблер в «Пульте» работает только
+        # если администратор разрешил. Сервер при запрете принудительно ставит
+        # thinking=disabled, что бы клиент ни прислал.
+        thinking = tk.StringVar(value="off")
+        trow = tk.Frame(inner, bg=p["surface"])
+        trow.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(trow, text="Глубокое мышление разрешено", bg=p["surface"], fg=p["text"],
+                 font=("Segoe UI", 10), width=30, anchor="w").pack(side=tk.LEFT)
+        SegmentedControl(trow, p, [("off", "Выкл"), ("on", "Вкл")],
+                         variable=thinking).pack(side=tk.LEFT)
+        thinking_hint = tk.Label(
+            inner, text="Включает режим размышления модели. Дороже в 2–3 раза и "
+                        "медленнее, но качественнее на сложных задачах. Если "
+                        "выключено — пользователи не смогут включить его у себя.",
+            bg=p["surface"], fg=p["text_faint"], font=("Segoe UI", 9),
+            justify="left", anchor="w", wraplength=430)
+        thinking_hint.pack(fill=tk.X, pady=(0, 6))
         for key, label, width in (("ai_model", "Модель", 24),
                                   ("ai_trial_tokens", "Приветственный баланс, ток.", 12),
                                   ("ai_rub_per_million", "Рублей за 1 млн токенов", 12),
@@ -869,6 +886,8 @@ def build_admin_view(parent, app):
 
             enabled.set("on" if value("ai_enabled").strip().lower() in ("1", "true", "on", "yes")
                         else "off")
+            thinking.set("on" if value("ai_agent_thinking").strip().lower() in
+                         ("1", "true", "on", "yes") else "off")
             for key in ai_vars:
                 ai_vars[key].set(value(key))
             pay.delete("1.0", "end")
@@ -982,6 +1001,7 @@ def build_admin_view(parent, app):
             body = {key: ai_vars[key].get().strip() for key in ai_vars}
             body.update({key: str(n) for key, n in numbers.items()})
             body["ai_enabled"] = "1" if enabled.get() == "on" else "0"
+            body["ai_agent_thinking"] = "1" if thinking.get() == "on" else "0"
             body["ai_pay_details"] = pay.get("1.0", "end").strip()
             body["ai_system_prompt"] = prompt.get("1.0", "end").strip()
 
@@ -1032,6 +1052,8 @@ def build_admin_view(parent, app):
                          show_ping, fail_ping)
 
         f.ai_vars = ai_vars            # ссылки для проверок интерфейса
+        f.ai_thinking = thinking
+        f.ai_thinking_hint = thinking_hint
         f.ai_status = ai_status
         f.ai_ping_status = ping_status
         f.ai_ping_button = ping_btn

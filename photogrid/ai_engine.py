@@ -35,7 +35,12 @@
   дельту отдельно, чтобы UI мог дописывать текст.
 * ``{"type": "tool", "phase": "start" | "end", "name": ..., "args": {...}|None,
   "result": "..."|None}`` — вызов инструмента.
-* ``{"type": "status", "state": "thinking" | "idle"}`` — состояние агента.
+* ``{"type": "status", "state": "thinking" | "answering" | "idle"}`` —
+  фаза хода. ``thinking`` — ход начался, текста ещё нет; ``answering`` —
+  пришёл первый текст/вызов инструмента; ``idle`` — ход завершён.
+* ``{"type": "status", "state": "slow", "seconds": N}`` — модель молчит
+  дольше ``SLOW_AFTER_SECONDS`` (3 минуты), но ход продолжается. UI может
+  показать подсказку «модель размышляет»; это не ошибка.
 * ``{"type": "raw", "event": {...}}`` — незнакомое событие (для отладки).
 
 Одобрения инструментов обслуживает отдельный поток-дренажер: он читает
@@ -55,10 +60,19 @@
 * **Ровно один терминальный колбэк.** ``on_done`` или ``on_error`` вызывается
   один раз — за это отвечает флаг ``_RunState.finished`` в ``_terminate_run``;
   любой выход рабочего потока (включая исключение) закрывает ход.
-* **Watchdog.** ``Session.run`` ждёт ``session.status: idle`` без таймаута,
-  поэтому зависший прокси/рантайм держал бы поток вечно, а окно — статус
-  «Думает…». Если за ``RUN_WATCHDOG_SECONDS`` (180 с) не пришло ни одного
-  события, watchdog гасит рантайм и отдаёт ``on_error({"code": "timeout"})``.
+* **Watchdog.** ``Session.run`` в SDK ждёт ``session.status: idle`` без
+  таймаута, поэтому зависший прокси/рантайм держал бы поток вечно, а окно —
+  статус «Думает…». Но долгое размышление модели — это норма, а не сбой.
+  Поэтому:
+  * через ``SLOW_AFTER_SECONDS`` (3 минуты) полной тишины движок один раз
+    эмитит ``{"type": "status", "state": "slow", "seconds": N}`` и продолжает
+    ждать;
+  * только через ``RUN_SILENCE_LIMIT`` (20 минут, переопределяется env
+    ``ECOBURO_AI_SILENCE_LIMIT``) без единого байта/события от сервера ход
+    считается действительно зависшим: рантайм гасится, а UI получает
+    ``on_error({"code": "silence_timeout"})``;
+  * запрос подтверждения у человека продлевает активность и не считается
+    тишиной.
 * **Диагностика stderr.** При любом исключении хода последние
   ``STDERR_TAIL_LINES`` строк stderr дочернего рантайма (SDK складывает их в
   приватное ``harness.client._stderr_lines``) пишутся в ``engine.log`` блоком
@@ -123,16 +137,39 @@ SW_HIDE = 0
 # под патч, поэтому проверка строго по этой подстроке.
 RUNTIME_EXE_MARKER = "deepseek-harness-sdk-runtime"
 
-# Watchdog одного хода. ``Session.run`` в SDK слушает уведомления рантайма без
-# таймаута: если модель/прокси/рантайм зависли, поток не вернётся никогда, и
-# UI навсегда останется в «Думает…». Поэтому ход без единого события дольше
-# этого времени считается зависшим: рантайм гасится, а UI получает
-# on_error({"code": "timeout"}).
-RUN_WATCHDOG_SECONDS = 180.0
-# Как часто watchdog просыпается (дробим ожидание, чтобы stop() был быстрым).
+# Сторож одного хода. Раньше жёсткий таймаут был 180 секунд: модель может
+# думать дольше, и пользователь получал ошибку, хотя работа ещё шла. Теперь
+# 180 секунд — только «подсказка» (slow), а прерывание — по полной тишине.
+SLOW_AFTER_SECONDS = 180.0
+
+
+def _seconds_from_env(name: str, default: float) -> float:
+    """Положительное число секунд из env или ``default`` (для тестов)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(str(raw).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+# Жёсткий предел: 20 минут без единого события/байта от сервера. Это защита
+# от реального зависания транспорта, а не от долгого размышления. Env нужен
+# тестам и стендам: ECOBURO_AI_SILENCE_LIMIT=1.5.
+RUN_SILENCE_LIMIT = _seconds_from_env("ECOBURO_AI_SILENCE_LIMIT", 20 * 60.0)
+# Как часто сторож просыпается (дробим ожидание, чтобы stop() был быстрым).
 RUN_WATCHDOG_POLL = 5.0
-TIMEOUT_MESSAGE = ("Агент не ответил за 180 секунд, связь с движком прервана. "
-                   "Попробуйте ещё раз.")
+SILENCE_TIMEOUT_CODE = "silence_timeout"
+SLOW_STATUS_STATE = "slow"
+# Обратная совместимость для старых интеграций: 180 секунд теперь порог
+# подсказки, а не завершения хода.
+RUN_WATCHDOG_SECONDS = SLOW_AFTER_SECONDS
+TIMEOUT_MESSAGE = (
+    "Сервер не присылал событий слишком долго — ход остановлен, "
+    "чтобы не держать окно. Попробуйте ещё раз.")
+SILENCE_TIMEOUT_MESSAGE = TIMEOUT_MESSAGE
 
 # ------------------------------------------------- диагностика stderr рантайма
 # SDK читает stderr дочернего процесса в приватный ``client._stderr_lines``
@@ -580,8 +617,9 @@ class _RunState:
     """Состояние одного хода: имя инструмента по callId, ошибка, флаги."""
 
     __slots__ = ("prompt", "tool_names", "error", "text", "final_text",
-                 "finish_reason", "last_status", "cancelled", "finished",
-                 "timed_out", "last_activity", "watchdog", "stderr_tail")
+                 "finish_reason", "last_status", "phase", "slow_sent",
+                 "cancelled", "finished", "timed_out", "last_activity",
+                 "watchdog", "stderr_tail")
 
     def __init__(self, prompt: str) -> None:
         self.prompt = prompt
@@ -591,13 +629,19 @@ class _RunState:
         self.final_text = ""
         self.finish_reason = None
         self.last_status = None
+        # Фаза хода для UI: thinking -> answering -> idle. Статус ``slow``
+        # фазу не меняет: модель всё ещё думает/отвечает.
+        self.phase = "thinking"
+        # Подсказку о долгом размышлении шлём один раз за ход.
+        self.slow_sent = False
         self.cancelled = False
         # Ровно один терминальный колбэк на ход: кто первый — тот и отдал.
         self.finished = False
-        # Сработал watchdog: ход считается зависшим, даже если stop() уже
-        # пометил его отменённым (пользователь должен увидеть ошибку).
+        # Сработал жёсткий лимит полной тишины: ход считается зависшим,
+        # даже если stop() уже пометил его отменённым.
         self.timed_out = False
-        # Время последнего события рантайма (monotonic) — для watchdog.
+        # Время последнего события от сервера (monotonic) — для сторожа.
+        # События, которые движок эмитит сам (slow/фазы), его НЕ двигают.
         self.last_activity = time.monotonic()
         self.watchdog: threading.Thread | None = None
         # Объединённый хвост stderr за все попытки хода: если первый рантайм
@@ -836,7 +880,7 @@ class AgentEngine:
 
     # ----------------------------------------------------------- watchdog
     def _start_watchdog(self, run: _RunState) -> None:
-        """Сторож хода: без событий дольше RUN_WATCHDOG_SECONDS — таймаут."""
+        """Сторож хода: slow-подсказка через 3 минуты, обрыв — по 20 минутам."""
         thread = threading.Thread(
             target=self._watchdog, args=(run,), name="dsh-agent-watchdog",
             daemon=True)
@@ -848,12 +892,21 @@ class AgentEngine:
             _log_engine("watchdog: не удалось запустить поток", "watchdog")
 
     def _watchdog(self, run: _RunState) -> None:
-        """Погасить зависший ход и отдать ``on_error({"code": "timeout"})``.
+        """Следить за тишиной, не обрывая долгое размышление модели.
 
         ``Session.run`` в SDK ждёт ``session.status: idle`` без таймаута, поэтому
-        мёртвый/зависший рантайм или прокси держит поток вечно. Считаем ход
-        зависшим, если за ``RUN_WATCHDOG_SECONDS`` не пришло ни одного события:
-        закрываем рантайм (это разблокирует ``run``) и сообщаем об ошибке.
+        мёртвый/зависший рантайм или прокси держит поток вечно. При этом
+        модель может законно думать 5–10 минут, и раньше мы рвали такой ход.
+        Теперь:
+
+        * через ``SLOW_AFTER_SECONDS`` один раз эмитим ``status/slow`` — UI
+          показывает «модель размышляет», но ход продолжается;
+        * ход завершаем только если за ``RUN_SILENCE_LIMIT`` не пришло ни
+          одного события/байта от сервера: закрываем рантайм (это
+          разблокирует ``Session.run``) и отдаём ``silence_timeout``.
+
+        Запрос подтверждения у человека продлевает активность: это ожидание
+        ответа, а не зависание движка.
         """
         try:
             while True:
@@ -863,18 +916,33 @@ class AgentEngine:
                 # человека, а не зависание: продлеваем активность хода.
                 if self._has_pending_approval():
                     run.touch()
-                remaining = RUN_WATCHDOG_SECONDS - (time.monotonic()
-                                                    - run.last_activity)
-                if remaining <= 0:
+                now = time.monotonic()
+                silence = now - run.last_activity
+                # Порог подсказки: ровно один раз за ход и без сброса
+                # last_activity (иначе событие само себя «продлевало» бы).
+                if not run.slow_sent and silence >= SLOW_AFTER_SECONDS:
+                    run.slow_sent = True
+                    self._emit(
+                        run,
+                        {"type": "status", "state": SLOW_STATUS_STATE,
+                         "seconds": int(silence)},
+                        touch=False)
+                if silence >= RUN_SILENCE_LIMIT:
                     break
-                time.sleep(min(RUN_WATCHDOG_POLL, remaining))
+                # Просыпаемся не позже ближайшего порога, чтобы тесты с
+                # маленькими лимитами не ждали полный RUN_WATCHDOG_POLL.
+                wait = RUN_WATCHDOG_POLL
+                if not run.slow_sent:
+                    wait = min(wait, max(0.01, SLOW_AFTER_SECONDS - silence))
+                wait = min(wait, max(0.01, RUN_SILENCE_LIMIT - silence))
+                time.sleep(wait)
             with self._state_lock:
                 if run.finished:
                     return
                 run.timed_out = True
             _log_engine(
-                f"watchdog: за {RUN_WATCHDOG_SECONDS:.0f} с хода не пришло ни "
-                f"одного события — останавливаю рантайм "
+                f"watchdog: за {RUN_SILENCE_LIMIT:.0f} с не пришло ни одного "
+                f"события от сервера — останавливаю рантайм "
                 f"(session={self.session_id})", "watchdog")
             try:
                 self.stop()
@@ -884,10 +952,19 @@ class AgentEngine:
             # Обычно рабочий поток успевает выйти и сам отдать timeout через
             # finally (флаг finished не даст задвоить колбэк). Если поток
             # завис намертво — терминальный колбэк отдаём отсюда.
-            self._terminate_run(run, error=("timeout", TIMEOUT_MESSAGE))
+            self._terminate_run(run, error=self._silence_error())
         except Exception:  # noqa: BLE001 - сторож не должен ронять процесс
             _log_engine("watchdog: непредвиденная ошибка\n"
                         + traceback.format_exc(), "watchdog")
+
+    @staticmethod
+    def _silence_error() -> tuple[str, str]:
+        """Пара для on_error по жёсткому лимиту тишины (с учётом env)."""
+        minutes = max(1, int(round(RUN_SILENCE_LIMIT / 60.0)))
+        message = (
+            f"Сервер не присылал событий {minutes} мин. Ход остановлен, чтобы "
+            "не держать окно. Попробуйте ещё раз.")
+        return SILENCE_TIMEOUT_CODE, message
 
     def _terminate_run(self, run: _RunState, payload: dict | None = None,
                        error: tuple[str, str] | None = None) -> bool:
@@ -895,15 +972,15 @@ class AgentEngine:
 
         Первый вызов помечает ход завершённым и вызывает ``on_done``/
         ``on_error``; все последующие (гонка потока, сторожа, ``stop()``)
-        ничего не делают. Сработавший watchdog важнее флага ``cancelled``:
-        пользователь должен увидеть ``timeout``, а не тихую остановку.
+        ничего не делают. Сработавший лимит тишины важнее флага ``cancelled``:
+        пользователь должен увидеть ``silence_timeout``, а не тихую остановку.
         """
         with self._state_lock:
             if run.finished:
                 return False
             run.finished = True
         if error is None and run.timed_out:
-            error = ("timeout", TIMEOUT_MESSAGE)
+            error = self._silence_error()
         if error is not None:
             _log_engine(f"run: ошибка {error[0]} (session={self.session_id})",
                         "run")
@@ -925,8 +1002,9 @@ class AgentEngine:
     def _emit_retrying(self, run: _RunState, attempt: int) -> None:
         """Событие «перезапускаю движок» для UI перед повторной попыткой."""
         run.last_status = "retrying"
+        run.phase = "thinking"
         self._emit(run, {"type": "status", "state": "retrying",
-                         "attempt": int(attempt)})
+                         "attempt": int(attempt)}, touch=False)
 
     def _restart_runtime(self) -> bool:
         """Перезапустить умерший рантайм, не отменяя текущий ход.
@@ -986,7 +1064,8 @@ class AgentEngine:
                                 "Попробуйте перезапустить приложение."))
                 return
 
-            self._emit_status(run, "thinking")
+            # Новый ход начинается с фазы «Думает…»: текста от модели ещё нет.
+            self._begin_thinking(run, force=True)
             _log_engine(
                 f"run: старт session={self.session_id} "
                 f"prompt_chars={len(run.prompt)}", "run")
@@ -1055,7 +1134,8 @@ class AgentEngine:
                                             "Попробуйте ещё раз."))
                             return
                         run.touch()
-                        self._emit_status(run, "thinking")
+                        # Повторная попытка снова начинается с «Думает…».
+                        self._begin_thinking(run, force=True)
                         continue
                     self._emit_status(run, "idle")
                     self._terminate_run(
@@ -1141,7 +1221,9 @@ class AgentEngine:
                     return
                 status = payload.get("status")
                 if status == "running":
-                    self._emit_status(run, "thinking")
+                    # ``running`` приходит и во время ответа: не откатываем
+                    # фазу answering назад в thinking.
+                    self._begin_thinking(run)
                 elif status == "idle":
                     self._emit_status(run, "idle")
                 return
@@ -1211,6 +1293,8 @@ class AgentEngine:
             name = "tool"
         if isinstance(call_id, str):
             run.tool_names[call_id] = name
+        # Первый инструмент — тоже начало ответа, а не «Думает…».
+        self._begin_answering(run)
         self._emit(run, {
             "type": "tool", "phase": "start", "name": name,
             "args": _parse_arguments(data.get("arguments")),
@@ -1250,10 +1334,17 @@ class AgentEngine:
         # max-tokens/completed завершают ход обычно.
 
     # ---------------------------------------------------------- эмиссия
-    def _emit(self, run: _RunState, event: dict) -> None:
+    def _emit(self, run: _RunState, event: dict, *, touch: bool = True) -> None:
+        """Отдать событие в UI. ``touch=False`` — событие движка, не сервера.
+
+        Сторож считает тишину по ``last_activity``; собственные события
+        (slow, смена фазы) не должны продлевать ему жизнь, иначе жёсткий
+        лимит никогда бы не сработал.
+        """
         if run.cancelled:
             return
-        run.touch()             # эмиссия тоже активность хода
+        if touch:
+            run.touch()         # эмиссия по событию сервера = активность хода
         callback = self.on_event
         if callback is None:
             return
@@ -1263,14 +1354,40 @@ class AgentEngine:
             return
 
     def _emit_text(self, run: _RunState, text: str) -> None:
+        # Первый текст — переход «Думает…» → «Отвечает…».
+        self._begin_answering(run)
         run.text.append(text)
         self._emit(run, {"type": "text", "text": text})
+
+    def _begin_thinking(self, run: _RunState, force: bool = False) -> None:
+        """Фаза «Думает…»: ход начат, ответа ещё нет.
+
+        ``force`` — новый ход или повтор после падения рантайма, когда фазу
+        нужно вернуть даже из ``answering``. Обычный ``session.status:
+        running`` во время ответа фазу не откатывает.
+        """
+        if run.cancelled or run.finished:
+            return
+        if run.phase == "answering" and not force:
+            return
+        run.phase = "thinking"
+        self._emit_status(run, "thinking")
+
+    def _begin_answering(self, run: _RunState) -> None:
+        """Фаза «Отвечает…»: пришёл первый text/tool."""
+        if run.cancelled or run.finished or run.phase == "answering":
+            return
+        run.phase = "answering"
+        self._emit_status(run, "answering")
 
     def _emit_status(self, run: _RunState, state: str) -> None:
         if run.cancelled or run.last_status == state:
             return
         run.last_status = state
-        self._emit(run, {"type": "status", "state": state})
+        if state == "idle":
+            run.phase = "idle"
+        # Статус — событие движка, а не сервера: не продлеваем тишину.
+        self._emit(run, {"type": "status", "state": state}, touch=False)
 
     def _call_done(self, payload: dict) -> None:
         """on_done может принимать payload или не принимать аргументов."""

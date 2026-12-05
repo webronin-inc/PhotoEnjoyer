@@ -1001,12 +1001,21 @@ class App:
             rows = con.execute(
                 "SELECT id, ts, amount_rub, tokens, note, status FROM ai_topup "
                 "WHERE user_id=? ORDER BY id DESC LIMIT 20", (user["id"],)).fetchall()
+            # Глубокое мышление: админская настройка — единственный источник
+            # правды. Клиент по этим полям только рисует тумблер; сервер сам
+            # принудительно выключит thinking, если администратор запретил.
+            thinking = s["ai_agent_thinking"] == "1"
+            rub_per_million = ai.as_int(s["ai_rub_per_million"], 150)
             return {
                 "enabled": s["ai_enabled"] == "1",
                 "balance": ai.wallet_get(con, user["id"]),
                 "model": s["ai_model"],
+                "thinking_allowed": thinking,
+                "thinking_default": thinking,
+                "models": [{"id": s["ai_model"],
+                            "price_per_million": rub_per_million}],
                 "min_charge": ai.as_int(s["ai_min_charge"], 500),
-                "rub_per_million": ai.as_int(s["ai_rub_per_million"], 150),
+                "rub_per_million": rub_per_million,
                 "pay": {"details": s["ai_pay_details"],
                         "contact": general.get("support_contact", "")},
                 "requests": [dict(x) for x in rows],
@@ -1131,7 +1140,7 @@ class App:
                 if k not in b:
                     continue
                 v = b[k]
-                if k == "ai_enabled":
+                if k in ("ai_enabled", "ai_agent_thinking"):
                     v = "1" if v in (True, 1, "1", "true") else "0"
                 elif k in num_limits:
                     n = ai.as_int(v, -1)
