@@ -1009,3 +1009,262 @@ def test_panel_pdf_button_builds_with_appendix(tk_root, tmp_path, monkeypatch):
         assert panel._status_full == "PDF: 5 стр. (приложения не выбраны)"
     finally:
         panel.destroy()
+
+
+# ======================================================== HUD-раздел 12: КП/Договор
+def _fill_required(panel, *, object_name="квартиры, расположенной по адресу: г. Калининград"):
+    """Заполнить обязательные поля КП (кнопка «СФОРМИРОВАТЬ» станет активной)."""
+    panel.out_no_var.set("1714")
+    panel._set_text(panel.addr_text, "Соломиной Ангелине Владимировне")
+    panel.object_var.set(object_name)
+    panel.price_var.set("135000")
+    panel._update_words()
+    panel._select_expert_keys(["щавелев"])
+
+
+def _pump_until(root, cond, timeout=5.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        root.update()
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def test_panel_hud_frame_and_kind_switch(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        assert panel.title_label.cget("text") == "Коммерческое предложение"
+        assert panel._kind_tabs.get() == "kp"
+        assert panel._org_tabs.get() in ("ooo", "ano", "ip")
+        assert "ИТОГО:" in panel.sum_label.cget("text")
+
+        panel.out_no_var.set("42")
+        panel.price_var.set("100000")
+        panel._set_text(panel.addr_text, "Иванову Ивану Ивановичу")
+        panel._switch_kind("dogovor")
+        tk_root.update()
+        assert panel.kind == "dogovor"
+        assert panel.title_label.cget("text") == "Договор"
+        assert panel._kind_tabs.get() == "dogovor"
+        assert panel.out_no_var.get() == "42"
+        assert panel.price_var.get() == "100000"
+        texts = _label_texts(panel)
+        assert "Объект" not in texts and "Вид экспертизы" not in texts
+        assert "Паспорт" in texts
+
+        panel._switch_kind("kp")
+        tk_root.update()
+        assert panel.kind == "kp"
+        assert panel.title_label.cget("text") == "Коммерческое предложение"
+        assert panel.price_var.get() == "100000"
+    finally:
+        panel.destroy()
+
+
+def test_panel_form_button_disabled_until_required_fields(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        assert panel.btn_form.text == "СФОРМИРОВАТЬ"
+        assert panel.btn_form.is_enabled() is False
+        hint = panel.validation_hint.cget("text")
+        for word in ("заказчик", "объект", "стоимость"):
+            assert word in hint
+
+        panel.out_no_var.set("1714")
+        panel._set_text(panel.addr_text, "Соломиной Ангелине Владимировне")
+        assert panel.btn_form.is_enabled() is False       # объекта и цены нет
+        panel.object_var.set("квартиры")
+        panel.price_var.set("135000")
+        panel._update_words()
+        assert panel.btn_form.is_enabled() is True
+        assert "СФОРМИРОВАТЬ" in panel.validation_hint.cget("text")
+
+        panel.object_var.set("")
+        panel._refresh_validation()
+        assert panel.btn_form.is_enabled() is False
+        assert "объект" in panel.validation_hint.cget("text")
+
+        panel.expert_picker.select_keys([], notify=False)
+        panel._on_expert_selection()
+        assert panel.btn_form.is_enabled() is False
+        assert "эксперт" in panel.validation_hint.cget("text")
+    finally:
+        panel.destroy()
+
+
+def test_panel_inline_validation_red_frames_and_captions(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        panel._set_text(panel.addr_text, "")
+        panel.object_var.set("")
+        panel.price_var.set("0")
+        panel._touched.update({"customer", "object", "price"})
+        panel._refresh_validation(show_all=True)
+        tk_root.update()
+        red = "#EF4444"
+        for key in ("customer", "object", "price"):
+            assert panel._field_frames[key].cget("highlightbackground") == red
+            assert panel._error_labels[key].cget("text")
+        assert "Укажите заказчика" in panel._error_labels["customer"].cget("text")
+        assert panel.btn_form.is_enabled() is False
+
+        # заполнили — рамка снова обычная, подписи исчезли
+        panel._set_text(panel.addr_text, "Соломиной Ангелине Владимировне")
+        panel.object_var.set("квартиры")
+        panel.price_var.set("1200")
+        panel._update_words()
+        panel._refresh_validation()
+        tk_root.update()
+        assert panel._field_frames["customer"].cget("highlightbackground") != red
+        assert panel._error_labels["customer"].cget("text") == ""
+        assert panel.btn_form.is_enabled() is True
+    finally:
+        panel.destroy()
+
+
+def test_panel_form_action_blocks_until_valid(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        calls = []
+        panel._save_word = lambda: calls.append("save")
+        panel._form_action()
+        assert calls == []
+        assert panel._status_error is True
+
+        _fill_required(panel)
+        panel._form_action()
+        assert calls == ["save"]
+    finally:
+        panel.destroy()
+
+
+def test_panel_expert_search_and_specialization(tk_root):
+    from photogrid.documents import panel as panel_module
+
+    panel = _panel(tk_root, "kp")
+    try:
+        total = len(panel.expert_picker.all_experts)
+        assert total > 1
+        panel.expert_search_var.set("мунько")
+        tk_root.update()
+        assert len(panel.expert_picker.experts) == 1
+        assert panel.expert_picker.experts[0].key == "мунько"
+        assert panel._selected_experts()                   # выбор не сбросился
+        assert panel.selected_label.cget("text").startswith("Выбрано: 1")
+        assert "Найдено: 1" in panel.expert_found_label.cget("text")
+
+        panel.expert_search_var.set("такого-нет")
+        tk_root.update()
+        assert panel.expert_picker.experts == []
+        assert "Выбрано:" in panel.selected_label.cget("text")
+
+        panel.expert_search_var.set("")
+        tk_root.update()
+        assert len(panel.expert_picker.experts) == total
+
+        expert = panel.expert_picker.all_experts[0]
+        assert panel_module._expert_specialization(expert)
+        assert panel_module._doc_kind_counts(expert)
+    finally:
+        panel.destroy()
+
+
+def test_panel_expert_cards_selected_highlight(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        panel._select_expert_keys(["щавелев", "мунько"])
+        tk_root.update()
+        assert set(panel.expert_picker.selected_keys()) == {"щавелев", "мунько"}
+        assert panel.selected_label.cget("text") == "Выбрано: 2"
+        assert "Выбрано: 2" in panel.selected_label.cget("text")
+    finally:
+        panel.destroy()
+
+
+def test_panel_sum_in_bottom_bar(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        panel.price_var.set("135000")
+        panel._update_words()
+        assert panel.sum_label.cget("text") == "ИТОГО: 135 000 руб."
+        panel.price_var.set("")
+        panel._update_words()
+        assert panel.sum_label.cget("text") == "ИТОГО: —"
+    finally:
+        panel.destroy()
+
+
+def test_panel_progress_success_and_open_actions(tk_root, tmp_path):
+    import time
+
+    panel = _panel(tk_root, "kp")
+    try:
+        target = tmp_path / "КП.docx"
+        target.write_bytes(b"docx")
+        panel._pending_path = str(target)
+
+        def work():
+            time.sleep(0.35)                 # успеваем увидеть индикатор
+            return "Word сохранён: КП.docx"
+
+        panel._run_task("Собираю документ…", work)
+        assert panel._busy is True
+        assert panel._progress_shown is True
+        assert panel.progress.winfo_manager() == "grid"
+        assert panel._status_full == "Собираю документ…"
+        assert panel.btn_form.is_enabled() is False
+
+        assert _pump_until(tk_root, lambda: not panel._busy)
+        assert panel._status_full == "Word сохранён: КП.docx"
+        assert panel._progress_shown is False
+        assert panel.btn_open_file.winfo_manager() == "grid"
+        assert panel.btn_open_folder.winfo_manager() == "grid"
+        assert panel._last_saved == str(target)
+    finally:
+        panel.destroy()
+
+
+def test_panel_progress_error_is_a_line_not_a_dialog(tk_root):
+    panel = _panel(tk_root, "kp")
+    try:
+        def boom():
+            raise RuntimeError("Word не отвечает")
+        panel._run_task("Собираю документ…", boom)
+        assert _pump_until(tk_root, lambda: not panel._busy)
+        assert "Word не отвечает" in panel._status_full
+        assert panel._status_error is True
+        assert panel.status.cget("fg") == "#EF4444"
+        assert panel._progress_shown is False
+        assert panel.btn_open_file.winfo_manager() == ""
+        assert panel.winfo_exists()
+    finally:
+        panel.destroy()
+
+
+def test_panel_open_file_and_folder_actions(tk_root, tmp_path, monkeypatch):
+    from photogrid.documents import panel as panel_module
+
+    panel = _panel(tk_root, "kp")
+    try:
+        target = tmp_path / "out.docx"
+        target.write_bytes(b"docx")
+        panel._last_saved = str(target)
+        started = []
+        monkeypatch.setattr(panel_module.os, "startfile",
+                            lambda path: started.append(path), raising=False)
+        panel._open_saved_file()
+        assert started == [str(target)]
+        assert "Открыт файл" in panel._status_full
+
+        launched = []
+        monkeypatch.setattr(panel_module.subprocess, "Popen",
+                            lambda args, **kwargs: launched.append(args))
+        panel._open_saved_folder()
+        assert launched and "explorer" in launched[-1][0]
+        assert "Открыта папка" in panel._status_full
+    finally:
+        panel.destroy()
+

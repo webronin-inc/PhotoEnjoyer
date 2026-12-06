@@ -1,15 +1,18 @@
-"""Tkinter-панель «Коммерческое предложение» и «Договор».
+"""Tkinter-панель «Коммерческое предложение» и «Договор» в HUD-стиле.
 
 Конструктор: ``DocumentsPanel(parent, p, kind, on_back, session=None)``,
-где ``kind`` — ``"kp"`` или ``"dogovor"``. Панель рисуется в палитре
-приложения (``p = DARK``): карточки, GradientButton, тёмные поля.
+где ``kind`` — ``"kp"`` или ``"dogovor"``. Оформление — палитра и компоненты
+``screens/ai_hud`` (``HudPanel``, ``HudButton``, ``Chip``, шрифты), поэтому
+``p`` оставлен только для совместимости с хабом.
 
 Импорт Tkinter и Pillow отложен до первого обращения к DocumentsPanel,
 поэтому модели, шаблоны и сумма прописью тестируются без дисплея.
 """
 from __future__ import annotations
 
+import os
 import queue
+import subprocess
 import tempfile
 import threading
 from datetime import date
@@ -22,8 +25,9 @@ from .docx_builder import (
 )
 from .models import (
     PAYMENT_MODES, TERM_PHRASES, Contract, Customer,
-    DocumentRef, Proposal, area_groups, experts_for_area, format_date_dot,
-    group_for_code, parse_date, split_questions, sro_available, sro_document,
+    DocumentRef, Proposal, area_groups, area_info, experts_for_area,
+    format_date_dot, group_for_code, parse_date, split_questions,
+    sro_available, sro_document,
 )
 from .templates import fill_template, templates_for
 
@@ -33,10 +37,14 @@ Image = None
 ImageTk = None
 GradientButton = None
 enable_mousewheel = None
+ai_hud = None
+HudButton = None
 _PanelScrollbar = None
 _Card = None
 _ExpertPicker = None
 _PanelCheck = None
+_HudSegmented = None
+_HudCard = None
 _PANEL_CLS = None
 
 
@@ -67,6 +75,46 @@ def _short_name(expert) -> str:
     return expert.name or ""
 
 
+def _expert_specialization(expert) -> str:
+    """Специализация эксперта человеческим языком: «Строительно-техническая · Оценка».
+
+    В данных ``direction_codes`` — это и коды Минюста (16.1, 17.2), и короткие
+    ключи видов («психо», «стройтех»). Служебные «образование»/«орг» в подпись
+    не берём: это не специализация, а тип записи.
+    """
+    labels: list[str] = []
+    for code in expert.direction_codes or ():
+        text = str(code or "").strip()
+        if not text or text.lower() in ("образование", "орг"):
+            continue
+        info = area_info(text)
+        label = (info.get("short") or info.get("name") or "").strip()
+        if not label:
+            label = text
+        label = label[:1].upper() + label[1:]
+        if label not in labels:
+            labels.append(label)
+    return " · ".join(labels[:2]) or "эксперт"
+
+
+def _doc_kind_counts(expert) -> dict[str, int]:
+    """Сколько у эксперта документов каждого вида (для иконок в карточке)."""
+    counts: dict[str, int] = {}
+    for doc in expert.documents or ():
+        kind = (doc.kind or "документ").strip().lower()
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def _plural_docs(count: int) -> str:
+    """«1 документ», «2 документа», «5 документов»."""
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} документ"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return f"{count} документа"
+    return f"{count} документов"
+
+
 def _panel_class():
     """Собрать класс панели после импорта Tkinter/Pillow."""
     global tk, Image, ImageTk, GradientButton, enable_mousewheel, _PanelScrollbar
@@ -75,6 +123,7 @@ def _panel_class():
         return _PANEL_CLS
     import tkinter as tk  # noqa: PLC0415 — отложенный импорт
     from PIL import Image, ImageTk  # noqa: PLC0415
+    from ..screens import ai_hud  # noqa: PLC0415 — палитра/компоненты HUD
     from ..ui_widgets import (  # noqa: PLC0415
         GradientButton, enable_mousewheel, rounded_rect,
     )
@@ -162,59 +211,162 @@ def _panel_class():
                 self._command("scroll", int(-event.delta / 120), "units")
             return "break"
 
-    class RoundedCard(tk.Canvas):
-        """Карточка со скруглёнными углами: фон рисуем на Canvas, контент — Frame.
+    class HudSegmented(tk.Canvas):
+        """Сегментный переключатель HUD: «КП | Договор» и «ООО | АНО | ИП».
 
-        Внутри карточки — обычный Frame; он получает размер холста минус
-        отступы, поэтому содержимое не наезжает на скругления.
+        Рисуем сами: системные Radiobutton/Notebook в тёмной теме выглядят
+        чужеродно. Клик по сегменту вызывает ``command(value)``; ``set``
+        меняет выбор без вызова команды (для синхронизации состояния).
         """
 
-        def __init__(self, master, palette, padding=12, radius=14):
-            super().__init__(master, bg=palette["bg"], highlightthickness=0,
-                             bd=0, takefocus=0)
-            self._palette = palette
-            self._padding = padding
-            self._radius = radius
-            self.body = tk.Frame(self, bg=palette["surface"])
-            self._window = self.create_window(
-                padding, padding, window=self.body, anchor="nw")
-            self.bind("<Configure>", self._on_resize, add="+")
-
-        def _on_resize(self, event):
-            self.delete("card-bg")
-            rounded_rect(self, 1, 1, max(2, event.width - 1),
-                         max(2, event.height - 1), radius=self._radius,
-                         fill=self._palette["surface"],
-                         outline=self._palette["border"], width=1,
-                         tags="card-bg")
-            self.tag_lower("card-bg")
-            self.itemconfigure(
-                self._window,
-                width=max(1, event.width - 2 * self._padding),
-                height=max(1, event.height - 2 * self._padding),
-            )
-
-    class ExpertPicker(tk.Canvas):
-        """Список экспертов с чекбоксами: клик — отметка, Shift — диапазон.
-
-        Обычный Listbox не умеет показывать чекбоксы, а Treeview в тёмной теме
-        выглядит чужеродно. Рисуем строки сами: чекбокс, ФИО и число документов.
-        """
-
-        def __init__(self, master, palette, px, font, on_change):
+        def __init__(self, master, palette, px, font, options, value=None,
+                     command=None, height=26, padx=10):
             self._palette = palette
             self._px = px
             self._font = font
-            self._on_change = on_change
-            self._row = px(26)
-            super().__init__(master, bg=palette["surface_alt"],
-                             height=self._row * 4, highlightthickness=0,
+            self._segments = [(str(key), str(label)) for key, label in options]
+            self._command = command
+            self._value = value if value is not None else (
+                self._segments[0][0] if self._segments else "")
+            self._hover = None
+            self._padx = px(padx)
+            self._height = px(height)
+            self._font_obj = None
+            self._widths = []
+            for _key, label in self._segments:
+                self._widths.append(self._measure(label) + 2 * self._padx)
+            total = max(1, sum(self._widths) + len(self._widths) - 1)
+            super().__init__(master, width=total, height=self._height,
+                             bg=palette["surface_alt"], highlightthickness=0,
                              bd=0, takefocus=0, cursor="hand2")
+            self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+            self.bind("<Button-1>", self._on_click)
+            self.bind("<Motion>", self._on_motion)
+            self.bind("<Leave>", self._on_leave)
+            self._redraw()
+
+        def _measure(self, text):
+            if self._font_obj is None:
+                import tkinter.font as tkfont  # noqa: PLC0415
+                self._font_obj = tkfont.Font(font=self._font)
+            return self._font_obj.measure(text)
+
+        def get(self):
+            return self._value
+
+        def set(self, value, notify=False):
+            value = str(value)
+            if value == self._value:
+                return
+            self._value = value
+            self._redraw()
+            if notify and self._command:
+                self._command(value)
+
+        def _cell_at(self, x):
+            offset = 0
+            for index, width in enumerate(self._widths):
+                if offset <= x <= offset + width:
+                    return index
+                offset += width + 1
+            return -1
+
+        def _on_click(self, event):
+            index = self._cell_at(event.x)
+            if index < 0:
+                return
+            key = self._segments[index][0]
+            if key != self._value:
+                self.set(key, notify=True)
+
+        def _on_motion(self, event):
+            index = self._cell_at(event.x)
+            if index != self._hover:
+                self._hover = index
+                self._redraw()
+
+        def _on_leave(self, _event):
+            if self._hover is not None:
+                self._hover = None
+                self._redraw()
+
+        def _redraw(self):
+            p = self._palette
+            self.delete("all")
+            width = max(1, self.winfo_width())
+            height = max(1, self.winfo_height())
+            self.create_rectangle(1, 1, width - 1, height - 1,
+                                  fill=p["panel2"], outline=p["border"])
+            offset = 0
+            for index, ((key, label), cell) in enumerate(
+                    zip(self._segments, self._widths)):
+                selected = key == self._value
+                hovered = index == self._hover and not selected
+                x0 = offset + 2
+                x1 = offset + cell - 1
+                if selected:
+                    self.create_rectangle(
+                        x0, 3, x1, height - 3,
+                        fill=ai_hud.mix(p["cyan"], p["panel2"], 0.16),
+                        outline=ai_hud.mix(p["cyan"], p["panel2"], 0.55))
+                elif hovered:
+                    self.create_rectangle(x0, 3, x1, height - 3,
+                                          fill=p["border"], outline="")
+                self.create_text(offset + cell / 2, height / 2, text=label,
+                                 fill=(p["cyan"] if selected else
+                                       (p["text"] if hovered else p["muted"])),
+                                 font=self._font)
+                if index < len(self._segments) - 1:
+                    self.create_line(offset + cell, 5, offset + cell,
+                                     height - 5, fill=p["border"])
+                offset += cell + 1
+
+    def make_hud_card(master, pad=10):
+        """Карточка HUD: рамка, угловые скобки, ``.content`` и псевдоним ``.body``."""
+        card = ai_hud.HudPanel(
+            master, scale=1.0, bg=ai_hud.PANEL, border=ai_hud.BORDER,
+            brackets=True, pad=pad)
+        card.body = card.content
+        return card
+
+    _Card = make_hud_card
+
+    class ExpertPicker(tk.Canvas):
+        """HUD-карточки экспертов: чекбокс, ФИО, специализация, иконки документов.
+
+        Строки рисуем на Canvas: системный Listbox не умеет чекбоксы, а
+        Treeview в тёмной теме выглядит чужеродно. Клик — отметка, Shift —
+        диапазон, Ctrl — добавить к диапазону. Поиск по имени фильтрует
+        видимые карточки, не сбрасывая уже выбранных экспертов.
+        """
+
+        DOC_HUES = {
+            "диплом": ai_hud.CYAN,
+            "сертификат": ai_hud.LIME,
+            "сро": ai_hud.MAGENTA,
+            "реестр": ai_hud.AMBER,
+            "полис": ai_hud.MUTED,
+        }
+
+        def __init__(self, master, palette, px, font, on_change,
+                     font_small=None):
+            self._palette = palette
+            self._px = px
+            self._font = font
+            self._font_small = font_small or font
+            self._on_change = on_change
+            self._row = px(50)
+            super().__init__(master, bg=palette["panel"], height=self._row * 3,
+                             highlightthickness=0, bd=0, takefocus=0,
+                             cursor="hand2")
+            self._all_experts = []
             self._experts = []
             self._selected = []
+            self._filter = ""
             self._anchor = None
             self._hover = -1
             self._font_obj = None
+            self._small_obj = None
             self.bind("<Configure>", lambda _e: self._redraw(), add="+")
             self.bind("<Button-1>", self._on_click)
             self.bind("<Motion>", self._on_motion)
@@ -226,25 +378,51 @@ def _panel_class():
         def experts(self):
             return list(self._experts)
 
+        @property
+        def all_experts(self):
+            return list(self._all_experts)
+
         def selected_keys(self):
             return list(self._selected)
 
         def selected_experts(self):
-            return [expert for expert in self._experts
+            return [expert for expert in self._all_experts
                     if expert.key in self._selected]
 
         def set_experts(self, experts, keys=()):
-            self._experts = list(experts or [])
+            self._all_experts = list(experts or [])
             wanted = set(keys or ())
-            self._selected = [e.key for e in self._experts if e.key in wanted]
+            self._selected = [e.key for e in self._all_experts
+                              if e.key in wanted]
             self._anchor = None
             self._hover = -1
-            self.yview_moveto(0)
+            self._apply_filter(focus_top=True)
+
+        def set_filter(self, text):
+            """Поиск по ФИО: пустая строка показывает всех."""
+            value = str(text or "").strip().lower()
+            if value == self._filter:
+                return
+            self._filter = value
+            self._anchor = None
+            self._hover = -1
+            self._apply_filter(focus_top=True)
+
+        def _apply_filter(self, focus_top=False):
+            if self._filter:
+                self._experts = [
+                    expert for expert in self._all_experts
+                    if self._filter in (expert.name or "").lower()]
+            else:
+                self._experts = list(self._all_experts)
+            if focus_top:
+                self.yview_moveto(0)
             self._redraw()
 
         def select_keys(self, keys, notify=True):
             wanted = set(keys or ())
-            self._selected = [e.key for e in self._experts if e.key in wanted]
+            self._selected = [e.key for e in self._all_experts
+                              if e.key in wanted]
             self._anchor = None
             self._redraw()
             self.ensure_visible()
@@ -259,7 +437,7 @@ def _panel_class():
                        if expert.key in self._selected]
             if not indexes:
                 return
-            total = max(1, len(self._experts) * self._row)
+            total = max(1, len(self._all_experts) * self._row)
             top = max(0, min(indexes) - 1) * self._row
             self.yview_moveto(top / total)
 
@@ -268,16 +446,18 @@ def _panel_class():
             index = int(self.canvasy(y) // max(1, self._row))
             return index if 0 <= index < len(self._experts) else -1
 
-        def _measure(self, text):
+        def _measure(self, text, small=False):
             if self._font_obj is None:
                 import tkinter.font as tkfont  # noqa: PLC0415
                 self._font_obj = tkfont.Font(font=self._font)
-            return self._font_obj.measure(text)
+                self._small_obj = tkfont.Font(font=self._font_small)
+            obj = self._small_obj if small else self._font_obj
+            return obj.measure(text)
 
-        def _fit_text(self, text, limit):
-            if self._measure(text) <= limit:
+        def _fit_text(self, text, limit, small=False):
+            if self._measure(text, small) <= limit:
                 return text
-            while text and self._measure(text + "…") > limit:
+            while text and self._measure(text + "…", small) > limit:
                 text = text[:-1]
             return text.rstrip() + "…"
 
@@ -324,49 +504,144 @@ def _panel_class():
             return "break"
 
         # ---- отрисовка
+        def _doc_icon(self, x, y, kind, color, size):
+            """Крошечная геометрическая иконка документа (без Pillow)."""
+            half = size / 2
+            x0, y0, x1, y1 = x - half, y - half, x + half, y + half
+            if kind == "сро":
+                self.create_polygon(
+                    x, y0, x1, y0 + size * 0.22, x1, y0 + size * 0.58,
+                    x, y1, x0, y0 + size * 0.58, x0, y0 + size * 0.22,
+                    outline=color, fill="", width=1)
+                self.create_line(x, y0 + size * 0.42, x, y0 + size * 0.66,
+                                 fill=color)
+                return
+            self.create_rectangle(x0, y0, x1, y1, outline=color, width=1)
+            if kind == "диплом":
+                self.create_oval(x - size * 0.16, y + size * 0.12,
+                                 x + size * 0.16, y + size * 0.44,
+                                 outline=color)
+            elif kind == "сертификат":
+                self.create_line(x - size * 0.20, y - size * 0.08,
+                                 x, y + size * 0.10, x + size * 0.20,
+                                 y - size * 0.08, fill=color)
+            elif kind == "полис":
+                self.create_line(x - size * 0.22, y, x + size * 0.22, y,
+                                 fill=color)
+                self.create_line(x, y - size * 0.22, x, y + size * 0.22,
+                                 fill=color)
+            else:
+                self.create_line(x - size * 0.24, y - size * 0.16,
+                                 x + size * 0.24, y - size * 0.16, fill=color)
+                self.create_line(x - size * 0.24, y + size * 0.02,
+                                 x + size * 0.24, y + size * 0.02, fill=color)
+                self.create_line(x - size * 0.24, y + size * 0.20,
+                                 x + size * 0.08, y + size * 0.20, fill=color)
+
+        def _doc_summary(self, expert):
+            """Иконки видов документов с количеством: [(kind, count), …]."""
+            counts = _doc_kind_counts(expert)
+            ordered = []
+            for kind in ("диплом", "сертификат", "сро", "реестр", "полис"):
+                count = counts.pop(kind, 0)
+                if count:
+                    ordered.append((kind, count))
+            for kind, count in sorted(counts.items()):
+                ordered.append((kind, count))
+            return ordered[:4]
+
         def _redraw(self):
             self.delete("all")
             p = self._palette
             width = max(1, self.winfo_width())
             row = self._row
+            if not self._experts:
+                self.create_text(
+                    width / 2, max(row, self.winfo_height()) / 2,
+                    text=("Никого не найдено" if self._filter
+                          else "Нет экспертов по виду экспертизы"),
+                    fill=p["text_faint"], font=self._font_small)
+                self.configure(scrollregion=(0, 0, width, row))
+                return
             for index, expert in enumerate(self._experts):
                 top = index * row
                 selected = expert.key in self._selected
+                hovered = index == self._hover
                 if selected:
-                    rounded_rect(self, 3, top + 1, width - 3, top + row - 1,
-                                 radius=7, fill=p["accent_soft"], outline="")
-                elif index == self._hover:
-                    rounded_rect(self, 3, top + 1, width - 3, top + row - 1,
-                                 radius=7, fill=p["surface_hi"], outline="")
+                    fill = ai_hud.mix(p["panel"], p["cyan"], 0.10)
+                    border = ai_hud.mix(p["cyan"], p["panel"], 0.55)
+                elif hovered:
+                    fill, border = p["panel2"], p["borderHi"]
+                else:
+                    fill, border = p["panel2"], p["border"]
+                self.create_rectangle(1, top + 1, width - 1, top + row - 4,
+                                      fill=fill, outline=border)
+                if selected:
+                    self.create_rectangle(1, top + 1, self._px(3), top + row - 4,
+                                          fill=p["cyan"], outline="")
+
                 box = self._px(13)
-                x0, y0 = self._px(9), top + (row - box) // 2
+                x0 = self._px(9)
+                y0 = top + self._px(9)
                 if selected:
-                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=4,
-                                 fill=p["accent"], outline="")
+                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=3,
+                                 fill=p["cyan"], outline="")
                     self.create_line(
-                        x0 + self._px(3), y0 + box * 0.55,
-                        x0 + box * 0.42, y0 + box * 0.8,
-                        x0 + box - self._px(3), y0 + box * 0.28,
-                        fill="#ffffff", width=max(1, self._px(2)),
+                        x0 + self._px(3), y0 + box * 0.52,
+                        x0 + box * 0.42, y0 + box * 0.78,
+                        x0 + box - self._px(3), y0 + box * 0.26,
+                        fill="#04141A", width=max(1, self._px(2)),
                         capstyle="round", joinstyle="round")
                 else:
-                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=4,
-                                 fill=p["surface"], outline=p["text_faint"])
+                    rounded_rect(self, x0, y0, x0 + box, y0 + box, radius=3,
+                                 fill=p["panel"], outline=p["text_faint"])
+
                 text_x = x0 + box + self._px(8)
-                count_text = f"{len(expert.documents)} док."
-                count_width = self._measure(count_text) + self._px(12)
                 parts = (expert.name or "").split()
                 if len(parts) >= 3:
                     full = f"{parts[0]} {parts[1][0]}.{parts[2][0]}."
                 else:
                     full = expert.name or ""
-                name = self._fit_text(full, width - text_x - count_width)
-                self.create_text(text_x, top + row / 2, text=name, anchor="w",
-                                 fill=p["text"], font=self._font)
-                self.create_text(width - self._px(8), top + row / 2,
+                # иконки документов — справа в первой строке
+                icons = self._doc_summary(expert)
+                icon_step = self._px(17)
+                icons_width = 0
+                for _kind, _count in icons:
+                    icons_width += icon_step
+                name_limit = max(self._px(60), width - text_x - icons_width
+                                 - self._px(10))
+                name = self._fit_text(full, name_limit)
+                self.create_text(text_x, top + self._px(12), text=name,
+                                 anchor="w",
+                                 fill=p["text"] if selected else p["text"],
+                                 font=self._font)
+                cursor = width - self._px(8) - icons_width + icon_step / 2
+                for kind, count in icons:
+                    color = self.DOC_HUES.get(kind, p["muted"])
+                    self._doc_icon(cursor, top + self._px(14), kind, color,
+                                   self._px(12))
+                    if count > 1:
+                        self.create_text(cursor + self._px(5),
+                                         top + self._px(20), text=str(count),
+                                         fill=color,
+                                         font=ai_hud.font_mono(6, True))
+                    cursor += icon_step
+
+                spec = _expert_specialization(expert)
+                count_text = _plural_docs(len(expert.documents or ()))
+                count_width = self._measure(count_text, small=True) + self._px(8)
+                spec = self._fit_text(
+                    spec, max(self._px(50),
+                              width - text_x - count_width - self._px(8)),
+                    small=True)
+                self.create_text(text_x, top + self._px(31), text=spec,
+                                 anchor="w", fill=p["muted"],
+                                 font=self._font_small)
+                self.create_text(width - self._px(8), top + self._px(31),
                                  text=count_text, anchor="e",
-                                 fill=p["text_faint"], font=self._font)
-            self.configure(scrollregion=(0, 0, width, max(row, row * len(self._experts))))
+                                 fill=p["text_faint"], font=self._font_small)
+            self.configure(scrollregion=(0, 0, width,
+                                         max(row, row * len(self._experts))))
 
     class PanelCheck(tk.Canvas):
         """Галочка документа или тумблер СРО в палитре панели.
@@ -454,10 +729,18 @@ def _panel_class():
                              fill="#ffffff" if self._enabled else p["text_faint"],
                              outline="")
 
-    _Card = RoundedCard
-    _ExpertPicker = ExpertPicker
-    _PanelCheck = PanelCheck
-    _PanelScrollbar = PanelScrollbar
+    globals().update({
+        "ai_hud": ai_hud,
+        "HudButton": ai_hud.HudButton,
+        "HudSegmented": HudSegmented,
+        "make_hud_card": make_hud_card,
+        "_Card": make_hud_card,
+        "_HudSegmented": HudSegmented,
+        "_HudCard": make_hud_card,
+        "_ExpertPicker": ExpertPicker,
+        "_PanelCheck": PanelCheck,
+        "_PanelScrollbar": PanelScrollbar,
+    })
     _PANEL_CLS = type(
         "DocumentsPanel",
         (_DocumentsPanelMixin, tk.Frame),
@@ -479,7 +762,7 @@ class _DocumentsPanelMixin:
     HEIGHT = 580
 
     def __init__(self, parent, p, kind, on_back, session=None):
-        self.p = p
+        self.p = ai_hud.HUD          # палитра и компоненты — только ai_hud
         self.kind = "dogovor" if str(kind).lower().startswith("dog") else "kp"
         self.on_back = on_back
         self.session = session
@@ -495,6 +778,18 @@ class _DocumentsPanelMixin:
         self._term_phrase = TERM_PHRASES[0]
         self._proposal_work_type = "экспертиза"
         self._templates = templates_for(self.kind)
+        # валидация на месте: какие поля трогали и где рисовать ошибку
+        self._touched: set[str] = set()
+        self._field_frames: dict[str, object] = {}
+        self._error_labels: dict[str, object] = {}
+        self._error_prompts: dict[str, str] = {}
+        self._doc_tiles: dict = {}
+        self._last_saved: str | None = None
+        self._pending_path: str | None = None
+        self._progress_job = None
+        self._progress_step = 0
+        self._kind_tabs = None
+        self._org_tabs = None
         # В списке — только понятные виды экспертизы (без кодов Минюста),
         # с числом экспертов в каждом.
         self._area_groups = area_groups()
@@ -531,8 +826,8 @@ class _DocumentsPanelMixin:
         self._compact = False
 
         super().__init__(
-            parent, bg=p["bg"], width=self._panel_w, height=self._panel_h,
-            highlightthickness=1, highlightbackground=p["border"],
+            parent, bg=self.p["bg"], width=self._panel_w, height=self._panel_h,
+            highlightthickness=1, highlightbackground=self.p["border"],
         )
         self.pack_propagate(False)
         self.grid_propagate(False)
@@ -548,30 +843,28 @@ class _DocumentsPanelMixin:
 
     # ------------------------------------------------------------------ вид
     def _font(self, size, bold=False):
-        return ("Segoe UI", size, "bold") if bold else ("Segoe UI", size)
+        return ai_hud.font_text(size, bold)
+
+    def _mono(self, size=8, bold=False):
+        return ai_hud.font_mono(size, bold)
 
     def _button(self, parent, text, command, primary=False, width=None):
-        if primary and GradientButton is not None:
-            return GradientButton(parent, self.p, text=text, icon=None, height=38,
-                                  command=command)
+        if primary:
+            return HudButton(
+                parent, self._scale, text=text, command=command,
+                variant="primary", height=self._px(30),
+                font=self._mono(8, True),
+                width=width)
         return self._ghost_button(parent, text, command, width=width)
 
     def _ghost_button(self, parent, text, command, width=None, bg=None,
-                      size=9, padx=12, pady=7):
-        """Вторичная кнопка с hover-подсветкой в палитре панели."""
-        base = bg or self.p["surface_alt"]
-        button = tk.Button(
-            parent, text=text, command=command, bd=0, relief="flat",
-            cursor="hand2", bg=base, fg=self.p["text_dim"],
-            activebackground=self.p["surface_hi"], activeforeground=self.p["text"],
-            font=self._font(size), padx=self._px(padx), pady=self._px(pady),
-            highlightthickness=0, takefocus=0, width=width,
-        )
-        button.bind("<Enter>", lambda _e: button.configure(
-            bg=self.p["surface_hi"], fg=self.p["text"]))
-        button.bind("<Leave>", lambda _e: button.configure(
-            bg=base, fg=self.p["text_dim"]))
-        return button
+                      size=8, padx=10, pady=6, height=30):
+        """Вторичная кнопка HUD с hover-подсветкой."""
+        return HudButton(
+            parent, self._scale, text=text, command=command,
+            variant="ghost", height=self._px(height),
+            font=self._mono(size, True), bg=bg or self.p["panel"],
+            width=width)
 
     def _check(self, parent, variable, command=None, style="check",
                background=None):
@@ -605,10 +898,13 @@ class _DocumentsPanelMixin:
             **kwargs,
         )
 
-    def _card(self, parent, padding=12):
-        """Карточка со скруглёнными углами; контент кладём в ``.body``."""
-        return _Card(parent, self.p, padding=self._px(padding),
-                     radius=self._px(14))
+    def _card(self, parent, padding=10):
+        """HUD-карточка: рамка, угловые скобки; контент кладём в ``.body``."""
+        card = _Card(parent, pad=self._px(padding))
+        # размер задаёт grid, а не запрос содержимого: иначе правая колонка
+        # распухает на 150 % DPI и выдавливает форму
+        card.pack_propagate(False)
+        return card
 
     def _section(self, parent, title, hint=""):
         """Секция-карточка внутри формы: заголовок, акцентная черта, тело."""
@@ -628,6 +924,7 @@ class _DocumentsPanelMixin:
                      fg=p["text_faint"], font=self._font(7)).pack(side=tk.RIGHT)
         body = tk.Frame(outer, bg=p["surface_alt"])
         body.pack(fill=tk.X, padx=self._px(10), pady=(self._px(2), self._px(3)))
+        body._frame = outer
         return body
 
     def _field_group(self, parent, label):
@@ -637,6 +934,26 @@ class _DocumentsPanelMixin:
         tk.Label(box, text=label, bg=self.p["surface_alt"],
                  fg=self.p["text_faint"], font=self._font(8)).pack(anchor="w")
         return box
+
+    # ------------------------------------------------------- валидация на месте
+    def _attach_error(self, parent, key, prompt):
+        """Место под красную подпись ошибки под полем (спрятано до проверки)."""
+        label = tk.Label(parent, text="", bg=self.p["surface_alt"],
+                         fg=self.p["danger"], font=self._font(7),
+                         anchor="w", justify="left")
+        self._error_labels[key] = label
+        self._error_prompts[key] = prompt
+        return label
+
+    def _bind_validation(self, widget, key):
+        """Поле «трогали» после ввода/ухода фокуса — тогда и показываем ошибку."""
+        def touched(_event=None):
+            self._touched.add(key)
+            self._refresh_validation()
+
+        widget.bind("<KeyRelease>", touched, add="+")
+        widget.bind("<FocusOut>", touched, add="+")
+        return touched
 
     # ------------------------------------------------------------ вспомогательное
     def _px(self, value):
@@ -658,10 +975,10 @@ class _DocumentsPanelMixin:
         return width, height
 
     def _calc_docs_width(self):
-        """Ширина правой колонки: 340 px, но не больше ~38 % панели."""
-        wanted = self._px(340)
-        ceiling = max(self._px(190), int(self._panel_w * 0.38))
-        return max(self._px(180), min(wanted, ceiling))
+        """Ширина правой колонки: 300 px, но не больше ~36 % панели."""
+        wanted = self._px(300)
+        ceiling = max(self._px(180), int(self._panel_w * 0.36))
+        return max(self._px(170), min(wanted, ceiling))
 
     def _apply_docs_width(self):
         if not hasattr(self, "docs"):
@@ -712,8 +1029,10 @@ class _DocumentsPanelMixin:
             if int(self.questions_text.cget("height")) != lines:
                 self.questions_text.configure(height=lines)
         if hasattr(self, "expert_picker"):
-            rows = 2 if compact else 4
-            height = self._px(26 * rows)
+            rows = 2 if compact else 3
+            row = self._px(44 if compact else 50)
+            self.expert_picker._row = row
+            height = row * rows
             if int(self.expert_picker.cget("height")) != height:
                 self.expert_picker.configure(height=height)
                 self.expert_picker._redraw()
@@ -834,24 +1153,13 @@ class _DocumentsPanelMixin:
         return _PanelScrollbar(parent, self.p, command, width=self._px(width))
 
     def _bar_button(self, parent, text, command, primary=False, width=None):
-        """Кнопка нижней строки в контейнере фиксированной высоты."""
-        height = self._px(36)
-        box = tk.Frame(parent, bg=self.p["surface"], height=height)
-        box.pack_propagate(False)
-        if primary and GradientButton is not None:
-            button = GradientButton(box, self.p, text=text, icon=None,
-                                    height=height, command=command)
-            button.pack(fill=tk.BOTH, expand=True)
-            box.configure(width=button.winfo_reqwidth())
-            return box, button
-        button = self._ghost_button(box, text, command, padx=14, pady=0,
-                                    size=9)
-        button.pack(fill=tk.BOTH, expand=True)
-        if width is not None:
-            box.configure(width=self._px(width))
-        else:
-            box.configure(width=button.winfo_reqwidth())
-        return box, button
+        """Кнопка нижней строки: HUD-кнопка (сама себе контейнер)."""
+        button = HudButton(
+            parent, self._scale, text=text, command=command,
+            variant="primary" if primary else "ghost",
+            height=self._px(32), font=self._mono(8, True),
+            bg=self.p["panel"], width=width)
+        return button, button
 
     # ------------------------------------------------------------ placeholder
     def _set_placeholder(self, widget, hint):
@@ -905,35 +1213,38 @@ class _DocumentsPanelMixin:
         p = self.p
         from .. import icons  # noqa: PLC0415 — неоновые иконки раздела
 
+        self.configure(bg=p["bg"])
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        head = tk.Frame(self, bg=p["bg"], height=self._px(72))
+        head = tk.Frame(self, bg=p["bg"], height=self._px(74))
         head.grid(row=0, column=0, sticky="ew", padx=self._px(20),
-                  pady=(self._px(12), 0))
+                  pady=(self._px(10), 0))
         head.grid_propagate(False)
         head.grid_columnconfigure(2, weight=1)
+
+        self.btn_back = HudButton(
+            head, self._scale, text="←  НАЗАД", command=self._back,
+            variant="ghost", height=self._px(30), font=self._mono(8, True),
+            bg=p["bg"])
+        self.btn_back.grid(row=0, column=0, rowspan=2, sticky="w")
 
         self._icon_canvas = tk.Canvas(
             head, width=self._px(46), height=self._px(46), bg=p["bg"],
             highlightthickness=0, bd=0)
-        self._icon_canvas.grid(row=0, column=0, rowspan=2, sticky="w")
+        self._icon_canvas.grid(row=0, column=1, rowspan=2, sticky="w",
+                               padx=(self._px(12), self._px(8)))
         icons.draw_neon(
             self._icon_canvas, "megaphone" if self.kind == "kp" else "book",
             self._px(23), self._px(23), size=self._px(26),
-            color=icons.NEON["violet"])
-
-        back = self._ghost_button(head, "←  Назад", self._back, bg=p["bg"],
-                                  padx=10, pady=6)
-        back.grid(row=0, column=1, rowspan=2, sticky="w",
-                  padx=(self._px(10), self._px(14)))
+            color=icons.NEON["cyan"] if self.kind == "kp" else icons.NEON["lime"])
 
         title_box = tk.Frame(head, bg=p["bg"])
         title_box.grid(row=0, column=2, rowspan=2, sticky="w")
         self.title_label = tk.Label(
             title_box,
             text="Коммерческое предложение" if self.kind == "kp" else "Договор",
-            bg=p["bg"], fg=p["text"], font=self._font(19, True),
+            bg=p["bg"], fg=p["text"], font=ai_hud.font_head(19),
         )
         self.title_label.pack(anchor="w")
         self.subtitle = tk.Label(
@@ -941,33 +1252,31 @@ class _DocumentsPanelMixin:
             text=("Вид экспертизы, вопросы и эксперты — готовый Word / PDF"
                   if self.kind == "kp" else
                   "Реквизиты заказчика, условия и выгрузка в Word / PDF"),
-            bg=p["bg"], fg=p["text_dim"], font=self._font(10),
+            bg=p["bg"], fg=p["muted"], font=self._font(10),
         )
         self.subtitle.pack(anchor="w", pady=(self._px(2), 0))
 
-        org_box = tk.Frame(head, bg=p["bg"])
-        org_box.grid(row=0, column=3, rowspan=2, sticky="e")
-        tk.Label(org_box, text="ОРГАНИЗАЦИЯ", bg=p["bg"], fg=p["text_faint"],
-                 font=self._font(8, True)).pack(anchor="e", pady=(0, self._px(4)))
-        seg = tk.Frame(org_box, bg=p["border"], padx=1, pady=1)
-        seg.pack()
-        self._org_buttons = {}
-        for index, (key, label) in enumerate((("ooo", "ООО"), ("ano", "АНО"), ("ip", "ИП"))):
-            button = tk.Button(
-                seg, text=label, command=lambda k=key: self._set_org(k),
-                bd=0, relief="flat", cursor="hand2", font=self._font(9, True),
-                padx=self._px(14), pady=self._px(6), highlightthickness=0,
-                takefocus=0,
-            )
-            button.pack(side=tk.LEFT, padx=(0 if index == 0 else 1, 0))
-            self._org_buttons[key] = button
+        switches = tk.Frame(head, bg=p["bg"])
+        switches.grid(row=0, column=3, rowspan=2, sticky="e")
+        self._kind_tabs = HudSegmented(
+            switches, self.p, self._px, self._mono(8, True),
+            (("kp", "КП"), ("dogovor", "ДОГОВОР")), value=self.kind,
+            command=self._switch_kind, height=26, padx=11)
+        self._kind_tabs.pack(anchor="e")
+        self._org_tabs = HudSegmented(
+            switches, self.p, self._px, self._mono(8, True),
+            (("ooo", "ООО"), ("ano", "АНО"), ("ip", "ИП")),
+            value=self._firm_key, command=self._set_org,
+            height=24, padx=10)
+        self._org_tabs.pack(anchor="e", pady=(self._px(5), 0))
 
-        tk.Frame(self, bg=p["border"], height=1).grid(
-            row=1, column=0, sticky="ew", padx=self._px(20), pady=(self._px(10), 0))
+        ai_hud.rule(self, p["border"], height=1).grid(
+            row=1, column=0, sticky="ew", padx=self._px(20),
+            pady=(self._px(8), 0))
 
         body = tk.Frame(self, bg=p["bg"])
         body.grid(row=2, column=0, sticky="nsew", padx=self._px(20),
-                  pady=(self._px(8), 0))
+                  pady=(self._px(10), 0))
         body.grid_columnconfigure(0, weight=1)
         body.grid_rowconfigure(0, weight=1)
 
@@ -985,30 +1294,82 @@ class _DocumentsPanelMixin:
         self.docs.body.grid_rowconfigure(1, weight=0)
         self._build_docs()
 
-        bar = tk.Frame(self, bg=p["surface"], height=self._px(54))
+        bar = tk.Frame(self, bg=p["panel"], height=self._px(72),
+                       highlightthickness=1, highlightbackground=p["border"])
         bar.grid(row=3, column=0, sticky="ew", padx=self._px(20),
                  pady=(self._px(8), self._px(10)))
         bar.grid_propagate(False)
         bar.grid_columnconfigure(0, weight=1)
+        bar.grid_rowconfigure(1, weight=0)
         self._status_full = "Готово к работе"
         self._status_error = False
         self.status = tk.Label(
-            bar, text=self._status_full, bg=p["surface"], fg=p["text_dim"],
+            bar, text=self._status_full, bg=p["panel"], fg=p["muted"],
             font=self._font(9), anchor="w", justify="left",
         )
-        self.status.grid(row=0, column=0, sticky="ew")
+        self.status.grid(row=0, column=0, columnspan=3, sticky="ew",
+                         padx=(self._px(12), 0), pady=(self._px(6), 0))
         self.status.bind("<Configure>", lambda _e: self._apply_status())
         import tkinter.font as tkfont  # noqa: PLC0415 — нужен только для замера
         self._status_font = tkfont.Font(font=self._font(9))
 
-        preview_box, self.btn_preview = self._bar_button(
-            bar, "Предпросмотр", self._preview, width=118)
-        preview_box.grid(row=0, column=1, padx=(self._px(10), 0), sticky="e")
-        pdf_box, self.btn_pdf = self._bar_button(bar, "Скачать PDF", self._save_pdf)
-        pdf_box.grid(row=0, column=2, padx=(self._px(8), 0), sticky="e")
-        word_box, self.btn_word = self._bar_button(
-            bar, "Скачать Word", self._save_word, primary=True)
-        word_box.grid(row=0, column=3, padx=(self._px(8), 0), sticky="e")
+        self.progress = tk.Canvas(
+            bar, width=self._px(130), height=self._px(8), bg=p["panel"],
+            highlightthickness=0, bd=0, takefocus=0)
+        self.progress.grid(row=0, column=3, sticky="e",
+                           padx=(0, self._px(10)), pady=(self._px(6), 0))
+        self.progress.grid_remove()
+        self._progress_shown = False
+        self._progress_job = None
+
+        self.sum_label = tk.Label(
+            bar, text="ИТОГО: —", bg=p["panel"], fg=p["dim"],
+            font=self._mono(10, True), anchor="e")
+        self.sum_label.grid(row=0, column=4, columnspan=2, sticky="e",
+                            padx=(0, self._px(12)), pady=(self._px(6), 0))
+
+        self.validation_hint = tk.Label(
+            bar, text="", bg=p["panel"], fg=p["dim"],
+            font=self._font(8), anchor="w", justify="left")
+        self.validation_hint.grid(row=1, column=0, sticky="ew",
+                                  padx=(self._px(12), self._px(8)),
+                                  pady=(self._px(2), self._px(6)))
+
+        self.btn_open_file = HudButton(
+            bar, self._scale, text="ОТКРЫТЬ ФАЙЛ", command=self._open_saved_file,
+            variant="ghost", height=self._px(30), font=self._mono(8, True),
+            bg=p["panel"])
+        self.btn_open_folder = HudButton(
+            bar, self._scale, text="ОТКРЫТЬ ПАПКУ", command=self._open_saved_folder,
+            variant="ghost", height=self._px(30), font=self._mono(8, True),
+            bg=p["panel"])
+        self.btn_open_file.grid(row=1, column=1, padx=(0, self._px(6)),
+                                pady=(0, self._px(6)), sticky="e")
+        self.btn_open_folder.grid(row=1, column=2, padx=(0, self._px(6)),
+                                  pady=(0, self._px(6)), sticky="e")
+        self.btn_open_file.grid_remove()
+        self.btn_open_folder.grid_remove()
+
+        self.btn_preview = HudButton(
+            bar, self._scale, text="ПРЕДПРОСМОТР", command=self._preview,
+            variant="ghost", height=self._px(32), font=self._mono(8, True),
+            bg=p["panel"])
+        self.btn_preview.grid(row=1, column=3, padx=(0, self._px(6)),
+                              pady=(0, self._px(6)), sticky="e")
+        self.btn_pdf = HudButton(
+            bar, self._scale, text="PDF", command=self._save_pdf,
+            variant="ghost", height=self._px(32), font=self._mono(8, True),
+            bg=p["panel"])
+        self.btn_pdf.grid(row=1, column=4, padx=(0, self._px(6)),
+                          pady=(0, self._px(6)), sticky="e")
+        self.btn_form = HudButton(
+            bar, self._scale, text="СФОРМИРОВАТЬ", command=self._form_action,
+            variant="primary", height=self._px(34), font=self._mono(8, True))
+        self.btn_form.grid(row=1, column=5, padx=(0, self._px(12)),
+                           pady=(0, self._px(6)), sticky="e")
+        # совместимость со старым именем основной кнопки
+        self.btn_word = self.btn_form
+        self._refresh_validation()
 
     # ------------------------------------------------------------ форма
     def _build_form(self):
@@ -1076,8 +1437,8 @@ class _DocumentsPanelMixin:
         # две колонки: слева реквизиты и эксперты, справа предмет и условия
         columns = tk.Frame(inner, bg=p["surface"])
         columns.grid(row=1, column=0, sticky="nsew")
-        columns.grid_columnconfigure(0, weight=46, uniform="form")
-        columns.grid_columnconfigure(1, weight=54, uniform="form")
+        columns.grid_columnconfigure(0, weight=52, uniform="form")
+        columns.grid_columnconfigure(1, weight=48, uniform="form")
         left = tk.Frame(columns, bg=p["surface"])
         left.grid(row=0, column=0, sticky="new")
         right = tk.Frame(columns, bg=p["surface"])
@@ -1123,6 +1484,9 @@ class _DocumentsPanelMixin:
             body, "Кому" if self.kind == "kp" else "Заказчик")
         addr_box, self.addr_text = self._text_field(addr, lines=2)
         addr_box.pack(fill=tk.X)
+        self._field_frames["customer"] = addr_box
+        self._attach_error(addr, "customer", "Укажите заказчика")
+        self._bind_validation(self.addr_text, "customer")
         self.inn_var = tk.StringVar(value="")
         inn_box, self.inn_entry = self._inn_field(
             body, width=120, textvariable=self.inn_var)
@@ -1148,6 +1512,11 @@ class _DocumentsPanelMixin:
         box, self.object_entry = self._field(
             object_group, textvariable=self.object_var)
         box.pack(fill=tk.X)
+        self._field_frames["object"] = box
+        self._attach_error(object_group, "object", "Укажите объект экспертизы")
+        self.object_var.trace_add(
+            "write", lambda *_a: self._refresh_validation())
+        self._bind_validation(self.object_entry, "object")
 
         qwrap = tk.Frame(body, bg=p["surface_alt"])
         qwrap.pack(fill=tk.X, pady=(0, self._px(2)))
@@ -1226,6 +1595,13 @@ class _DocumentsPanelMixin:
         self.price_entry.configure(validate="key", validatecommand=self._price_vcmd)
         self.price_entry.bind("<KeyRelease>", lambda _e: self._update_words())
         box.pack(side=tk.LEFT)
+        self._field_frames["price"] = box
+        self._attach_error(price_group, "price", "Укажите стоимость больше нуля")
+        self.price_var.trace_add(
+            "write", lambda *_a: self._refresh_validation())
+        self.price_var.trace_add(
+            "write", lambda *_a: self._update_words())
+        self._bind_validation(self.price_entry, "price")
         # «руб.» вместо «₽»: знак рубля есть не во всех сборках Windows и в
         # мелком кегле читается как «Р».
         self._label(line, "руб.", size=9, color=p["text_dim"]).pack(
@@ -1252,27 +1628,57 @@ class _DocumentsPanelMixin:
 
     def _fill_experts_section(self, parent):
         p = self.p
-        body = self._section(parent, "Эксперты",
-                             "Ctrl / Shift")
+        body = self._section(parent, "Эксперты", "Ctrl / Shift")
+        self._expert_section = getattr(body, "_frame", body)
+
+        top = tk.Frame(body, bg=p["surface_alt"])
+        top.pack(fill=tk.X, pady=(0, self._px(3)))
         self.selected_label = tk.Label(
-            body, text="Выбрано: —", bg=p["surface_alt"],
-            fg=p["text_dim"], font=self._font(8), anchor="w", justify="left",
+            top, text="Выбрано: 0", bg=p["surface_alt"],
+            fg=p["cyan"], font=self._mono(8, True), anchor="w", justify="left",
         )
-        self.selected_label.pack(fill=tk.X, pady=(0, self._px(3)))
+        self.selected_label.pack(side=tk.LEFT)
+        self.expert_found_label = tk.Label(
+            top, text="", bg=p["surface_alt"], fg=p["text_faint"],
+            font=self._font(7), anchor="e")
+        self.expert_found_label.pack(side=tk.RIGHT)
         self._wrap_labels.append(self.selected_label)
+
+        # поиск по имени — в одной строке со счётчиком, чтобы карточки
+        # помещались в невысокое окно 920×580
+        search = tk.Frame(top, bg=p["panel"],
+                          highlightthickness=1,
+                          highlightbackground=p["border"])
+        search.pack(side=tk.LEFT, fill=tk.BOTH, expand=True,
+                    padx=(self._px(6), self._px(6)))
+        tk.Label(search, text="ПОИСК", bg=p["panel"], fg=p["text_faint"],
+                 font=self._mono(7, True)).pack(side=tk.LEFT,
+                                               padx=(self._px(5), self._px(3)))
+        self.expert_search_var = tk.StringVar(value="")
+        self.expert_search = tk.Entry(
+            search, textvariable=self.expert_search_var, bd=0, relief="flat",
+            bg=p["panel"], fg=p["text"], insertbackground=p["text"],
+            highlightthickness=0, font=self._font(8))
+        self.expert_search.pack(side=tk.LEFT, fill=tk.BOTH, expand=True,
+                                padx=(0, self._px(4)))
+        self.expert_search_var.trace_add(
+            "write", lambda *_a: self._filter_experts())
 
         line = tk.Frame(body, bg=p["surface_alt"])
         line.pack(fill=tk.X)
         line.grid_columnconfigure(0, weight=1)
         self.expert_picker = _ExpertPicker(
-            line, p, self._px, self._font(9), self._on_expert_selection)
+            line, p, self._px, self._font(8, True), self._on_expert_selection,
+            font_small=self._font(7))
         self.expert_picker.grid(row=0, column=0, sticky="ew")
-        self.expert_picker.configure(height=self._px(26 * 3))
+        self.expert_picker.configure(height=self._px(50 * 3))
         scroll = self._scrollbar(line, self.expert_picker.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.expert_picker.configure(yscrollcommand=scroll.set)
         # совместимость: раньше это был Listbox с тем же именем
         self.expert_list = self.expert_picker
+        self._attach_error(body, "expert", "Выберите хотя бы одного эксперта")
+        self._field_frames["expert"] = self._expert_section
 
     # ------------------------------------------------------------ прокрутка формы
     def _on_form_inner_configure(self, _event=None):
@@ -1317,12 +1723,12 @@ class _DocumentsPanelMixin:
                  text="ДОКУМЕНТЫ ЭКСПЕРТОВ" if self.kind == "kp"
                  else "ПАРАМЕТРЫ ДОГОВОРА",
                  bg=p["surface"], fg=p["text_faint"],
-                 font=self._font(8, True)).pack(anchor="w")
+                 font=self._mono(7, True)).pack(anchor="w")
         self.docs_expert = tk.Label(
             head,
             text="Выберите эксперта" if self.kind == "kp" else "Реквизиты и условия",
             bg=p["surface"], fg=p["text"],
-            font=self._font(10, True), anchor="w", justify="left",
+            font=ai_hud.font_head(10), anchor="w", justify="left",
             wraplength=self._docs_width - self._px(30),
         )
         self.docs_expert.pack(fill=tk.X, pady=(self._px(2), 0))
@@ -1362,17 +1768,26 @@ class _DocumentsPanelMixin:
         bar = tk.Frame(head, bg=p["surface"])
         bar.pack(fill=tk.X, pady=(self._px(4), 0))
         self.docs_selected_label = tk.Label(
-            bar, text="Выбрано: 0 из 0", bg=p["surface"], fg=p["text_dim"],
-            font=self._font(8), anchor="w",
+            bar, text="Выбрано: 0 из 0", bg=p["surface"], fg=p["cyan"],
+            font=self._mono(8, True), anchor="w",
         )
         self.docs_selected_label.pack(side=tk.LEFT)
-        # справа налево: «Снять», «Только по виду», «Все» → слева направо
-        for text, command in (("Снять", self._docs_select_none),
-                              ("Только по виду", self._docs_select_area),
-                              ("Все", self._docs_select_all)):
+        # короткие подписи: в колонке 300 px три кнопки со счётчиком помещаются
+        # в одну строку и на 150 % DPI
+        buttons = tk.Frame(bar, bg=p["surface"])
+        buttons.pack(side=tk.RIGHT)
+        for text, command in (("Все", self._docs_select_all),
+                              ("Вид", self._docs_select_area),
+                              ("Снять", self._docs_select_none)):
             self._ghost_button(
-                bar, text, command, size=7, padx=5, pady=2,
-            ).pack(side=tk.RIGHT, padx=(self._px(2), 0))
+                buttons, text, command, size=7, padx=4, pady=2, height=23,
+            ).pack(side=tk.LEFT, padx=(self._px(2), 0))
+
+        self.docs_summary = tk.Label(
+            head, text="", bg=p["surface"], fg=p["text_faint"],
+            font=self._font(7), anchor="w", justify="left",
+            wraplength=max(self._px(120), self._docs_width - self._px(24)))
+        self.docs_summary.pack(fill=tk.X, pady=(self._px(2), 0))
 
         sro = tk.Frame(head, bg=p["surface"])
         sro.pack(fill=tk.X, pady=(self._px(3), 0))
@@ -1454,20 +1869,39 @@ class _DocumentsPanelMixin:
 
     def _on_doc_toggle(self, expert, doc, var):
         """Клик по галочке у превью: запомнить выбор и обновить счётчик."""
-        self._doc_checked[self._doc_key(expert, doc)] = bool(var.get())
+        key = self._doc_key(expert, doc)
+        self._doc_checked[key] = bool(var.get())
+        tile = self._doc_tiles.get(key)
+        if tile is not None:
+            try:
+                tile.configure(highlightbackground=(
+                    ai_hud.LIME if var.get() else self.p["border"]))
+            except tk.TclError:
+                pass
         self._update_docs_counter()
 
     def _update_docs_counter(self):
-        """«Выбрано: N из M» по всем показанным экспертам."""
+        """«Выбрано: N из M» и сводка приложенных видов документов."""
         if not hasattr(self, "docs_selected_label"):
             return
         pairs = self._visible_docs()
-        chosen = sum(
-            1 for expert, doc in pairs
-            if self._doc_checked.get(self._doc_key(expert, doc)))
+        chosen_pairs = [
+            (expert, doc) for expert, doc in pairs
+            if self._doc_checked.get(self._doc_key(expert, doc))]
         self.docs_selected_label.configure(
-            text=f"Выбрано: {chosen} из {len(pairs)}",
-            fg=self.p["text"] if chosen else self.p["text_dim"])
+            text=f"Выбрано: {len(chosen_pairs)} из {len(pairs)}",
+            fg=self.p["text"] if chosen_pairs else self.p["dim"])
+        if hasattr(self, "docs_summary"):
+            counts: dict[str, int] = {}
+            for _expert, doc in chosen_pairs:
+                kind = (doc.kind or "документ").capitalize()
+                counts[kind] = counts.get(kind, 0) + 1
+            parts = [f"{kind}: {count}" for kind, count in counts.items()]
+            if self._sro_ready() and self.sro_var.get():
+                parts.append("СРО: 1")
+            self.docs_summary.configure(
+                text="Приложено — " + (" · ".join(parts) if parts else "ничего"))
+
 
     def _selected_document_refs(self) -> list[DocumentRef]:
         """Выбор галочек в модели: по порядку экспертов и документов."""
@@ -1500,6 +1934,11 @@ class _DocumentsPanelMixin:
         """По умолчанию СРО включено у ООО; без документа — тумблер неактивен."""
         if not hasattr(self, "sro_check"):
             return
+        try:
+            if not self.sro_check.winfo_exists():
+                return
+        except tk.TclError:
+            return
         firm = self._firm()
         ready = self._sro_ready()
         if self._sro_firm_key != firm.key:
@@ -1513,6 +1952,7 @@ class _DocumentsPanelMixin:
             fg=self.p["text_dim"] if ready else self.p["text_faint"],
             cursor="hand2" if ready else "arrow")
         self.sro_hint.configure(text="" if ready else "документ не загружен")
+        self._update_docs_counter()
 
     def _on_docs_inner_configure(self, _event=None):
         self._schedule_docs_fit()
@@ -1550,7 +1990,8 @@ class _DocumentsPanelMixin:
         if not self.docs_canvas.winfo_ismapped():
             return
         tiles = [widget for widget in self.docs_inner.winfo_children()
-                 if widget.winfo_manager() == "grid"]
+                 if widget.winfo_manager() == "grid"
+                 and getattr(widget, "_doc_tile", False)]
         if not tiles:
             return
         rows: dict = {}
@@ -1581,7 +2022,9 @@ class _DocumentsPanelMixin:
             chosen += 1
             height = bottoms[number]
         if chosen == 0:
-            return
+            # даже одна плитка важнее пустоты: показываем первый ряд
+            chosen = 1
+            height = bottoms[order[0]]
         if chosen < len(order):
             height = starts[order[chosen]]
         if int(self.docs_canvas.cget("height") or 0) != height:
@@ -1659,6 +2102,8 @@ class _DocumentsPanelMixin:
         self._on_area()
         self._update_words()
         self._render_docs()
+        self._set_status("Заполните обязательные поля и нажмите «СФОРМИРОВАТЬ».")
+        self._refresh_validation()
 
     def load_demo(self):
         """Заполнить панель примером — используется для скриншота."""
@@ -1687,6 +2132,7 @@ class _DocumentsPanelMixin:
                 "г. Калининград, ул. 9 Апреля, д. 50, кв. 15",
             )
             self._update_words()
+        self._refresh_validation()
 
     # ------------------------------------------------------------------ организация
     def _firm(self):
@@ -1704,23 +2150,11 @@ class _DocumentsPanelMixin:
 
     def _set_org(self, key):
         self._firm_key = key
-        firm = self._firm()
-        for org_key, button in self._org_buttons.items():
-            selected = org_key == key
-            button.configure(
-                bg=self.p["accent"] if selected else self.p["surface_alt"],
-                fg="#ffffff" if selected else self.p["text_dim"],
-                activebackground=self.p["accent_hi"] if selected else self.p["surface_hi"],
-                activeforeground="#ffffff" if selected else self.p["text"],
-            )
-            if selected:
-                button.unbind("<Enter>")
-                button.unbind("<Leave>")
-            else:
-                button.bind("<Enter>", lambda _e, b=button: b.configure(
-                    bg=self.p["surface_hi"], fg=self.p["text"]))
-                button.bind("<Leave>", lambda _e, b=button: b.configure(
-                    bg=self.p["surface_alt"], fg=self.p["text_dim"]))
+        if self._org_tabs is not None:
+            try:
+                self._org_tabs.set(key, notify=False)
+            except tk.TclError:
+                pass
         self._update_firm_banner()
         # у ООО тумблер СРО по умолчанию включён, у АНО/ИП — выключен
         self._update_sro_state()
@@ -1770,19 +2204,45 @@ class _DocumentsPanelMixin:
                 [self._experts_shown[0].key], notify=False)
         self._on_expert_selection()
 
+    def _filter_experts(self):
+        """Поиск по имени: фильтруем карточки, не теряя выбранных экспертов."""
+        if not hasattr(self, "expert_picker"):
+            return
+        self.expert_picker.set_filter(self.expert_search_var.get())
+        self._update_expert_found()
+
+    def _update_expert_found(self):
+        if not hasattr(self, "expert_found_label"):
+            return
+        if not hasattr(self, "expert_picker"):
+            return
+        total = len(self.expert_picker.all_experts)
+        shown = len(self.expert_picker.experts)
+        self.expert_found_label.configure(
+            text=f"Найдено: {shown} из {total}" if self.expert_search_var.get().strip()
+            else f"Всего: {total}")
+
+    def _update_expert_counter(self):
+        if not hasattr(self, "selected_label"):
+            return
+        experts = self._selected_experts()
+        text = f"Выбрано: {len(experts)}"
+        self.selected_label.configure(
+            text=text, fg=self.p["cyan"] if experts else self.p["text_dim"])
+        self._update_expert_found()
+
     def _on_expert_selection(self):
         experts = self._selected_experts()
-        if hasattr(self, "selected_label"):
-            text = ", ".join(_short_name(expert) for expert in experts)
-            self.selected_label.configure(
-                text="Выбрано: " + (text or "—"),
-                fg=self.p["text"] if experts else self.p["text_dim"])
-        names = ", ".join(_short_name(expert) for expert in experts)
-        self.docs_expert.configure(text=names or "Выберите эксперта")
-        self._ensure_doc_defaults(experts)
-        self._update_sro_state()
-        self._render_docs()
-        self._update_docs_counter()
+        self._update_expert_counter()
+        if hasattr(self, "docs_expert"):
+            names = ", ".join(_short_name(expert) for expert in experts)
+            self.docs_expert.configure(text=names or "Выберите эксперта")
+            self._ensure_doc_defaults(experts)
+            self._update_sro_state()
+            self._render_docs()
+            self._update_docs_counter()
+        self._touched.add("expert")
+        self._refresh_validation()
 
     def _on_expert(self):
         """Совместимость со старым именем обработчика выбора эксперта."""
@@ -1803,16 +2263,32 @@ class _DocumentsPanelMixin:
 
     def _update_words(self):
         value = self._price()
+        self._update_sum(value)
         if value <= 0:
             self.words_label.configure(text="—", fg=self.p["text_faint"])
+        else:
+            try:
+                self.words_label.configure(
+                    text=money.amount_words(value),
+                    fg=self.p["text_dim"],
+                )
+            except ValueError:
+                self.words_label.configure(text="—", fg=self.p["text_faint"])
+        self._refresh_validation()
+
+    def _update_sum(self, value=None):
+        """Сумма в нижней панели: «ИТОГО: 135 000 руб.»."""
+        if not hasattr(self, "sum_label"):
+            return
+        amount = self._price() if value is None else value
+        if amount <= 0:
+            self.sum_label.configure(text="ИТОГО: —", fg=self.p["dim"])
             return
         try:
-            self.words_label.configure(
-                text=money.amount_words(value),
-                fg=self.p["text_dim"],
-            )
-        except ValueError:
-            self.words_label.configure(text="—", fg=self.p["text_faint"])
+            digits = money.format_digits(amount, nbsp=False)
+        except (ValueError, TypeError):
+            digits = str(amount)
+        self.sum_label.configure(text=f"ИТОГО: {digits} руб.", fg=self.p["cyan"])
 
     def _apply_template(self, template):
         data = fill_template(template, self._firm())
@@ -1911,9 +2387,163 @@ class _DocumentsPanelMixin:
     def _validate(self, model) -> bool:
         errors = model.validate()
         if errors:
+            self._refresh_validation(show_all=True)
             self._set_status("Проверьте поля: " + "; ".join(errors), error=True)
             return False
         return True
+
+    # --------------------------------------------------- проверка обязательных
+    def _required_fields(self):
+        """Обязательные поля модуля: (ключ, подпись, заполнено ли).
+
+        Для КП — заказчик, объект, стоимость и эксперт; у договора объекта и
+        эксперта нет (в договоре важны заказчик и стоимость).
+        """
+        fields = [
+            ("customer", "заказчик", bool(self._addressee_lines())),
+        ]
+        if self.kind == "kp":
+            fields.append(
+                ("object", "объект", bool(self.object_var.get().strip())))
+        fields.append(("price", "стоимость", self._price() > 0))
+        if self.kind == "kp":
+            fields.append(
+                ("expert", "эксперт", bool(self._selected_experts())))
+        return fields
+
+    def _missing_fields(self):
+        return [(key, label) for key, label, filled in self._required_fields()
+                if not filled]
+
+    def _refresh_validation(self, show_all=False):
+        """Красные рамки и подписи только у полей, которых не хватает.
+
+        Кнопка «СФОРМИРОВАТЬ» активна ровно тогда, когда обязательные поля
+        заполнены; подсказка внизу перечисляет, чего именно не хватает.
+        """
+        if not hasattr(self, "btn_form"):
+            return
+        missing = self._missing_fields()
+        missing_keys = {key for key, _label in missing}
+        for key, frame in self._field_frames.items():
+            if frame is None:
+                continue
+            invalid = key in missing_keys
+            show = invalid and (show_all or key in self._touched)
+            try:
+                frame.configure(
+                    highlightbackground=self.p["danger"] if show
+                    else self.p["border"])
+            except tk.TclError:
+                pass
+            label = self._error_labels.get(key)
+            if label is not None:
+                try:
+                    if show:
+                        label.configure(
+                            text=self._error_prompts.get(
+                                key, "Обязательное поле"))
+                        if not label.winfo_manager():
+                            label.pack(fill=tk.X, pady=(0, self._px(2)))
+                    else:
+                        label.configure(text="")
+                        if label.winfo_manager():
+                            label.pack_forget()
+                except tk.TclError:
+                    pass
+        enabled = not missing and not self._busy
+        self.btn_form.set_enabled(enabled)
+        if hasattr(self, "btn_pdf"):
+            self.btn_pdf.set_enabled(enabled)
+        if hasattr(self, "validation_hint"):
+            if missing:
+                names = ", ".join(label for _key, label in missing)
+                self.validation_hint.configure(
+                    text=f"Заполните: {names}", fg=self.p["warning"])
+            else:
+                self.validation_hint.configure(
+                    text="Всё готово — нажмите «СФОРМИРОВАТЬ»",
+                    fg=self.p["dim"])
+
+    # ------------------------------------------------------------ смена вида
+    def _switch_kind(self, kind):
+        """Переключить «КП | Договор» в том же окне, сохранив общие поля."""
+        kind = "dogovor" if str(kind).lower().startswith("dog") else "kp"
+        if kind == self.kind:
+            return
+        if self._busy:
+            # нельзя разбирать панель, пока фоновый поток пишет файл
+            if self._kind_tabs is not None:
+                self._kind_tabs.set(self.kind, notify=False)
+            self._set_status("Дождитесь окончания сборки документа.", error=True)
+            return
+        common = self._common_snapshot()
+        self.kind = kind
+        self._templates = templates_for(kind)
+        self._selected_keys = []
+        self._experts_shown = []
+        self._doc_checked.clear()
+        self._doc_vars.clear()
+        self._doc_tiles.clear()
+        self._sro_firm_key = None
+        self._touched.clear()
+        self._field_frames.clear()
+        self._error_labels.clear()
+        self._error_prompts.clear()
+        self._started = False
+        # виджеты прежнего вида больше не существуют — не трогаем их из
+        # _set_org/_update_sro_state до новой сборки
+        for name in ("sro_check", "sro_var", "sro_label", "sro_hint",
+                     "docs_selected_label", "docs_summary", "docs_expert",
+                     "selected_label", "expert_picker", "expert_list",
+                     "expert_search_var", "expert_found_label",
+                     "questions_count", "questions_text"):
+            if hasattr(self, name):
+                try:
+                    delattr(self, name)
+                except AttributeError:
+                    pass
+        for child in self.winfo_children():
+            child.destroy()
+        self._build()
+        self.start()
+        self._restore_common(common)
+        self._set_status(
+            "Договор" if kind == "dogovor" else "Коммерческое предложение")
+        self._refresh_validation()
+
+    def _common_snapshot(self):
+        """Общие для КП и договора значения: переживают переключение вида."""
+        return {
+            "out_no": self.out_no_var.get() if hasattr(self, "out_no_var") else "",
+            "date": self.date_var.get() if hasattr(self, "date_var") else "",
+            "addr": (self._text_value(self.addr_text)
+                     if hasattr(self, "addr_text") else ""),
+            "inn": self.inn_var.get() if hasattr(self, "inn_var") else "",
+            "price": self.price_var.get() if hasattr(self, "price_var") else "",
+            "term": self.term_var.get() if hasattr(self, "term_var") else "",
+            "org": self._firm_key,
+        }
+
+    def _restore_common(self, common):
+        if not common:
+            return
+        if common.get("org"):
+            self._set_org(common["org"])
+        if hasattr(self, "out_no_var"):
+            self.out_no_var.set(common.get("out_no", ""))
+        if hasattr(self, "date_var") and common.get("date"):
+            self.date_var.set(common["date"])
+        if hasattr(self, "addr_text"):
+            self._set_text(self.addr_text, common.get("addr", ""))
+        if hasattr(self, "inn_var"):
+            self.inn_var.set(common.get("inn", ""))
+        if hasattr(self, "price_var"):
+            self.price_var.set(common.get("price", ""))
+        if hasattr(self, "term_var") and common.get("term"):
+            self.term_var.set(common["term"])
+        self._update_words()
+
 
     # ------------------------------------------------------------------ действия
     def _preview(self):
@@ -1953,6 +2583,15 @@ class _DocumentsPanelMixin:
         text_widget.configure(state="disabled")
         self._doc_windows.append(win)
 
+    def _form_action(self):
+        """Главная кнопка «СФОРМИРОВАТЬ»: проверяем поля и собираем Word."""
+        missing = self._missing_fields()
+        if missing:
+            self._refresh_validation(show_all=True)
+            self._set_status("Проверьте выделенные поля.", error=True)
+            return
+        self._save_word()
+
     def _save_word(self):
         if self._busy:
             return
@@ -1967,35 +2606,27 @@ class _DocumentsPanelMixin:
         )
         if not path:
             return
+        self._pending_path = str(path)
         builder = build_proposal_docx if self.kind == "kp" else build_contract_docx
 
         def work():
             builder(model, path)
             return f"Word сохранён: {Path(path).name}"
 
-        self._run_task("Собираем документ Word…", work)
+        self._run_task("Собираю документ…", work)
 
     def _save_pdf(self):
         if self._busy:
             return
-        from tkinter import filedialog, messagebox
+        from tkinter import filedialog
         from .pdf_export import build_pdf_with_appendix, word_available
 
         if not word_available():
+            # никаких модальных окон: ошибка — строкой в панели
             self._set_status(
                 "PDF недоступен: Microsoft Word не найден. Сохраните документ в Word.",
                 error=True,
             )
-            try:
-                messagebox.showinfo(
-                    "PDF недоступен",
-                    "Microsoft Word не найден.\n\n"
-                    "Сохраните документ в Word (.docx) — его можно открыть "
-                    "и распечатать в любой программе.",
-                    parent=self,
-                )
-            except Exception:
-                pass
             return
         model = self._make_proposal() if self.kind == "kp" else self._make_contract()
         if not self._validate(model):
@@ -2012,6 +2643,7 @@ class _DocumentsPanelMixin:
         )
         if not path:
             return
+        self._pending_path = str(path)
         builder = build_proposal_docx if self.kind == "kp" else build_contract_docx
 
         def work():
@@ -2022,7 +2654,7 @@ class _DocumentsPanelMixin:
                     docx_path, path, appendix_files)
             return self._pdf_status(result, len(appendix_files))
 
-        self._run_task("Собираем PDF через Word…", work)
+        self._run_task("Собираю документ…", work)
 
     @staticmethod
     def _pdf_appendix_files(model) -> list[str]:
@@ -2050,7 +2682,8 @@ class _DocumentsPanelMixin:
     def _run_task(self, label, worker):
         self._busy = True
         self._running = True
-        self._set_status(label)
+        self._hide_open_actions()
+        self._start_progress(label)
         self._set_buttons(False)
         q = self._q
 
@@ -2072,13 +2705,19 @@ class _DocumentsPanelMixin:
                 if kind == "ok":
                     self._busy = False
                     self._running = False
+                    self._stop_progress()
                     self._set_buttons(True)
                     self._set_status(message)
+                    if self._pending_path and Path(self._pending_path).exists():
+                        self._show_open_actions(self._pending_path)
+                    self._pending_path = None
                     return
                 if kind == "err":
                     self._busy = False
                     self._running = False
+                    self._stop_progress()
                     self._set_buttons(True)
+                    self._pending_path = None
                     self._set_status(message, error=True)
                     return
         except queue.Empty:
@@ -2086,11 +2725,127 @@ class _DocumentsPanelMixin:
         self._job = self.after(80, self._poll)
 
     def _set_buttons(self, enabled):
-        for button in (self.btn_preview, self.btn_pdf):
+        """Пока идёт сборка, действия заблокированы; форма — по валидации."""
+        if not hasattr(self, "btn_preview"):
+            return
+        self.btn_preview.set_enabled(bool(enabled))
+        if not enabled:
+            self.btn_form.set_enabled(False)
+            self.btn_pdf.set_enabled(False)
+            return
+        self._refresh_validation()
+
+    # ---------------------------------------------------- прогресс и открытие
+    def _start_progress(self, label):
+        self._set_status(label)
+        self._progress_step = 0
+        self._progress_shown = True
+        progress = getattr(self, "progress", None)
+        if progress is None:
+            return
+        try:
+            progress.grid()
+        except tk.TclError:
+            return
+        self._draw_progress()
+
+    def _draw_progress(self):
+        progress = getattr(self, "progress", None)
+        if progress is None or not getattr(self, "_progress_shown", False):
+            return
+        try:
+            width = max(40, progress.winfo_width())
+            height = max(4, progress.winfo_height())
+        except tk.TclError:
+            return
+        progress.delete("all")
+        progress.create_rectangle(0, 0, width, height,
+                                  fill=ai_hud.mix(self.p["panel"],
+                                                  self.p["border"], 0.55),
+                                  outline="")
+        segments = 5
+        span = max(18, int(width * 0.18))
+        gap = max(4, (width - span) // max(1, segments - 1))
+        offset = (self._progress_step * max(4, gap // 3)) % max(1, width)
+        for index in range(segments):
+            x = (offset + index * gap) % max(1, width + span)
+            x0 = max(0, x - span)
+            x1 = min(width, x)
+            if x1 > x0:
+                progress.create_rectangle(x0, 1, x1, height - 1,
+                                          fill=self.p["cyan"], outline="")
+        self._progress_step += 1
+        try:
+            self._progress_job = self.after(90, self._draw_progress)
+        except tk.TclError:
+            self._progress_job = None
+
+    def _stop_progress(self):
+        self._progress_shown = False
+        if self._progress_job is not None:
             try:
-                button.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+                self.after_cancel(self._progress_job)
             except Exception:
                 pass
+            self._progress_job = None
+        progress = getattr(self, "progress", None)
+        if progress is not None:
+            try:
+                progress.delete("all")
+                progress.grid_remove()
+            except tk.TclError:
+                pass
+
+    def _show_open_actions(self, path):
+        self._last_saved = str(path)
+        if not hasattr(self, "btn_open_file"):
+            return
+        try:
+            self.btn_open_file.grid()
+            self.btn_open_folder.grid()
+        except tk.TclError:
+            pass
+
+    def _hide_open_actions(self):
+        for name in ("btn_open_file", "btn_open_folder"):
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            try:
+                button.grid_remove()
+            except tk.TclError:
+                pass
+
+    def _open_saved_file(self):
+        path = self._last_saved
+        if not path:
+            self._set_status("Файл ещё не собран.", error=True)
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)                  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", path])
+            self._set_status(f"Открыт файл: {Path(path).name}")
+        except Exception as exc:                    # noqa: BLE001
+            self._set_status(
+                f"Не удалось открыть файл ({type(exc).__name__}): {path}",
+                error=True)
+
+    def _open_saved_folder(self):
+        path = self._last_saved
+        if not path:
+            self._set_status("Файл ещё не собран.", error=True)
+            return
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", str(Path(path))])
+            else:
+                subprocess.Popen(["xdg-open", str(Path(path).parent)])
+            self._set_status("Открыта папка с документом.")
+        except Exception as exc:                    # noqa: BLE001
+            self._set_status(
+                f"Не удалось открыть папку ({type(exc).__name__})", error=True)
 
     def _set_status(self, text, error=False):
         self._status_full = text
@@ -2147,6 +2902,7 @@ class _DocumentsPanelMixin:
         self.docs_inner.grid_columnconfigure(0, weight=1)
         self.docs_inner.grid_columnconfigure(1, weight=1)
         self._doc_vars = {}
+        self._doc_tiles = {}
         row = 0
         for expert in experts:
             # СРО показываем не плиткой, а тумблером «Приложить СРО»
@@ -2154,9 +2910,9 @@ class _DocumentsPanelMixin:
             if len(experts) > 1:
                 tk.Label(
                     self.docs_inner,
-                    text=f"{_short_name(expert)}  ·  {len(docs)} док.",
-                    bg=self.p["surface"], fg=self.p["text_dim"],
-                    font=self._font(8, True), anchor="w",
+                    text=f"{_short_name(expert)}  ·  {_plural_docs(len(docs))}",
+                    bg=self.p["surface"], fg=self.p["cyan"],
+                    font=self._mono(7, True), anchor="w",
                 ).grid(row=row, column=0, columnspan=2, sticky="ew",
                        padx=self._px(4), pady=(self._px(8), self._px(2)))
                 row += 1
@@ -2180,8 +2936,13 @@ class _DocumentsPanelMixin:
     def _doc_tile(self, parent, expert, doc):
         p = self.p
         thumb_w = max(80, self._px(136))
+        key = self._doc_key(expert, doc)
+        checked = bool(self._doc_checked.get(key))
         tile = tk.Frame(parent, bg=p["surface_alt"], highlightthickness=1,
-                        highlightbackground=p["border"], cursor="hand2")
+                        highlightbackground=ai_hud.LIME if checked else p["border"],
+                        cursor="hand2")
+        tile._doc_tile = True
+        self._doc_tiles[key] = tile
         photo = self._thumb(doc.thumb_path or doc.preview_path)
         if photo is not None:
             image_label = tk.Label(tile, image=photo, bg=p["surface_alt"], bd=0)
@@ -2204,8 +2965,7 @@ class _DocumentsPanelMixin:
         # галочка выбора в правом верхнем углу плитки, рядом с превью;
         # у портретных сканов справа остаётся поля, поэтому чекбокс не
         # перекрывает сам документ
-        key = self._doc_key(expert, doc)
-        var = tk.BooleanVar(value=bool(self._doc_checked.get(key)))
+        var = tk.BooleanVar(value=checked)
         self._doc_vars[key] = var
         check = self._check(
             tile, var, lambda: self._on_doc_toggle(expert, doc, var))
@@ -2268,7 +3028,8 @@ class _DocumentsPanelMixin:
                 bg=p["surface"], fg=p["text_dim"], font=self._font(10),
                 justify="center",
             ).pack(expand=True)
-        self._button(frame, "Закрыть", win.destroy, width=10).pack(anchor="e", pady=(6, 0))
+        self._button(frame, "Закрыть", win.destroy,
+                     width=self._px(90)).pack(anchor="e", pady=(6, 0))
         self._doc_windows.append(win)
 
     # ------------------------------------------------------------------ уборка
@@ -2288,9 +3049,16 @@ class _DocumentsPanelMixin:
             except Exception:
                 pass
             self._job = None
+        if self._progress_job is not None:
+            try:
+                self.after_cancel(self._progress_job)
+            except Exception:
+                pass
+            self._progress_job = None
         for win in self._doc_windows:
             try:
                 win.destroy()
             except Exception:
                 pass
         self._doc_windows.clear()
+

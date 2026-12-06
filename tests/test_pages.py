@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from photogrid.version import __version__
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 pytest.importorskip("cryptography")
 
@@ -248,10 +250,10 @@ def test_about_page_contains_all_blocks(world, monkeypatch):
     joined = "\n".join(texts)
     assert "ECO BURO SYSTEM" in joined
     assert "КАНАЛ STABLE" in joined
-    assert "1.4.0.0" in joined and "2026-12-02" in joined
+    assert __version__ in joined and "2026-12-02" in joined
     assert "В ПОРЯДКЕ" in joined and "34" in joined
     # последние три версии из CHANGELOG.md
-    assert "1.4.0.0" in joined and "1.3.2.0" in joined and "1.3.1.0" in joined
+    assert __version__ in joined and "1.4.0.0" in joined and "1.3.2.0" in joined
     # система и компоненты с лицензиями
     assert "Windows" in joined and "DPI" in joined
     assert "DEEPSEEK HARNESS" in joined and "MIT" in joined
@@ -282,7 +284,7 @@ def test_about_changelog_and_hotkeys_dialogs(world):
     text_widgets = [w for w in _walk(changes) if w.winfo_class() == "Text"]
     assert text_widgets
     body = text_widgets[0].get("1.0", "end")
-    assert "1.4.0.0" in body and "1.3.2.0" in body
+    assert __version__ in body and "1.3.2.0" in body
     changes.destroy()
     hub._close()
 
@@ -317,7 +319,7 @@ def test_about_diagnostics_creates_zip_with_logs(world, tmp_path, monkeypatch):
         ui_tail = archive.read("ui_errors_tail.txt").decode("utf-8")
         engine_tail = archive.read("engine_tail.txt").decode("utf-8")
     assert "диагностика" in report.lower()
-    assert "версия: 1.4.0.0" in report
+    assert f"версия: {__version__}" in report
     assert "Windows" in report and "DPI:" in report
     assert "сервер: доступен, 34 мс" in report
     # в отчёте именно последние 20 строк, а не весь журнал
@@ -506,3 +508,163 @@ def test_hud_page_header_uses_version_chip_and_mono_title(world):
             continue
     assert chips
     hub._close()
+
+
+# --------------------------------------------------------------- раздел 12: админка
+def _admin_view_for_tests(world, session=None):
+    from photogrid.app import _HubServiceHost
+    from photogrid.screens.admin import build_admin_view
+    session = session or _session(world, admin=True)
+    host = _HubServiceHost(world.root, session)
+    holder = tk.Frame(world.root, bg=host.palette["bg"])
+    holder.pack(fill=tk.BOTH, expand=True)
+    view = build_admin_view(holder, host)
+    view.pack(fill=tk.BOTH, expand=True)
+    pump(world.root, 0.6)
+    return host, holder, view
+
+
+def _admin_page(view, marker):
+    for widget in _walk(view):
+        if hasattr(widget, marker):
+            return widget
+    raise AssertionError(f"страница с {marker} не найдена")
+
+
+def test_admin_tables_sort_filter_and_empty_state(world):
+    """Клик по заголовку сортирует, фильтр в шапке ищет, пусто — «ничего»."""
+    _session(world, "anna")
+    _session(world, "boris")
+    host, holder, view = _admin_view_for_tests(world)
+    try:
+        seg = [w for w in _walk(view) if hasattr(w, "_cells")
+               and "users" in w._cells][0]
+        seg._choose("users")
+        page = _admin_page(view, "table")
+        table = page.table
+        assert pump_until(world.root, lambda: len(table.tree.get_children()) >= 2, 8)
+
+        def names():
+            return [table.tree.item(i, "values")[0]
+                    for i in table.tree.get_children()]
+
+        table._sort_by("u")
+        pump(world.root, 0.15)
+        assert names() == sorted(names())
+        table._sort_by("u")
+        pump(world.root, 0.15)
+        assert names() == sorted(names(), reverse=True)
+        table.filter_var.set("ann")
+        pump(world.root, 0.2)
+        assert names() == ["anna"]
+        table.filter_var.set("совсем-нет-такого")
+        pump(world.root, 0.2)
+        assert not table.tree.get_children()
+        assert "ничего не найдено" in table.empty.cget("text").lower()
+        table.filter_var.set("")
+        pump(world.root, 0.2)
+        assert table.tree.get_children()
+        assert not world.errors, world.errors
+    finally:
+        view.destroy()
+        holder.destroy()
+        host.close()
+
+
+def test_admin_tabs_scroll_when_narrow(world):
+    """Вкладки не влезают — появляется горизонтальная прокрутка."""
+    from photogrid.screens.admin import _TabsStrip
+    holder = tk.Frame(world.root, width=280, height=80)
+    holder.pack_propagate(False)
+    holder.pack()
+    try:
+        var = tk.StringVar(value="t0")
+        strip = _TabsStrip(holder,
+                           [(f"t{i}", f"ВКЛАДКА {i}") for i in range(10)],
+                           var, ai_hud.HUD)
+        strip.pack(fill=tk.X)
+        pump(world.root, 0.3)
+        assert strip._overflow
+        assert strip.right_btn.winfo_ismapped()
+        start = strip.canvas.xview()[0]
+        strip.right_btn.invoke()
+        pump(world.root, 0.2)
+        assert strip.canvas.xview()[0] > start
+    finally:
+        holder.destroy()
+
+
+def test_admin_server_form_inline_validation_and_save(world):
+    """Форма сервера: ошибка под полем + красная рамка, затем сохранение."""
+    host, holder, view = _admin_view_for_tests(world)
+    try:
+        seg = [w for w in _walk(view) if hasattr(w, "_cells")
+               and "server" in w._cells][0]
+        seg._choose("server")
+        page = _admin_page(view, "audit_table")
+        assert pump_until(world.root,
+                          lambda: getattr(page, "settings_loaded", False), 8)
+        page.fields["min_version"].var.set("не-версия")
+        page.save_button.invoke()
+        pump(world.root, 0.2)
+        assert page.fields["min_version"]._error_shown
+        assert "Формат" in page.fields["min_version"].error.cget("text")
+        assert str(page.fields["min_version"].entry.cget("highlightbackground")).lower() == \
+            ai_hud.RED.lower()
+        assert "Проверьте" in page.status.cget("text")
+        # исправленное значение уходит на сервер, статус — «Сохранено»
+        page.fields["min_version"].var.set("1.4.1.0")
+        page.fields["latest_version"].var.set("1.4.1.0")
+        page.save_button.invoke()
+        assert pump_until(world.root, lambda: world.admin_api.admin(
+            "GET", "/settings")["settings"].get("min_version") == "1.4.1.0", 8)
+        assert pump_until(world.root, lambda: "Сохранено" in page.status.cget("text"), 8)
+        assert not world.errors, world.errors
+    finally:
+        view.destroy()
+        holder.destroy()
+        host.close()
+
+
+def test_admin_old_server_ai_404_keeps_other_tabs(world):
+    """Старый сервер: AI показывает «обновите сервер», остальные вкладки живы."""
+    from photogrid.account.api import ApiError
+    from photogrid.screens.admin import build_admin_view
+    session = _session(world, admin=True)
+    original = session.api.admin
+
+    def fake_admin(method, path, **kwargs):
+        if str(path).startswith("/ai/"):
+            raise ApiError(404, "not_found", "Не найдено")
+        return original(method, path, **kwargs)
+
+    session.api.admin = fake_admin
+    from photogrid.app import _HubServiceHost
+    host = _HubServiceHost(world.root, session)
+    holder = tk.Frame(world.root, bg=host.palette["bg"])
+    holder.pack(fill=tk.BOTH, expand=True)
+    view = build_admin_view(holder, host)
+    view.pack(fill=tk.BOTH, expand=True)
+    pump(world.root, 0.6)
+    try:
+        seg = [w for w in _walk(view) if hasattr(w, "_cells")
+               and "ai" in w._cells][0]
+        seg._choose("ai")
+        pump(world.root, 1.4)
+        page = _admin_page(view, "notice")
+        assert page.notice.winfo_ismapped()
+        assert any("Функция появится после обновления сервера"
+                   in str(w.cget("text")) for w in _walk(page)
+                   if w.winfo_class() == "Label" and w.winfo_ismapped())
+        assert not [w for w in _walk(page)
+                    if w.winfo_class() == "Treeview" and w.winfo_ismapped()]
+        # остальные вкладки работают: «Пользователи» показывает таблицу
+        seg._choose("users")
+        pump(world.root, 0.9)
+        assert [w for w in _walk(view)
+                if w.winfo_class() == "Treeview" and w.winfo_ismapped()]
+        assert not world.errors, world.errors
+    finally:
+        view.destroy()
+        holder.destroy()
+        host.close()

@@ -21,9 +21,9 @@ from PIL import Image, ImageDraw, ImageFilter, ImageTk
 from .. import anim, branding, fx, hotkeys, icons, legal
 from ..account import gate, store
 from ..account.api import ApiError, NetworkError
-from ..theme import DARK, apply_theme
-from ..ui_widgets import (GradientButton, SegmentedControl, _blend_hex,
-                          rounded_rect)
+from ..theme import apply_theme
+from ..ui_widgets import GradientButton, _blend_hex, rounded_rect
+from . import ai_hud
 
 W, H = 960, 620
 HERO_W = 480
@@ -32,12 +32,196 @@ HERO_W = 480
 # фиксированная шапка сверху, прокручиваемая середина и закреплённый низ,
 # поэтому кнопки не могут уехать за край окна ни в одном состоянии.
 CARD_PAD_X = 40
-CARD_PAD_TOP = 28
-CARD_PAD_BOTTOM = 16
-CONTENT_MIN_H = 292          # столько места просит середина; при нехватке — скролл
+CARD_PAD_TOP = 22
+CARD_PAD_BOTTOM = 12
+CONTENT_MIN_H = 286          # столько места просит середина; при нехватке — скролл
 BANNER_LINES = 2             # высота плашки фиксирована, чтобы блок не «прыгал»
 MAINT_FALLBACK = ("Сервер обновляется. Скоро снова будет доступен — попробуйте чуть позже.")
 ADMIN_DENIED = "Только администратор может войти во время технических работ"
+NETWORK_HINT = ("Нет связи с сервером. Проверьте интернет — или продолжите без сети, "
+                "если вход уже выполнялся на этом компьютере.")
+
+
+# ============================================================== HUD-кнопки/ссылки
+class _HudAction(tk.Canvas):
+    """Кнопка входа в HUD-стиле: градиент/контур, клавиатурный фокус, hover.
+
+    Небольшой локальный компонент: ``ai_hud.HudButton`` рисует кнопку, но не
+    умеет показывать фокус с клавиатуры, а экран входа должен проходить по Tab.
+    API совместим с прежним GradientButton в тех местах, которые читают тесты:
+    ``is_enabled``/``set_enabled``/``invoke``/``cget("text")``.
+    """
+
+    def __init__(self, master, p, text="", command=None, *, variant="primary",
+                 height=42, accent=None):
+        self.p = p
+        self.text = str(text or "")
+        self.variant = variant
+        self._command = command
+        self._enabled = True
+        self._hover = False
+        self._focus = False
+        self._accent = accent or (ai_hud.CYAN if variant == "primary"
+                                  else ai_hud.MAGENTA)
+        self._h = max(24, int(height))
+        self._font = ai_hud.font_mono(max(9, int(round(10 * self._scale()))), True)
+        super().__init__(master, height=self._h, bg=p["surface"],
+                         highlightthickness=0, bd=0, cursor="hand2",
+                         takefocus=1)
+        self.bind("<Configure>", lambda _e: self._draw(), add="+")
+        self.bind("<Enter>", lambda _e: self._set_hover(True), add="+")
+        self.bind("<Leave>", lambda _e: self._set_hover(False), add="+")
+        self.bind("<FocusIn>", lambda _e: self._set_focus(True), add="+")
+        self.bind("<FocusOut>", lambda _e: self._set_focus(False), add="+")
+        self.bind("<ButtonPress-1>", self._on_press, add="+")
+        self.bind("<ButtonRelease-1>", self._on_release, add="+")
+        self.bind("<Return>", lambda _e: (self._invoke(), "break")[1], add="+")
+        self.bind("<space>", lambda _e: (self._invoke(), "break")[1], add="+")
+        self._draw()
+
+    def _scale(self):
+        try:
+            return max(0.8, min(1.6, float(self.winfo_toplevel().tk.call(
+                "tk", "scaling")) / 1.3346))
+        except Exception:
+            return 1.0
+
+    def _palette_for_state(self):
+        hover = (self._hover or self._focus) and self._enabled
+        if not self._enabled:
+            return (ai_hud.mix(self.p["surface"], ai_hud.BORDER, 0.35),
+                    ai_hud.DIM)
+        if self.variant == "primary":
+            return (ai_hud.mix(self._accent, "#ffffff", 0.18 if hover else 0.0),
+                    "#04141A")
+        if self.variant == "danger":
+            return (ai_hud.mix(self.p["surface"], ai_hud.RED, 0.18 if hover else 0.08),
+                    ai_hud.RED)
+        return (ai_hud.mix(self.p["surface"], self._accent, 0.10 if hover else 0.0),
+                ai_hud.TEXT if hover else ai_hud.MUTED)
+
+    def _draw(self, _event=None):
+        try:
+            w = max(1, self.winfo_width())
+            h = max(1, self.winfo_height())
+        except tk.TclError:
+            return
+        fill, fg = self._palette_for_state()
+        self.delete("all")
+        if self.variant == "primary" and self._enabled:
+            top = ai_hud.mix(self._accent, "#ffffff", 0.22)
+            bottom = ai_hud.mix(self._accent, "#000000", 0.42)
+            steps = max(2, h - 2)
+            for i in range(steps):
+                shade = ai_hud.mix(top, bottom, i / max(1, steps - 1))
+                self.create_line(1, i + 1, w - 1, i + 1, fill=shade)
+        else:
+            self.create_rectangle(1, 1, w - 1, h - 1, fill=fill, outline="")
+        border = (ai_hud.mix(self._accent, "#ffffff", 0.55) if self.variant == "primary"
+                  else (ai_hud.BORDER_HI if self._enabled else ai_hud.BORDER))
+        if self._focus and self._enabled:
+            # Видимый фокус: вторая тонкая рамка внутри — как у HUD-панелей.
+            self.create_rectangle(2, 2, w - 2, h - 2,
+                                  outline=ai_hud.mix(self._accent, "#ffffff", 0.35))
+        self.create_rectangle(1, 1, w - 1, h - 1, outline=border)
+        self.create_text(w / 2, h / 2 - 1, text=self.text, fill=fg,
+                         font=self._font)
+
+    def _set_hover(self, on):
+        self._hover = bool(on)
+        if self._enabled:
+            self.configure(cursor="hand2")
+        self._draw()
+
+    def _set_focus(self, on):
+        self._focus = bool(on)
+        self._draw()
+
+    def _on_press(self, _event=None):
+        if self._enabled:
+            try:
+                self.move("all", 0, 1)
+            except tk.TclError:
+                pass
+
+    def _on_release(self, event=None):
+        if not self._enabled:
+            return
+        self._draw()
+        try:
+            if event is not None and not (0 <= event.x <= self.winfo_width()
+                                          and 0 <= event.y <= self.winfo_height()):
+                return
+        except tk.TclError:
+            pass
+        self._invoke()
+
+    def set_enabled(self, enabled):
+        self._enabled = bool(enabled)
+        try:
+            self.configure(cursor="hand2" if self._enabled else "arrow")
+        except tk.TclError:
+            pass
+        self._draw()
+
+    def is_enabled(self):
+        return self._enabled
+
+    def set_text(self, text):
+        self.text = str(text or "")
+        self._draw()
+
+    def _invoke(self):
+        if self._enabled and callable(self._command):
+            try:
+                self._command()
+            except Exception:
+                pass
+
+    invoke = _invoke
+
+    def cget(self, key):
+        if str(key).lower() == "text":
+            return self.text
+        if str(key).lower() == "state":
+            return "normal" if self._enabled else "disabled"
+        return super().cget(key)
+
+
+class _HudLink(tk.Label):
+    """Ссылка HUD: приглушённая, с hover/Focus и Enter/space; без скачков."""
+
+    def __init__(self, master, p, text, command=None, *, accent=None, size=9):
+        self.p = p
+        self._command = command
+        self._accent = accent or ai_hud.CYAN
+        self._normal_fg = p["text_faint"]
+        self._hover = False
+        super().__init__(master, text=text, bg=p["surface"],
+                         fg=self._normal_fg, font=ai_hud.font_text(size),
+                         anchor="w", cursor="hand2", takefocus=1, bd=0)
+        self.bind("<Enter>", lambda _e: self._paint(True), add="+")
+        self.bind("<Leave>", lambda _e: self._paint(False), add="+")
+        self.bind("<FocusIn>", lambda _e: self._paint(True), add="+")
+        self.bind("<FocusOut>", lambda _e: self._paint(False), add="+")
+        self.bind("<Button-1>", self._invoke, add="+")
+        self.bind("<Return>", lambda _e: (self._invoke(), "break")[1], add="+")
+        self.bind("<space>", lambda _e: (self._invoke(), "break")[1], add="+")
+
+    def _paint(self, on):
+        self._hover = bool(on)
+        try:
+            self.configure(fg=self._accent if on else self._normal_fg)
+        except tk.TclError:
+            pass
+
+    def _invoke(self, _event=None):
+        if callable(self._command):
+            try:
+                self._command()
+            except Exception:
+                pass
+        return "break"
 
 
 # ============================================================== поле ввода
@@ -52,33 +236,84 @@ class _NeonField(tk.Frame):
         self.var = var or tk.StringVar()
         self._fv = 0.0
         self._secret = secret
+        self._error = False
+        # Панель формы может быть как HUD (panel2), так и старой тёмной темой
+        # диалогов (surface_alt) — поле обязано работать в обеих.
+        field_bg = p.get("panel2", p.get("surface_alt", p["surface"]))
+        self._field_bg = field_bg
         label_size = max(7, int(round(9 * font_scale)))
         entry_size = max(8, int(round(11 * font_scale)))
-        tk.Label(self, text=label, bg=p["surface"], fg=p["text_dim"],
-                 font=("Segoe UI", label_size), anchor="w").pack(fill=tk.X)
-        row = tk.Frame(self, bg=p["surface"])
-        row.pack(fill=tk.X, pady=(4, 0))
-        self._ic = tk.Canvas(row, width=26, height=26, bg=p["surface"], highlightthickness=0)
+        self.label = tk.Label(self, text=label, bg=p["surface"], fg=p["text_dim"],
+                              font=ai_hud.font_mono(label_size), anchor="w")
+        self.label.pack(fill=tk.X)
+        # Рамка поля — HUD: фон panel2, тонкий бордер; в фокусе/ошибке
+        # перекрашивается, поэтому поле видно и без неоновой линии.
+        self.box = tk.Frame(self, bg=field_bg, highlightthickness=1,
+                            highlightbackground=p["border"], bd=0)
+        self.box.pack(fill=tk.X, pady=(4, 0))
+        row = tk.Frame(self.box, bg=field_bg)
+        row.pack(fill=tk.X, padx=8, pady=1)
+        self._ic = tk.Canvas(row, width=26, height=26, bg=field_bg,
+                             highlightthickness=0, takefocus=0)
         self._ic.pack(side=tk.LEFT)
-        self.entry = tk.Entry(row, textvariable=self.var, bg=p["surface"], fg=p["text"],
+        self.entry = tk.Entry(row, textvariable=self.var, bg=field_bg, fg=p["text"],
                               insertbackground=self.hue, relief="flat", bd=0,
-                              highlightthickness=0, font=("Segoe UI", entry_size),
-                              show="•" if secret else "",
+                              highlightthickness=0, font=ai_hud.font_text(entry_size),
+                              show="•" if secret else "", takefocus=1,
                               selectbackground=p["accent"], selectforeground="#ffffff")
         self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0), ipady=5)
         self._eye = None
         if secret:
-            self._eye = tk.Canvas(row, width=26, height=26, bg=p["surface"],
-                                  highlightthickness=0, cursor="hand2")
+            self._eye = tk.Canvas(row, width=26, height=26, bg=field_bg,
+                                  highlightthickness=0, cursor="hand2", takefocus=0)
             self._eye.pack(side=tk.RIGHT)
             self._eye.bind("<Button-1>", lambda e: self._toggle_eye())
-        self.line = tk.Canvas(self, height=3, bg=p["surface"], highlightthickness=0)
+        self.line = tk.Canvas(self, height=3, bg=p["surface"], highlightthickness=0,
+                              takefocus=0)
         self.line.pack(fill=tk.X, pady=(2, 0))
         self.line.bind("<Configure>", lambda e: self._draw())
-        self.entry.bind("<FocusIn>", lambda e: anim.tween_attr(self, "_fv", 1.0, 220, redraw=self._draw))
-        self.entry.bind("<FocusOut>", lambda e: anim.tween_attr(self, "_fv", 0.0, 260, redraw=self._draw))
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
         self.bind("<Destroy>", self._on_destroy, add="+")
         self._draw()
+
+    def _on_focus_in(self, _event=None):
+        try:
+            self.box.configure(highlightbackground=ai_hud.RED if self._error
+                               else self.hue, highlightcolor=self.hue)
+        except tk.TclError:
+            pass
+        if anim.is_enabled():
+            anim.tween_attr(self, "_fv", 1.0, 190, redraw=self._draw)
+        else:
+            self._fv = 1.0
+            self._draw()
+
+    def _on_focus_out(self, _event=None):
+        try:
+            self.box.configure(highlightbackground=ai_hud.RED if self._error
+                               else self.p["border"])
+        except tk.TclError:
+            pass
+        if anim.is_enabled():
+            anim.tween_attr(self, "_fv", 0.0, 230, redraw=self._draw)
+        else:
+            self._fv = 0.0
+            self._draw()
+
+    def set_error(self, message=None, on=True):
+        """Красная рамка поля; текст ошибки показывает карточка под полем."""
+        self._error = bool(on)
+        try:
+            self.box.configure(highlightbackground=ai_hud.RED if self._error
+                               else (self.hue if self._fv > 0.15
+                                     else self.p["border"]))
+        except tk.TclError:
+            pass
+        self._draw()
+
+    def clear_error(self):
+        self.set_error(on=False)
 
     def _toggle_eye(self):
         self._secret = not self._secret
@@ -97,11 +332,13 @@ class _NeonField(tk.Frame):
                            color=p["text_dim"])
             w = max(1, self.line.winfo_width())
             self.line.delete("all")
-            self.line.create_rectangle(0, 1, w, 2, fill=p["border"], outline="")
+            base = ai_hud.RED if self._error else p["border"]
+            self.line.create_rectangle(0, 1, w, 2, fill=base, outline="")
             half = (w / 2) * self._fv
             if half > 0.5:
                 self.line.create_rectangle(w / 2 - half, 0, w / 2 + half, 3,
-                                           fill=self.hue, outline="")
+                                           fill=ai_hud.RED if self._error else self.hue,
+                                           outline="")
         except tk.TclError:
             pass
 
@@ -235,7 +472,9 @@ class _Steps(tk.Canvas):
 class LoginScreen:
     def __init__(self, root, resume=True):
         self.root = root
-        self.p = p = DARK
+        # Экран входа — самостоятельная HUD-страница: палитра не зависит от
+        # темы хаба, поэтому и в светлой теме окно входа остаётся киберпанком.
+        self.p = p = ai_hud.HUD
         apply_theme(root, "dark")
         # Окно входа — фиксированные 960×620 пикселей. При 150 % Tk увеличивает
         # шрифты в 1.5 раза, и текст перестаёт влезать. Держим физический размер
@@ -261,6 +500,10 @@ class LoginScreen:
         self._maint_state = {}          # последний ответ /api/status
         self._admin_mode = False        # админ открыл форму входа во время техработ
         self.auth_buttons = []          # неактивные кнопки входа/регистрации при техработах
+        self._network_lost = False      # последняя проверка статуса не удалась
+        self._last_error = ""           # текст последней ошибки формы (строка под полем)
+        self._tab_focus = []            # явный Tab-порядок текущего вида
+        self._toasts_open = []          # Toplevel'ы входа (политика/смена пароля)
 
         root.title(f"{branding.APP_NAME} — вход")
         root.configure(bg=p["bg"])
@@ -297,10 +540,14 @@ class LoginScreen:
         self._pump_ui()
         self._probe_status()
         root.bind("<Return>", self._on_enter)
+        root.bind("<Escape>", self._on_escape)
+        root.bind("<Tab>", self._on_tab_key)
+        root.bind("<Shift-Tab>", lambda e: self._on_tab_key(e, back=True))
         root.bind("<MouseWheel>", self._on_wheel)
         root.bind("<Button-4>", self._on_wheel)
         root.bind("<Button-5>", self._on_wheel)
-        if anim.effects_enabled():
+        # Появление — при любом уровне анимации, кроме off (в soft тоже).
+        if anim.level() != "off":
             self._intro()
             self._bg_tick()
         if resume and store.load():
@@ -336,6 +583,9 @@ class LoginScreen:
         self._after.clear()
         try:
             self.root.unbind("<Return>")
+            self.root.unbind("<Escape>")
+            self.root.unbind("<Tab>")
+            self.root.unbind("<Shift-Tab>")
             for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 self.root.unbind(seq)
         except Exception:
@@ -349,52 +599,65 @@ class LoginScreen:
         n = self._fs_size(size, minimum)
         return ("Segoe UI", n, style) if style else ("Segoe UI", n)
 
+    def _fm(self, size, bold=False, minimum=7):
+        """Моно-шрифт HUD для лейблов, заголовков и ссылок."""
+        return ai_hud.font_mono(self._fs_size(size, minimum), bold)
+
     # ------------------------------------------------------- витрина (слева)
     def _build_hero(self):
         p = self.p
-        cv = self.hero = tk.Canvas(self.frame, width=HERO_W, height=H, bg=p["bg"],
-                                   highlightthickness=0)
-        cv.pack(side=tk.LEFT, fill=tk.Y)
+        # Витрина — HUD-панель с уголками: тёмная подложка, сетка, щит-логотип.
+        self.hero_panel = ai_hud.HudPanel(self.frame, bg=p["bg"],
+                                          border=p["border"], brackets=True)
+        self.hero_panel.pack(side=tk.LEFT, fill=tk.BOTH, padx=(10, 4), pady=10)
+        cv = self.hero = tk.Canvas(self.hero_panel.content, width=HERO_W - 14,
+                                   height=H - 20, bg=p["bg"], highlightthickness=0,
+                                   takefocus=0)
+        cv.pack(fill=tk.BOTH, expand=True)
         self._hero_size = (0, 0)
         self._bg_item = cv.create_image(0, 0, anchor="nw")
         self._bg_img = None
-        # неоновые «облака света»
+        # неоновые «облака света» — приглушённые, чтобы не спорить с панелью
         self._blobs = []
-        for i, hue in enumerate(("violet", "cyan", "pink")):
-            size = 360
+        for i, hue in enumerate(("cyan", "pink", "lime")):
+            size = 340
             img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
             col = tuple(int(icons.NEON[hue].lstrip("#")[j:j + 2], 16) for j in (0, 2, 4))
-            ImageDraw.Draw(img).ellipse((60, 60, size - 60, size - 60), fill=col + (120,))
-            img = img.filter(ImageFilter.GaussianBlur(55))
+            ImageDraw.Draw(img).ellipse((70, 70, size - 70, size - 70),
+                                        fill=col + (74,))
+            img = img.filter(ImageFilter.GaussianBlur(60))
             ph = ImageTk.PhotoImage(img)
             item = cv.create_image(100 + i * 120, 200 + i * 130, image=ph)
-            self._blobs.append([ph, item, random.uniform(0, 6.28), 0.6 + i * 0.25])
+            self._blobs.append([ph, item, random.uniform(0, 6.28), 0.55 + i * 0.22])
         # лёгкие частицы
         self._particles = [[random.uniform(0, HERO_W), random.uniform(0, H),
-                            random.uniform(0.15, 0.55), random.uniform(1.2, 2.6),
+                            random.uniform(0.15, 0.5), random.uniform(1.0, 2.2),
                             cv.create_oval(0, 0, 0, 0, fill="#ffffff", outline="")]
-                           for _ in range(26)]
-        # логотип и заголовок (позиции пересчитываются под высоту окна)
-        self._logo = ImageTk.PhotoImage(icons.logo_pil(76, p["accent"], "E", 1.0))
-        self._logo_item = cv.create_image(HERO_W // 2, 150, image=self._logo)
-        self._title = cv.create_text(HERO_W // 2, 262, text=branding.APP_NAME, fill=p["text"],
-                                     font=self._fs(30, "bold"))
+                           for _ in range(22)]
+        # Логотип-щит и вордмарк: рисуются прямо на Canvas (без PhotoImage).
+        self._logo_item = None
+        self._title = cv.create_text(HERO_W // 2, 262, text="ECO BURO SYSTEM",
+                                     fill=p["text"], font=self._fm(20, True))
         self._tag = cv.create_text(HERO_W // 2, 306, text=branding.APP_TAGLINE,
-                                   fill=p["accent_hi"], font=self._fs(12))
+                                   fill=ai_hud.CYAN, font=self._fm(10))
+        self._tag2 = cv.create_text(HERO_W // 2, 330,
+                                    text="// SECURE ACCESS TERMINAL",
+                                    fill=p["dim"], font=self._fm(7))
         self._feats = []
-        hero_hues = ("cyan", "violet", "pink", "lime")
+        hero_hues = ("cyan", "pink", "lime", "orange")
         for index, (kind, text) in enumerate(branding.LOGIN_FEATURES):
             hue = hero_hues[index % len(hero_hues)]
-            img = icons.tk_neon(kind, 24, icons.NEON[hue], 1.0)
+            img = icons.tk_neon(kind, 22, icons.NEON[hue], 0.9)
             ic = cv.create_image(70, 380, image=img)
-            tx = cv.create_text(104, 380, text=text, anchor="w", fill=p["text_dim"],
-                                font=self._fs(11))
+            tx = cv.create_text(102, 380, text=text, anchor="w", fill=p["muted"],
+                                font=self._fs(10))
             self._feats.append((img, ic, tx))
         from ..version import __version__
-        self._ver = cv.create_text(HERO_W // 2, H - 26, text=f"версия {__version__}",
-                                   fill=p["text_faint"], font=self._fs(9))
+        self._ver = cv.create_text(HERO_W // 2, H - 30,
+                                   text=f"ECO BURO // v{__version__}",
+                                   fill=p["dim"], font=self._fm(7))
         cv.bind("<Configure>", self._on_hero_resize)
-        self._layout_hero(HERO_W, H)
+        self._layout_hero(HERO_W - 14, H - 20)
 
     def _on_hero_resize(self, event):
         if abs(event.width - self._hero_size[0]) >= 2 or abs(event.height - self._hero_size[1]) >= 2:
@@ -406,23 +669,37 @@ class LoginScreen:
         if (w, h) == self._hero_size:
             return
         self._hero_size = (w, h)
+        p = self.p
         bg = Image.new("RGB", (w, h))
         d = ImageDraw.Draw(bg)
+        top = tuple(int(p["bg"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+        bottom = tuple(int(p["panel2"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
         for y in range(h):
-            t = y / h
+            t = y / max(1, h)
             d.line([(0, y), (w, y)],
-                   fill=(int(10 + 10 * t), int(10 + 6 * t), int(24 + 22 * t)))
+                   fill=tuple(int(a + (b - a) * t) for a, b in zip(top, bottom)))
+        # Сетка HUD прямо на фоне: линии едва заметны, зато панель читается
+        # как «терминал», а не как пустой градиент.
+        grid = int(p["grid"].lstrip("#"), 16)
+        grid_col = ((grid >> 16) & 255, (grid >> 8) & 255, grid & 255)
+        for x in range(0, w, 32):
+            d.line([(x, 0), (x, h)], fill=grid_col)
+        for y in range(0, h, 32):
+            d.line([(0, y), (w, y)], fill=grid_col)
         self._bg_img = ImageTk.PhotoImage(bg)
         self.hero.itemconfigure(self._bg_item, image=self._bg_img)
+        self.hero.delete("logo")
         cy = h * 0.242
-        self.hero.coords(self._logo_item, w // 2, cy)
+        icons.draw_neon(self.hero, "shield", w // 2, cy, size=58,
+                        color=icons.NEON["cyan"], glow=0.95, tags="logo")
         self.hero.coords(self._title, w // 2, h * 0.423)
-        self.hero.coords(self._tag, w // 2, h * 0.494)
-        y = h * 0.613
+        self.hero.coords(self._tag, w // 2, h * 0.492)
+        self.hero.coords(self._tag2, w // 2, h * 0.518)
+        y = h * 0.62
         for _, ic, tx in self._feats:
-            self.hero.coords(ic, 70, y)
-            self.hero.coords(tx, 104, y)
-            y += 52
+            self.hero.coords(ic, 62, y)
+            self.hero.coords(tx, 96, y)
+            y += 48
         self.hero.coords(self._ver, w // 2, h - 26)
 
     def _intro(self):
@@ -466,8 +743,14 @@ class LoginScreen:
     # ------------------------------------------------------- карточка (справа)
     def _build_card(self):
         p = self.p
-        self.card = tk.Frame(self.frame, bg=p["surface"], width=W - HERO_W)
-        self.card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # Карточка — вторая HUD-панель: тёмная, с уголками и тонкой рамкой.
+        self.card_panel = ai_hud.HudPanel(self.frame, bg=p["surface"],
+                                          border=p["border"], brackets=True)
+        self.card_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True,
+                             padx=(4, 10), pady=10)
+        self.card = tk.Frame(self.card_panel.content, bg=p["surface"],
+                             width=W - HERO_W)
+        self.card.pack(fill=tk.BOTH, expand=True)
         body = self.body = tk.Frame(self.card, bg=p["surface"])
         body.pack(fill=tk.BOTH, expand=True, padx=CARD_PAD_X,
                   pady=(CARD_PAD_TOP, CARD_PAD_BOTTOM))
@@ -476,24 +759,31 @@ class LoginScreen:
         body.columnconfigure(0, weight=1)
         body.rowconfigure(4, weight=1)
 
-        self.h1 = tk.Label(body, text="Добро пожаловать", bg=p["surface"], fg=p["text"],
-                           font=self._fs(22, "bold"), anchor="w")
-        self.h1.grid(row=0, column=0, sticky="ew")
+        # --- шапка формы в HUD-стиле
+        top = tk.Frame(body, bg=p["surface"])
+        top.grid(row=0, column=0, sticky="ew")
+        self.h1 = tk.Label(top, text="ВХОД В СИСТЕМУ", bg=p["surface"],
+                           fg=p["text"], font=self._fm(18, True), anchor="w")
+        self.h1.pack(side=tk.LEFT)
+        ai_hud.Chip(top, 1.0, "SECURE", fg=ai_hud.CYAN, bg=p["panel2"],
+                    border=ai_hud.mix(ai_hud.CYAN, p["panel2"], 0.4),
+                    padx=7, pady=1).pack(side=tk.RIGHT, pady=(4, 0))
         self.h2 = tk.Label(body, text="Войдите, чтобы продолжить", bg=p["surface"],
-                           fg=p["text_dim"], font=self._fs(10), anchor="w")
-        self.h2.grid(row=1, column=0, sticky="ew", pady=(2, 10))
+                           fg=p["muted"], font=self._fs(10), anchor="w")
+        self.h2.grid(row=1, column=0, sticky="ew", pady=(2, 8))
 
         self.tab_var = tk.StringVar(value="login")
         # Место под вкладки резервируем всегда — карточка не «прыгает» между
         # формой, прогрессом и техработами.
-        self.tabs_holder = tk.Frame(body, bg=p["surface"], height=40)
-        self.tabs_holder.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.tabs_holder = tk.Frame(body, bg=p["surface"], height=36)
+        self.tabs_holder.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         self.tabs_holder.grid_propagate(False)
-        self.tabs = SegmentedControl(self.tabs_holder, p,
-                                     [("login", "Вход"), ("register", "Регистрация по ключу")],
-                                     variable=self.tab_var, padx=16, pady=6,
-                                     font_size=self._fs_size(9))
-        self.tabs_holder.configure(height=self.tabs.winfo_reqheight() + 10)
+        from .hud_pages import HudTabs
+        self.tabs = HudTabs(self.tabs_holder,
+                            [("login", "Вход"),
+                             ("register", "Регистрация по ключу")],
+                            variable=self.tab_var)
+        self.tabs_holder.configure(height=self.tabs._h + 4)
         self.tabs.place(x=0, y=0)
         self.tab_var.trace_add("write", lambda *a: self._on_tab())
 
@@ -503,22 +793,26 @@ class LoginScreen:
         # есть что сказать: пустой MOTD выглядит как раньше — пустое место.
         banner_h = tkfont.Font(font=self._fs(9)).metrics("linespace") * BANNER_LINES + 6
         self.banner_box = tk.Frame(body, bg=p["surface"], height=banner_h)
-        self.banner_box.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        self.banner_box.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         self.banner_box.grid_propagate(False)
-        # Высоту держим по настроенному размеру, а не по числу строк текста:
-        # иначе короткое MOTD сжимает плашку и форма «прыгает».
         self.banner_box.pack_propagate(False)
         self.banner_card = tk.Frame(self.banner_box, bg=p["surface"], bd=0,
                                     highlightthickness=1,
                                     highlightbackground=p["surface"],
                                     highlightcolor=p["surface"])
         self.banner_icon = tk.Canvas(self.banner_card, width=24, height=20,
-                                     bg=p["surface"], highlightthickness=0)
+                                     bg=p["surface"], highlightthickness=0,
+                                     takefocus=0)
         self.banner_icon.pack(side=tk.LEFT, padx=(9, 6))
         self.banner = tk.Label(self.banner_card, text="", bg=p["surface"],
                                fg=p["text"], font=self._fs(9), anchor="w",
                                justify="left")
-        self.banner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
+        self.banner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+        # «Повторить» внутри мягкой плашки «нет сети»: ссылка, а не вторая
+        # строка — высота блока от неё не меняется.
+        self.banner_retry = _HudLink(self.banner_card, p, "Повторить",
+                                     self._retry_probe, size=8)
+        self.banner_retry.configure(bg=p["surface"])
         self.banner_card.bind("<Configure>", self._on_banner_resize)
 
         # --- прокручиваемая середина
@@ -530,130 +824,168 @@ class LoginScreen:
                                  command=self._on_scroll, style="Vertical.TScrollbar")
         self.vsb.grid(row=0, column=1, sticky="ns")
         self.scroll = tk.Canvas(self.viewport, bg=p["surface"], highlightthickness=0,
-                                height=CONTENT_MIN_H, yscrollcommand=self.vsb.set)
+                                height=CONTENT_MIN_H, yscrollcommand=self.vsb.set,
+                                takefocus=0)
         self.scroll.grid(row=0, column=0, sticky="nsew")
         self.area = tk.Frame(self.scroll, bg=p["surface"])
         self._area_item = self.scroll.create_window((0, 0), window=self.area, anchor="nw")
         self.area.bind("<Configure>", self._on_area_configure)
         self.scroll.bind("<Configure>", self._on_scroll_configure)
-        self._scroll_needed = False
+        self._scroll_needed = None
 
         # --- формы (внутри прокручиваемой середины)
         self.f_login = tk.Frame(self.area, bg=p["surface"])
-        self.in_user = _NeonField(self.f_login, p, "Логин", "user", hue="violet", font_scale=self._font_k)
+        self.in_user = _NeonField(self.f_login, p, "Логин", "user", hue="violet",
+                                  font_scale=self._font_k)
         self.in_user.set_icon("user")
-        self.in_user.pack(fill=tk.X, pady=(0, 10))
-        self.in_pass = _NeonField(self.f_login, p, "Пароль", "lock", secret=True, hue="cyan", font_scale=self._font_k)
+        self.in_user.pack(fill=tk.X, pady=(0, 8))
+        self.in_pass = _NeonField(self.f_login, p, "Пароль", "lock", secret=True,
+                                  hue="cyan", font_scale=self._font_k)
         self.in_pass.set_icon("lock")
-        self.in_pass.pack(fill=tk.X, pady=(0, 10))
+        self.in_pass.pack(fill=tk.X, pady=(0, 4))
+        # Строка ошибки под полями: фиксированная высота, поэтому появление
+        # текста не сдвигает кнопку входа и ссылки.
+        self.form_error_holder = tk.Frame(self.f_login, bg=p["surface"], height=19)
+        self.form_error_holder.pack(fill=tk.X)
+        self.form_error_holder.pack_propagate(False)
+        self.form_error = tk.Label(self.form_error_holder, text="",
+                                   bg=p["surface"], fg=ai_hud.RED,
+                                   font=self._fs(9), anchor="w", justify="left")
+        self.form_error.pack(fill=tk.BOTH, expand=True)
         self.remember = tk.BooleanVar(value=True)
-        self._check_row(self.f_login, self.remember, "Запомнить меня на этом компьютере").pack(
-            fill=tk.X, pady=(2, 0))
+        self.remember_row = self._check_row(
+            self.f_login, self.remember, "Запомнить меня на этом компьютере")
+        self.remember_row.pack(fill=tk.X, pady=(0, 0))
 
         self.f_reg = tk.Frame(self.area, bg=p["surface"])
-        self.rg_key = _NeonField(self.f_reg, p, "Ключ лицензии", "key", hue="pink", font_scale=self._font_k)
+        self.rg_key = _NeonField(self.f_reg, p, "Ключ лицензии", "key",
+                                 hue="pink", font_scale=self._font_k)
         self.rg_key.set_icon("key")
         self.rg_key.pack(fill=tk.X, pady=(0, 8))
         self.rg_key.var.trace_add("write", lambda *a: self._format_key())
-        self.rg_user = _NeonField(self.f_reg, p, "Придумайте логин", "user", hue="violet", font_scale=self._font_k)
+        self.rg_user = _NeonField(self.f_reg, p, "Придумайте логин", "user",
+                                  hue="violet", font_scale=self._font_k)
         self.rg_user.set_icon("user")
         self.rg_user.pack(fill=tk.X, pady=(0, 8))
         self.rg_pass = _NeonField(self.f_reg, p, "Пароль (минимум 8 символов)", "lock",
                                   secret=True, hue="cyan", font_scale=self._font_k)
         self.rg_pass.set_icon("lock")
-        self.rg_pass.pack(fill=tk.X, pady=(0, 8))
+        self.rg_pass.pack(fill=tk.X, pady=(0, 4))
+        self.reg_error_holder = tk.Frame(self.f_reg, bg=p["surface"], height=19)
+        self.reg_error_holder.pack(fill=tk.X)
+        self.reg_error_holder.pack_propagate(False)
+        self.reg_error = tk.Label(self.reg_error_holder, text="", bg=p["surface"],
+                                  fg=ai_hud.RED, font=self._fs(9), anchor="w",
+                                  justify="left")
+        self.reg_error.pack(fill=tk.BOTH, expand=True)
         self.consent = tk.BooleanVar(value=False)
-        row = self._check_row(self.f_reg, self.consent, "Согласен с политикой")
-        row.pack(fill=tk.X)
-        link = tk.Label(row, text="конфиденциальности", bg=p["surface"], fg=p["accent_hi"],
-                        font=self._fs(9, "underline"), cursor="hand2")
-        link.pack(side=tk.LEFT, padx=(4, 0))
-        link.bind("<Button-1>", lambda e: self._show_terms())
+        self.consent_row = self._check_row(self.f_reg, self.consent,
+                                           "Согласен с политикой")
+        self.consent_row.pack(fill=tk.X)
+        self.terms_link = _HudLink(self.consent_row, p, "конфиденциальности",
+                                   self._show_terms, accent=ai_hud.CYAN, size=9)
+        self.terms_link.pack(side=tk.LEFT, padx=(4, 0))
 
         # --- панель проверок
         self.f_steps = tk.Frame(self.area, bg=p["surface"])
-        self.steps_title = tk.Label(self.f_steps, text="Проверяем…", bg=p["surface"], fg=p["text"],
-                                    font=self._fs(12, "bold"), anchor="w")
+        self.steps_title = tk.Label(self.f_steps, text="Проверяем…", bg=p["surface"],
+                                    fg=p["text"], font=self._fm(12, True), anchor="w")
         self.steps_title.pack(fill=tk.X, pady=(0, 6))
         self.steps = _Steps(self.f_steps, p, font_scale=self._font_k)
         self.steps.pack(anchor="w")
         # компактная строка проверок — включается, если при 150 % список не влезает
         self.steps_summary = tk.Label(self.f_steps, text="", bg=p["surface"],
-                                      fg=p["text_dim"], font=self._fs(9), anchor="w",
+                                      fg=p["muted"], font=self._fs(9), anchor="w",
                                       justify="left", wraplength=380)
-        self.err = tk.Label(self.f_steps, text="", bg=p["surface"], fg=icons.NEON["red"],
-                            font=self._fs(10), anchor="w", justify="left", wraplength=380)
+        self.err = tk.Label(self.f_steps, text="", bg=p["surface"], fg=ai_hud.RED,
+                            font=self._fs(10), anchor="w", justify="left",
+                            wraplength=380)
         self.err.pack(fill=tk.X, pady=(8, 0))
         self.extra = tk.Frame(self.f_steps, bg=p["surface"])       # доп. элементы ошибки
         self.extra.pack(fill=tk.X, pady=(6, 0))
 
-        # --- техработы: отдельный блок, проверки не рисуем
-        self.f_maint = tk.Frame(self.area, bg=p["surface"])
+        # --- техработы: отдельный янтарный блок, проверки не рисуем
+        maint_bg = ai_hud.mix(p["surface"], ai_hud.AMBER, 0.06)
+        self.f_maint = tk.Frame(self.area, bg=maint_bg, highlightthickness=1,
+                                highlightbackground=ai_hud.mix(
+                                    p["surface"], ai_hud.AMBER, 0.55))
         self.maint_title = tk.Label(self.f_maint, text="Идут технические работы",
-                                    bg=p["surface"], fg=icons.NEON["orange"],
-                                    font=self._fs(16, "bold"), anchor="w")
-        self.maint_title.pack(fill=tk.X)
-        self.maint_text = tk.Label(self.f_maint, text="", bg=p["surface"], fg=p["text"],
+                                    bg=maint_bg, fg=ai_hud.AMBER,
+                                    font=self._fm(14, True), anchor="w")
+        self.maint_title.pack(fill=tk.X, padx=12, pady=(12, 0))
+        self.maint_text = tk.Label(self.f_maint, text="", bg=maint_bg, fg=p["text"],
                                    font=self._fs(10), anchor="w", justify="left",
-                                   wraplength=380)
-        self.maint_text.pack(fill=tk.X, pady=(4, 10))
-        self.maint_facts = tk.Label(self.f_maint, text="", bg=p["surface"], fg=p["text_faint"],
-                                    font=self._fs(9), anchor="w", justify="left",
-                                    wraplength=380)
-        self.maint_facts.pack(fill=tk.X)
+                                   wraplength=330)
+        self.maint_text.pack(fill=tk.X, padx=12, pady=(4, 8))
+        self.maint_facts = tk.Label(self.f_maint, text="", bg=maint_bg,
+                                    fg=p["muted"], font=self._fs(9), anchor="w",
+                                    justify="left", wraplength=330)
+        self.maint_facts.pack(fill=tk.X, padx=12)
         self.maint_note = tk.Label(
             self.f_maint,
             text="Вход и регистрация временно недоступны — это не связано с вашей учётной "
                  "записью. Данные не потеряются. Кнопки станут активны, когда работы "
                  "закончатся.",
-            bg=p["surface"], fg=p["text_dim"], font=self._fs(9), anchor="w",
-            justify="left", wraplength=380)
-        self.maint_note.pack(fill=tk.X, pady=(10, 4))
+            bg=maint_bg, fg=p["muted"], font=self._fs(9), anchor="w",
+            justify="left", wraplength=330)
+        self.maint_note.pack(fill=tk.X, padx=12, pady=(8, 4))
         # неброская ссылка внизу блока: обычный пользователь её не ищет,
         # а администратор знает, что вход возможен и во время техработ
-        self.admin_link = tk.Label(self.f_maint, text="Вход для администратора",
-                                   bg=p["surface"], fg=p["text_faint"],
-                                   font=self._fs(8), anchor="w", cursor="hand2")
-        self.admin_link.pack(fill=tk.X, pady=(6, 0))
-        self.admin_link.bind("<Button-1>", lambda e: self._open_admin_login())
-        self.admin_link.bind("<Enter>", lambda e: self.admin_link.configure(
-            fg=p["text_dim"]))
-        self.admin_link.bind("<Leave>", lambda e: self.admin_link.configure(
-            fg=p["text_faint"]))
+        self.admin_link = _HudLink(self.f_maint, p, "Вход для администратора",
+                                   self._open_admin_login, size=8)
+        self.admin_link.configure(bg=maint_bg)
+        self.admin_link.pack(fill=tk.X, padx=12, pady=(2, 10))
 
         # --- активация ключа
         self.f_act = tk.Frame(self.area, bg=p["surface"])
-        tk.Label(self.f_act, text="Лицензия не активна", bg=p["surface"], fg=icons.NEON["orange"],
-                 font=self._fs(14, "bold"), anchor="w").pack(fill=tk.X)
+        tk.Label(self.f_act, text="Лицензия не активна", bg=p["surface"],
+                 fg=ai_hud.AMBER, font=self._fm(13, True), anchor="w").pack(fill=tk.X)
         self.act_msg = tk.Label(self.f_act, text="Введите новый ключ, чтобы продолжить.",
-                                bg=p["surface"], fg=p["text_dim"], font=self._fs(10),
+                                bg=p["surface"], fg=p["muted"], font=self._fs(10),
                                 anchor="w", justify="left", wraplength=380)
-        self.act_msg.pack(fill=tk.X, pady=(2, 12))
-        self.act_key = _NeonField(self.f_act, p, "Ключ лицензии", "key", hue="pink", font_scale=self._font_k)
+        self.act_msg.pack(fill=tk.X, pady=(2, 10))
+        self.act_key = _NeonField(self.f_act, p, "Ключ лицензии", "key",
+                                  hue="pink", font_scale=self._font_k)
         self.act_key.set_icon("key")
         self.act_key.pack(fill=tk.X)
         self.act_key.var.trace_add("write", lambda *a: self._format_key(self.act_key))
 
         # --- закреплённый низ: действия ошибки, основная кнопка, подпись
         self.actions = tk.Frame(body, bg=p["surface"])
-        self.actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        self.actions.grid(row=5, column=0, sticky="ew", pady=(6, 0))
         self.actions.grid_remove()
 
         self.btns = tk.Frame(body, bg=p["surface"])
-        self.btns.grid(row=6, column=0, sticky="ew", pady=(10, 0))
-        self.submit = GradientButton(self.btns, p, text="Войти", icon="logout", height=44,
-                                     command=self._submit)
+        self.btns.grid(row=6, column=0, sticky="ew", pady=(8, 0))
+        self.submit = _HudAction(self.btns, p, text="ВОЙТИ", command=self._submit,
+                                 variant="primary", height=40)
         self.submit.pack(fill=tk.X)
+
+        # Ссылки под кнопкой: фиксированная строка, поэтому «Вход для
+        # администратора» не переезжает между состояниями.
+        self.secondary_row = tk.Frame(body, bg=p["surface"], height=22)
+        self.secondary_row.grid(row=7, column=0, sticky="ew", pady=(4, 0))
+        self.secondary_row.grid_propagate(False)
+        self.offline_link = _HudLink(self.secondary_row, p, "Продолжить без сети",
+                                     self._offline, size=9)
+        self.offline_link.pack(side=tk.LEFT)
+        self.admin_login_link = _HudLink(self.secondary_row, p,
+                                         "Вход для администратора",
+                                         self._open_admin_login, size=9)
+        self.admin_login_link.pack(side=tk.RIGHT)
+
         self.foot = tk.Label(body, text=self._support_text(), bg=p["surface"],
-                             fg=p["text_faint"], font=self._fs(9), anchor="w",
+                             fg=p["dim"], font=self._fs(8), anchor="w",
                              justify="left", wraplength=380)
-        self.foot.grid(row=7, column=0, sticky="ew", pady=(10, 0))
+        self.foot.grid(row=8, column=0, sticky="ew", pady=(6, 0))
 
         self.mode = "login"
         self._show("login")
         self.in_user.entry.focus_set()
-        if anim.effects_enabled():
-            fx.stagger_rise([body], dy=24, duration=620)
+        # Появление формы: панели «выезжают» при full/soft, при off — сразу.
+        if anim.is_enabled():
+            fx.panel_in(self.hero_panel, dy=14, ms=260)
+            fx.panel_in(self.card_panel, dy=18, ms=320)
 
     # ---------------------------------------------------- прокрутка середины
     def _on_area_configure(self, _event=None):
@@ -666,10 +998,11 @@ class LoginScreen:
             if need != self._scroll_needed:
                 self._scroll_needed = need
                 if need:
+                    self.vsb.grid()
                     self.vsb.state(["!disabled"])
                 else:
                     self.vsb.state(["disabled"])
-                if not need:
+                    self.vsb.grid_remove()
                     self.scroll.yview_moveto(0)
         except tk.TclError:
             pass
@@ -814,24 +1147,33 @@ class LoginScreen:
     def _check_row(self, parent, var, text):
         p = self.p
         row = tk.Frame(parent, bg=p["surface"])
-        cv = tk.Canvas(row, width=22, height=22, bg=p["surface"], highlightthickness=0, cursor="hand2")
+        cv = tk.Canvas(row, width=22, height=22, bg=p["surface"],
+                       highlightthickness=0, cursor="hand2", takefocus=1)
         cv.pack(side=tk.LEFT)
 
         def draw(*_):
             cv.delete("all")
             on = var.get()
-            rounded_rect(cv, 2, 2, 20, 20, radius=6,
-                         fill=icons.NEON["cyan"] if on else p["surface_alt"],
-                         outline=icons.NEON["cyan"] if on else p["border"])
+            focus = cv.focus_get() is cv
+            rounded_rect(cv, 2, 2, 20, 20, radius=4,
+                         fill=ai_hud.CYAN if on else p["panel2"],
+                         outline=ai_hud.mix(ai_hud.CYAN, p["panel2"], 0.5)
+                         if focus else (ai_hud.CYAN if on else p["border"]))
             if on:
                 icons.draw(cv, "check", 11, 11, size=14, color="#06121a")
         var.trace_add("write", draw)
+        cv.bind("<FocusIn>", lambda e: draw(), add="+")
+        cv.bind("<FocusOut>", lambda e: draw(), add="+")
         draw()
-        lbl = tk.Label(row, text=text, bg=p["surface"], fg=p["text_dim"], font=self._fs(10),
-                       cursor="hand2")
+        lbl = tk.Label(row, text=text, bg=p["surface"], fg=p["muted"],
+                       font=self._fs(10), cursor="hand2")
         lbl.pack(side=tk.LEFT, padx=(8, 0))
         for w in (cv, lbl):
             w.bind("<Button-1>", lambda e: var.set(not var.get()))
+        cv.bind("<space>", lambda e: (var.set(not var.get()), "break")[1])
+        cv.bind("<Return>", lambda e: (var.set(not var.get()), "break")[1])
+        row.canvas = cv
+        row.label = lbl
         return row
 
     def _support_text(self):
@@ -842,27 +1184,27 @@ class LoginScreen:
     def _on_banner_resize(self, event):
         """Текст переносится по реальной ширине полосы, а не по 400 px."""
         try:
-            # минус рамка, значок и внутренние отступы
-            self.banner.configure(wraplength=max(120, event.width - 52))
+            reserve = 118 if self.banner_retry.winfo_ismapped() else 52
+            self.banner.configure(wraplength=max(120, event.width - reserve))
         except tk.TclError:
             pass
 
     def _banner_style(self, tone):
         """Цвет, значок и подпись для тона плашки.
 
-        Красный и оранжевый — только для настоящих проблем (нет связи,
-        ошибка входа). Сообщение администратора (MOTD) нейтральное: циан на
-        тёмной теме и более тёмный бирюзовый на светлой — ради контраста.
+        Красный — ошибка, янтарный — нет сети, циан — сообщение администратора
+        (MOTD) и подсказки. Так состояние читается с одного взгляда.
         """
-        dark = self.p.get("bg") == DARK["bg"]
-        info = icons.NEON["cyan"] if dark else "#0b7285"
         if tone == "error":
-            return (icons.NEON["red"] if dark else self.p["danger"], "alert", "Ошибка")
+            return (icons.NEON["red"], "alert", "Ошибка")
         if tone == "success":
-            return (icons.NEON["lime"] if dark else self.p["success"], "check", "Готово")
+            return (icons.NEON["lime"], "check", "Готово")
+        if tone in ("network", "warn"):
+            return (icons.NEON["orange"], "cloud" if tone == "network" else "alert",
+                    "Нет сети" if tone == "network" else "Внимание")
         if tone == "hint":
-            return (info, "info", "Подсказка")
-        return (info, "bell", "Сообщение")
+            return (icons.NEON["cyan"], "info", "Подсказка")
+        return (icons.NEON["cyan"], "bell", "Сообщение")
 
     @staticmethod
     def _human_motd(text):
@@ -880,30 +1222,39 @@ class LoginScreen:
                     return low[:i] + ch.upper() + low[i + 1:]
         return text
 
-    def _set_banner(self, text, tone="info", caption=None):
+    def _set_banner(self, text, tone="info", caption=None, retry=None):
         """Показать плашку: значок + подпись + текст. Пустой текст — скрыть."""
         text = " ".join(str(text or "").split())
         if not text:
             self._clear_banner()
             return
         accent, icon, default_caption = self._banner_style(tone)
-        bg = _blend_hex(accent, self.p["surface"], 0.11)
+        bg = ai_hud.mix(self.p["surface"], accent, 0.12)
         self.banner_card.configure(bg=bg, highlightbackground=accent,
                                    highlightcolor=accent)
         self.banner_icon.configure(bg=bg)
         self.banner_icon.delete("all")
         icons.draw(self.banner_icon, icon, 12, 10, size=15, color=accent)
         # информация — обычным цветом текста; проблема/успех — своим цветом
-        fg = accent if tone in ("error", "success") else self.p["text"]
+        fg = accent if tone in ("error", "success", "network", "warn") else self.p["text"]
         self.banner.configure(bg=bg, fg=fg,
                               text=f"{caption or default_caption}: {text}")
+        if retry is not None:
+            self.banner_retry._command = retry
+            self.banner_retry.configure(bg=bg, fg=accent)
+            if not self.banner_retry.winfo_ismapped():
+                self.banner_retry.pack(side=tk.RIGHT, padx=(0, 8))
+        elif self.banner_retry.winfo_ismapped():
+            self.banner_retry.pack_forget()
         if not self.banner_card.winfo_ismapped():
             self.banner_card.pack(fill=tk.BOTH, expand=True)
+        self._on_banner_resize(type("_E", (), {"width": self.banner_card.winfo_width()})())
 
     def _clear_banner(self):
         """Сбросить плашку: пустой MOTD, возврат к форме, успешный вход."""
         try:
             self.banner.configure(text="", bg=self.p["surface"], fg=self.p["text"])
+            self.banner_retry.pack_forget()
             self.banner_card.pack_forget()
         except tk.TclError:
             pass
@@ -934,11 +1285,12 @@ class LoginScreen:
                 self.submit.pack_forget()
             except tk.TclError:
                 pass
-            self.submit = self._remake_submit("Войти" if which == "login" else "Создать аккаунт",
-                                              "logout" if which == "login" else "user")
+            self.submit = self._remake_submit(
+                "ВОЙТИ" if which == "login" else "СОЗДАТЬ АККАУНТ")
             self.h2.configure(text=("Режим администратора" if self._admin_mode
                                     else ("Войдите, чтобы продолжить" if which == "login"
                                           else "Один ключ — один аккаунт")))
+            self.secondary_row.grid()
             self._scroll_top()
         elif which == "activate":
             self.tabs.place_forget()
@@ -947,17 +1299,20 @@ class LoginScreen:
                 self.submit.pack_forget()
             except tk.TclError:
                 pass
-            self.submit = self._remake_submit("Активировать ключ", "key")
+            self.submit = self._remake_submit("АКТИВИРОВАТЬ КЛЮЧ")
             self.h2.configure(text="Осталось продлить доступ")
+            self.secondary_row.grid()
             self._scroll_top()
         elif which == "steps":
             self.tabs.place_forget()
             self.btns.grid_remove()
+            self.secondary_row.grid_remove()
             self.h2.configure(text="Это займёт пару секунд")
             self._scroll_top()
         else:                                   # maintenance
             self.tabs.place_forget()
             self.btns.grid_remove()
+            self.secondary_row.grid_remove()
             self.h2.configure(text="Вход временно недоступен")
             self._scroll_top()
             self._fill_maint_actions()
@@ -968,10 +1323,10 @@ class LoginScreen:
         else:
             self.foot.grid()
         self._on_area_configure()
-        if anim.effects_enabled() and which != "steps":
+        if anim.is_enabled() and which != "steps":
             fx.panel_in(frame, dy=12, ms=210)
 
-    def _remake_submit(self, text, icon):
+    def _remake_submit(self, text):
         try:
             self.submit.destroy()
         except tk.TclError:
@@ -983,12 +1338,14 @@ class LoginScreen:
                 w.destroy()
             except tk.TclError:
                 pass
-        b = GradientButton(self.btns, self.p, text=text, icon=icon, height=44, command=self._submit)
+        b = _HudAction(self.btns, self.p, text=text, command=self._submit,
+                       variant="primary", height=40)
         b.pack(fill=tk.X)
         return b
 
     def _on_tab(self):
         if self.view in ("login", "register") and self.tab_var.get() != self.mode:
+            self._clear_form_error()
             self._show(self.tab_var.get())
             (self.in_user if self.mode == "login" else self.rg_key).entry.focus_set()
 
@@ -1010,6 +1367,119 @@ class LoginScreen:
         if self.view in ("login", "register", "activate") and not self._busy:
             self._submit()
 
+    def _on_escape(self, event=None):
+        """Esc — назад/закрыть. Никаких модальных подтверждений."""
+        # Сначала закрываем собственные Toplevel'ы, если они открыты.
+        for top in list(self._toasts_open):
+            try:
+                if top.winfo_exists():
+                    top.destroy()
+                    return "break"
+            except tk.TclError:
+                pass
+        if self.view in ("steps", "activate"):
+            self._back()
+            return "break"
+        if self._admin_mode and self._maintenance:
+            self._admin_mode = False
+            self._show("maintenance")
+            return "break"
+        self._cancel()
+        return "break"
+
+    def _tab_order(self):
+        """Явный Tab-порядок текущего вида (без скрытых элементов)."""
+        if self.view == "login":
+            order = [self.in_user.entry, self.in_pass.entry,
+                     getattr(self.remember_row, "canvas", None), self.submit,
+                     self.offline_link, self.admin_login_link]
+        elif self.view == "register":
+            order = [self.rg_key.entry, self.rg_user.entry, self.rg_pass.entry,
+                     getattr(self.consent_row, "canvas", None), self.terms_link,
+                     self.submit, self.offline_link, self.admin_login_link]
+        elif self.view == "activate":
+            order = [self.act_key.entry, self.submit]
+        elif self.view == "maintenance":
+            order = [self.maint_retry] + list(self.auth_buttons or [])
+        else:
+            order = []
+        return [w for w in order if w is not None and self._widget_alive(w)]
+
+    @staticmethod
+    def _widget_alive(widget):
+        try:
+            return bool(widget.winfo_exists()) and bool(widget.winfo_ismapped())
+        except tk.TclError:
+            return False
+
+    def _on_tab_key(self, event=None, back=False):
+        order = self._tab_order()
+        if not order:
+            return None
+        try:
+            current = self.root.focus_get()
+        except tk.TclError:
+            current = None
+        try:
+            index = order.index(current)
+        except ValueError:
+            index = len(order) - 1 if back else -1
+        step = -1 if back else 1
+        target = order[(index + step) % len(order)]
+        try:
+            target.focus_set()
+        except tk.TclError:
+            return None
+        return "break"
+
+    def _show_form_error(self, text, field=None):
+        """Ошибка строкой под полями: красная рамка + текст, без модалок."""
+        self._last_error = " ".join(str(text or "").split())
+        target = self.reg_error if self.view == "register" else self.form_error
+        holder = self.reg_error_holder if self.view == "register" else self.form_error_holder
+        try:
+            target.configure(text=self._last_error, fg=ai_hud.RED)
+            holder.configure(bg=self.p["surface"])
+        except tk.TclError:
+            pass
+        for item in (self.in_user, self.in_pass, self.rg_key, self.rg_user, self.rg_pass):
+            try:
+                item.clear_error()
+            except Exception:
+                pass
+        if field is not None:
+            try:
+                field.set_error()
+            except Exception:
+                pass
+        elif self.view == "login":
+            if not self.in_user.get().strip():
+                self.in_user.set_error()
+            elif not self.in_pass.get():
+                self.in_pass.set_error()
+        elif self.view == "register":
+            if not self.rg_key.get().strip():
+                self.rg_key.set_error()
+            elif not self.rg_user.get().strip():
+                self.rg_user.set_error()
+            elif len(self.rg_pass.get()) < 8:
+                self.rg_pass.set_error()
+
+    def _clear_form_error(self):
+        self._last_error = ""
+        for target in (getattr(self, "form_error", None),
+                       getattr(self, "reg_error", None)):
+            try:
+                target.configure(text="")
+            except (tk.TclError, AttributeError):
+                pass
+        for item in (self.in_user, self.in_pass, self.rg_key, self.rg_user,
+                     self.rg_pass, self.act_key):
+            try:
+                item.clear_error()
+            except Exception:
+                pass
+
     # ------------------------------------------------------- фон: статус сервера
     def _probe_status(self):
         if self._closed:
@@ -1024,10 +1494,26 @@ class LoginScreen:
             self._ui(lambda: self._apply_status(st))
         threading.Thread(target=work, daemon=True).start()
 
+    def _retry_probe(self):
+        """«Повторить» в мягкой плашке «нет сети»."""
+        self.banner_retry.configure(text="Проверяем…")
+        self._probe_status()
+
     def _status_failed(self):
+        self._network_lost = True
         if self._maintenance:
             self._set_maint_facts("Не удалось проверить статус. Повторим через несколько секунд.")
             self._schedule_maint_poll()
+            return
+        # Мягкое состояние «нет сети»: не блокируем форму, даём повтор и
+        # оффлайн-вход, если сессия уже сохранена.
+        if self.view in ("login", "register"):
+            self._set_banner(NETWORK_HINT, tone="network",
+                             retry=self._retry_probe)
+        try:
+            self.banner_retry.configure(text="Повторить")
+        except tk.TclError:
+            pass
 
     def _schedule_maint_poll(self):
         if self._maintenance and not self._closed:
@@ -1046,6 +1532,11 @@ class LoginScreen:
             self._enter_maintenance(st)
             return
         was_maint = self._maintenance
+        self._network_lost = False
+        try:
+            self.banner_retry.configure(text="Повторить")
+        except tk.TclError:
+            pass
         if was_maint:
             self._leave_maintenance()
         motd = self._human_motd(st.get("motd"))
@@ -1130,33 +1621,50 @@ class LoginScreen:
             return
         if self._busy:
             return
+        self._clear_form_error()
         if self.view == "activate":
             return self._activate()
-        if self.mode == "login":
-            u, pw = self.in_user.get().strip(), self.in_pass.get()
-            if not u or not pw:
-                return self._shake("Введите логин и пароль")
-            creds = {"username": u, "password": pw}
-            self._start("login", creds, self.remember.get())
-        else:
+        if self.view == "register":
             if not self.consent.get():
-                return self._shake("Поставьте галочку согласия с политикой конфиденциальности")
+                return self._show_form_error(
+                    "Поставьте галочку согласия с политикой конфиденциальности")
             key = self.rg_key.get().strip()
             u, pw = self.rg_user.get().strip(), self.rg_pass.get()
             if len(key) < 17:
-                return self._shake("Введите ключ полностью: PE-XXXX-XXXX-XXXX")
-            if len(u) < 3 or len(pw) < 8:
-                return self._shake("Логин — от 3 символов, пароль — от 8")
+                return self._show_form_error(
+                    "Введите ключ полностью: PE-XXXX-XXXX-XXXX", self.rg_key)
+            if len(u) < 3:
+                return self._show_form_error("Логин — от 3 символов", self.rg_user)
+            if len(pw) < 8:
+                return self._show_form_error("Пароль — от 8 символов", self.rg_pass)
             self._start("register", {"key": key, "username": u, "password": pw,
                                      "consent": True}, True)
+            return
+        u, pw = self.in_user.get().strip(), self.in_pass.get()
+        if not u:
+            return self._show_form_error("Введите логин", self.in_user)
+        if not pw:
+            return self._show_form_error("Введите пароль", self.in_pass)
+        creds = {"username": u, "password": pw}
+        self._start("login", creds, self.remember.get())
 
     # ------------------------------------------ вход администратора в техработы
     def _open_admin_login(self):
         """Открыть компактную форму входа администратора поверх блока техработ."""
-        if not self._maintenance or self._closed:
+        if self._closed:
+            return
+        if not self._maintenance:
+            # Обычный режим: отдельная форма не нужна — подсказываем, что
+            # администратор входит теми же логином и паролем. Вёрстка стоит.
+            self._set_banner("Вход для администратора — те же логин и пароль. "
+                             "Отдельная форма нужна только во время техработ.",
+                             tone="hint")
+            self._clear_form_error()
+            self.in_user.entry.focus_set()
             return
         self._admin_mode = True
         self._busy = False
+        self._clear_form_error()
         self._show("login")
         self.tabs.place_forget()
         self.foot.grid_remove()
@@ -1180,7 +1688,10 @@ class LoginScreen:
             return
         u, pw = self.in_user.get().strip(), self.in_pass.get()
         if not u or not pw:
+            self._show_form_error("Введите логин и пароль администратора",
+                                  self.in_user if not u else self.in_pass)
             return self._shake("Введите логин и пароль администратора")
+        self._clear_form_error()
         remember = self.remember.get()
         self._creds = ("login", {"username": u, "password": pw}, remember)
         self._busy = True
@@ -1238,27 +1749,30 @@ class LoginScreen:
             self.tabs.place_forget()
             self.foot.grid_remove()
         self._set_banner(text, tone="error")
+        self._show_form_error(text)
         self._admin_submit_enabled(True)
 
     def _shake(self, message=None):
-        """Карточка «трясётся», если что-то не так."""
+        """Карточка «трясётся», если что-то не так; текст — строкой под полем."""
         if message:
             self._set_banner(message, tone="error")
-        if not anim.effects_enabled():
+            self._show_form_error(message)
+        if not anim.is_enabled():
             return
 
         def upd(t):
-            off = int(math.sin(t * math.pi * 6) * 9 * (1 - t))
+            off = int(math.sin(t * math.pi * 6) * 7 * (1 - t))
             try:
-                self.body.pack_configure(padx=(46 + off, 46 - off))
+                self.body.pack_configure(padx=(CARD_PAD_X + off, CARD_PAD_X - off))
             except tk.TclError:
                 pass
-        anim.get(self.body).animate(380, upd, easing=anim.linear,
+        anim.get(self.body).animate(360, upd, easing=anim.linear,
                                     on_done=lambda: upd(1.0), key=(id(self.body), "shake"))
 
     def _start(self, mode, creds, remember):
         self._creds = (mode, creds, remember)
         self._clear_banner()
+        self._clear_form_error()
         self._begin_checks("Входим…" if mode == "login" else "Создаём аккаунт…")
         self._run(lambda prog: gate.authenticate(self.api, mode, creds, remember, prog))
 
@@ -1362,7 +1876,13 @@ class LoginScreen:
         self.steps_title.configure(text="Войти не удалось")
         self.h2.configure(text=e.step == "network" and "Проверьте подключение"
                           or "Ниже — причина и что делать")
+        self._last_error = " ".join(str(e.message or "").split())
         self.err.configure(text=e.message)
+
+        if e.step == "network" or e.code == "network":
+            self._network_lost = True
+            self._set_banner(e.message or NETWORK_HINT, tone="network",
+                             retry=self._retry)
         self._shake()
         for w in self.extra.winfo_children():
             w.destroy()
@@ -1396,8 +1916,14 @@ class LoginScreen:
             self._show("maintenance")
             return
         self._busy = False
+        last = self._last_error
         self._show(self.tab_var.get())
         self._clear_banner()
+        self._clear_form_error()
+        if last:
+            # Серверная причина остаётся строкой под полями, а не всплывает
+            # модальным окном: форму можно сразу исправить и отправить снова.
+            self._show_form_error(last)
 
     def _retry(self):
         if self._maintenance:
@@ -1410,7 +1936,14 @@ class LoginScreen:
 
     def _offline(self):
         """Принудительно без сети: быстрый таймаут → ветка офлайн в resume()."""
+        if not store.load():
+            self._set_banner("Сохранённой сессии нет — сначала войдите по сети.",
+                             tone="hint")
+            self._show_form_error("Нет сохранённой сессии для входа без сети")
+            return
         self.api.timeout = 1.5
+        self._clear_banner()
+        self._clear_form_error()
         self._begin_checks("Проверяем сохранённую сессию…")
         self._run(lambda prog: gate.resume(self.api, prog))
 

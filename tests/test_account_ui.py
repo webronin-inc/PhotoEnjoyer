@@ -20,6 +20,7 @@ from server.app import App as Server                      # noqa: E402
 from photogrid import anim, icons                         # noqa: E402
 from photogrid.account import gate, store                  # noqa: E402
 from photogrid.account.api import ApiClient, ApiError      # noqa: E402
+from photogrid.screens import ai_hud                       # noqa: E402
 
 
 class _Quiet(WSGIRequestHandler):
@@ -637,3 +638,94 @@ def test_login_fields_support_cyrillic_ctrl_shortcuts(world):
         char="ы", state=4, widget=ent)) == "break"
     pump(world.root, 0.1)
     assert hits == ["s"], "Ctrl+Ы должен работать как Ctrl+S"
+
+
+# --------------------------------------------------------------- раздел 12: вход
+def test_login_hud_style_three_states_and_tab_order(world):
+    """HUD-каркас входа и три состояния: форма, техработы, нет сети."""
+    from photogrid.screens.login import LoginScreen
+    store.clear()
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.4)
+    # HUD-палитра и две панели с уголками; щит-логотип на витрине
+    assert ls.p is ai_hud.HUD
+    assert isinstance(ls.hero_panel, ai_hud.HudPanel)
+    assert isinstance(ls.card_panel, ai_hud.HudPanel)
+    texts = [ls.hero.itemcget(i, "text") for i in ls.hero.find_all()
+             if ls.hero.type(i) == "text"]
+    assert any("ECO BURO SYSTEM" in t for t in texts)
+    # обычный вход: форма, кнопка «ВОЙТИ», оффлайн и админ-ссылка на месте
+    assert ls.view == "login" and ls.in_user.winfo_ismapped()
+    assert ls.submit.is_enabled() and "ВОЙТИ" in str(ls.submit.cget("text"))
+    assert ls.offline_link.winfo_ismapped() and ls.admin_login_link.winfo_ismapped()
+    # Tab-порядок: логин → пароль → чекбокс → основная кнопка → ссылки
+    order = ls._tab_order()
+    assert order[:4] == [ls.in_user.entry, ls.in_pass.entry,
+                         ls.remember_row.canvas, ls.submit]
+    assert order[4:] == [ls.offline_link, ls.admin_login_link]
+    hits = []
+    ls._submit = lambda: hits.append("enter")
+    ls._on_enter()
+    assert hits == ["enter"]
+    # техработы: отдельный янтарный блок, обычные кнопки недоступны
+    ls._apply_status({"maintenance": True, "maintenance_text": "Обновляем.",
+                      "support_contact": "help@eco-buro.ru"})
+    pump(world.root, 0.2)
+    assert ls.view == "maintenance" and ls.f_maint.winfo_ismapped()
+    assert str(ls.f_maint.cget("highlightbackground")).lower() not in (
+        "", "none")
+    assert ls.maint_retry.winfo_ismapped()
+    assert len(ls.auth_buttons) == 2
+    ls._apply_status({"maintenance": False, "motd": ""})
+    pump(world.root, 0.2)
+    # нет сети: мягкая плашка с «Повторить», форма остаётся доступной
+    calls = []
+    ls._probe_status = lambda: calls.append(1)
+    ls._status_failed()
+    pump(world.root, 0.2)
+    assert "Нет связи" in ls.banner.cget("text")
+    assert str(ls.banner_card.cget("highlightbackground")) == icons.NEON["orange"]
+    assert ls.banner_retry.winfo_ismapped()
+    assert ls.form_error.cget("text") != "" or ls.in_user.winfo_ismapped()
+    ls.banner_retry._invoke()
+    assert calls == [1]
+    # Esc на форме закрывает окно входа, а не показывает модальное окно
+    ls._on_escape()
+    assert ls._done.get()
+    assert not [w for w in world.root.winfo_children()
+                if w.winfo_class() == "Toplevel"]
+
+
+def test_login_inline_errors_under_field_without_modal(world):
+    """Ошибки формы — строкой под полем и красной рамкой, без Toplevel."""
+    from photogrid.screens.login import LoginScreen
+    store.clear()
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.3)
+    ls.in_user.var.set("")
+    ls.in_pass.var.set("")
+    ls._submit()
+    pump(world.root, 0.2)
+    assert "Введите логин" in ls.form_error.cget("text")
+    assert str(ls.in_user.box.cget("highlightbackground")).lower() == ai_hud.RED.lower()
+    assert not [w for w in world.root.winfo_children()
+                if w.winfo_class() == "Toplevel"]
+    # ошибка сервера возвращается под поля после «Назад»
+    ls._on_gate_error(gate.GateError("bad_credentials", "Неверный пароль",
+                                     "account", "retry"))
+    pump(world.root, 0.2)
+    ls._back()
+    pump(world.root, 0.2)
+    assert "Неверный пароль" in ls.form_error.cget("text")
+
+
+def test_login_offline_link_without_saved_session_explains_itself(world):
+    """«Продолжить без сети» без сохранённой сессии — подсказка, не падение."""
+    from photogrid.screens.login import LoginScreen
+    store.clear()
+    ls = _login_screen(world, resume=False)
+    pump(world.root, 0.3)
+    ls.offline_link._invoke()
+    pump(world.root, 0.2)
+    assert "сохранённой сессии" in ls.form_error.cget("text").lower()
+    assert ls.view == "login" and not ls._busy
