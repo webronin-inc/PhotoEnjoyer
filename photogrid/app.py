@@ -2748,6 +2748,12 @@ def _startup_integrity(root):
 
 
 def run():
+    # Дельта-обновление: helper-процесс применяет скачанный патч. Это должно
+    # произойти ДО создания Tk: окно не нужно, а старый exe ещё может быть
+    # занят — helper ждёт наш pid и заменяет файлы после выхода приложения.
+    if "--apply-patch" in sys.argv:
+        from . import patch_update
+        raise SystemExit(patch_update.cli(sys.argv[1:]))
     if "--agent-selftest" in sys.argv:
         _agent_selftest()
         return

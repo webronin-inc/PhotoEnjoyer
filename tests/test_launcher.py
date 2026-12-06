@@ -332,27 +332,49 @@ def test_hub_skip_rules(monkeypatch):
 def test_hub_has_service_buttons_and_admin_is_hidden_for_user(world):
     h = HubScreen(world.root, _FakeSession(admin=False))
     pump(world.root, 0.4)
-    # обновления нет — иконки «Обновление» нет вовсе
-    assert set(h.action_buttons) == {"account", "theme", "settings", "about"}
+    # обновления нет — иконки «Обновление» нет вовсе; отдельных иконок
+    # «аккаунт/настройки/о программе» больше нет — они внутри «Сервиса»
+    assert set(h.action_buttons) == {"service", "theme"}
     assert "admin" not in h.action_buttons
     for btn in h.action_buttons.values():
         assert btn.winfo_exists() and btn.winfo_width() > 0
+    # ряд иконок оформлен как HUD-меню: рамка, скобки, моно-лейбл «СЕРВИС»
+    assert h.cv.find_withtag("hub_menu_strip")
+    assert h.cv.find_withtag("hub_menu_corner")
+    labels = [h.cv.itemcget(i, "text") for i in h.cv.find_withtag("hub_menu_label")]
+    assert labels and any("СЕРВИС" in str(t) for t in labels)
     h._close()
 
 
-def test_hub_account_button_opens_action_for_session_only(world):
-    """(в) «Личный кабинет» — в хабе у сессии; гостю кнопки нет."""
+def test_hub_service_icon_opens_service_page_and_returns_hub(world):
+    """«Сервис» — страница-меню: хаб уходит, «Назад» возвращает его."""
     h = HubScreen(world.root, _FakeSession(admin=False))
-    pump(world.root, 0.3)
-    assert "account" in h.action_buttons
-    world.root.after(150, lambda: h.action_buttons["account"].invoke())
-    assert h.run() == ("action", "account")
-    assert h.action == "account"
-    h._finish()
+    pump(world.root, 0.4)
+    h.action_buttons["service"].invoke()
+    assert pump_until(world.root, lambda: "service" in h.module_windows, 5)
+    top = h.module_windows["service"]
+    assert isinstance(top, tk.Toplevel) and top is not world.root
+    assert world.root.state() == "withdrawn"
+    page = h._panel
+    assert type(page).__name__ == "HudPage"
+    assert set(page.tiles) == {"account", "settings", "about"}
+    assert page.back_button is not None
+    # хаб не получает результат действия: страница живёт как окно модуля
+    assert h.result is None and h.action is None
+    page.back_button.invoke()
+    assert pump_until(world.root, lambda: "service" not in h.module_windows, 5)
+    assert world.root.state() == "normal"
+    h._close()
 
+
+def test_hub_guest_also_has_service_page(world):
+    """Гостю «Сервис» доступен: настройки и «О программе» не требуют входа."""
     guest = HubScreen(world.root, None)
     pump(world.root, 0.3)
+    assert "service" in guest.action_buttons
     assert "account" not in guest.action_buttons
+    assert "settings" not in guest.action_buttons
+    assert "about" not in guest.action_buttons
     guest._close()
 
 
@@ -399,26 +421,27 @@ def test_editor_back_returns_to_hub_without_relaunch(world, monkeypatch):
     assert h.run() is None
 
 
-def test_hub_account_action_opens_account_window(world):
-    """Нажатие «Личный кабинет» в хабе открывает тот же экран, что и раньше."""
-    from photogrid.app import _HubServiceHost
+def test_hub_account_page_opens_in_module_window_and_returns_hub(world):
+    """«Аккаунт» открывается тем же механизмом, что КП/Договор."""
+    from photogrid.screens.account import AccountPage
 
     s = _session(world, "olga")
     h = HubScreen(world.root, s)
     pump(world.root, 0.4)
-    h.action_buttons["account"].invoke()
-    assert h.result == ("action", "account")
-    h._finish()
-
-    host = _HubServiceHost(world.root, s)
-    top = host.show_account()
+    top = h._open_service_page("account")
+    assert pump_until(world.root, lambda: "account" in h.module_windows, 5)
     assert isinstance(top, tk.Toplevel)
-    pump(world.root, 0.8)
+    assert world.root.state() == "withdrawn"
+    page = h._panel
+    assert isinstance(page, AccountPage)
     texts = [w.cget("text") for w in _walk(top) if w.winfo_class() == "Label"]
-    assert any("Личный кабинет" in str(t) for t in texts)
-    assert top.winfo_width() >= 760 and top.winfo_height() >= 560
-    top.destroy()
-    host.close()
+    assert any("АККАУНТ" in str(t) for t in texts)
+    assert any("olga" in str(t) for t in texts)
+    assert page.back_button is not None
+    page.back_button.invoke()
+    assert pump_until(world.root, lambda: "account" not in h.module_windows, 5)
+    assert world.root.state() == "normal"
+    h._close()
 
 
 def test_hub_admin_button_only_for_admin_session(world):
@@ -431,14 +454,25 @@ def test_hub_admin_button_only_for_admin_session(world):
     h._finish()
 
 
-def test_hub_service_action_returns_action_outside(world):
-    """Нажатие «Настройки» не открывает окно само — результат уходит в app.py."""
+def test_hub_service_pages_open_inside_hub_not_as_external_action(world):
+    """Страницы сервиса хаб открывает сам — результат run() не меняется."""
     h = HubScreen(world.root, None)
     pump(world.root, 0.3)
-    world.root.after(250, lambda: h.action_buttons["settings"].invoke())
-    result = h.run()
-    assert result == ("action", "settings")
-    assert h.action == "settings"
+    # у гостя страница настроек тоже доступна
+    h._service_action("settings")
+    assert h.result is None and h.action is None
+    assert pump_until(world.root, lambda: "settings" in h.module_windows, 5)
+    assert world.root.state() == "withdrawn"
+    h._close()
+
+
+def test_hub_admin_and_update_still_return_action_outside(world):
+    """Админка и обновление по-прежнему уходят в app.py как действие."""
+    h = HubScreen(world.root, _FakeSession(admin=True))
+    pump(world.root, 0.3)
+    h.action_buttons["admin"].invoke()
+    assert h.result == ("action", "admin")
+    assert h.action == "admin"
     h._finish()
 
 
@@ -459,15 +493,15 @@ def test_hub_theme_button_toggles_editor_theme(world):
 
 def test_hub_resume_keeps_same_menu_window(world):
     """После действия меню не пересоздаётся: run() → resume() → снова run()."""
-    h = HubScreen(world.root, None)
+    h = HubScreen(world.root, _FakeSession(admin=True))
     pump(world.root, 0.4)
     widget_id = id(h.frame)
     window_id = id(h)
     world.root.update_idletasks()
     pos = (world.root.winfo_x(), world.root.winfo_y())
 
-    world.root.after(200, lambda: h.action_buttons["settings"].invoke())
-    assert h.run() == ("action", "settings")
+    world.root.after(200, lambda: h.action_buttons["admin"].invoke())
+    assert h.run() == ("action", "admin")
     assert not h._finished and h.frame.winfo_exists()
     assert h.resume() is True
     assert id(h) == window_id and id(h.frame) == widget_id
@@ -475,8 +509,11 @@ def test_hub_resume_keeps_same_menu_window(world):
     assert not h._busy and h.result is None and h.action is None
 
     # второе действие — в том же окне, без новой HubScreen
-    world.root.after(200, lambda: h.action_buttons["about"].invoke())
-    assert h.run() == ("action", "about")
+    h._apply_update_info({"available": True, "remote": "9.9.9",
+                          "current": "1.4.0.0"})
+    pump(world.root, 0.2)
+    world.root.after(200, lambda: h.action_buttons["update"].invoke())
+    assert h.run() == ("action", "update")
     assert id(h) == window_id and id(h.frame) == widget_id
     assert h.resume() is True
     assert id(h.frame) == widget_id

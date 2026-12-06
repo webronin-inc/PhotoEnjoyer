@@ -4,12 +4,12 @@ import sys
 import time
 import tkinter as tk
 
-from .. import anim, icons, legal
+from .. import anim, branding, icons, legal
 from ..account import gate, store
 from ..account.api import ApiError, NetworkError
 from ..ui_widgets import (GradientButton, SegmentedControl, _blend_hex,
                           enable_mousewheel, rounded_rect)
-from . import dialogs
+from . import dialogs, hud_pages
 
 
 def _date(ts):
@@ -351,3 +351,249 @@ def build_account_view(parent, app):
     root.refresh = refresh
     root.after(50, refresh)
     return root
+
+
+# =====================================================================
+#  Страница-модуль «Аккаунт» (пункт 10.4.4)
+# =====================================================================
+class AccountPage(hud_pages.HudPage):
+    """Профиль, лицензия, устройство и баланс токенов в общем HUD-каркасе.
+
+    Это не замена ``build_account_view``: старый кабинет остался в редакторе
+    и открывается из его раздела «Аккаунт». Страница хаба компактнее, всегда
+    тёмная и живёт в окне модуля — хаб уходит и возвращается по «← Назад».
+    """
+
+    def __init__(self, parent, host, *, on_back=None, on_logout=None):
+        super().__init__(parent, host, title="Аккаунт",
+                         subtitle="Профиль, лицензия и баланс токенов",
+                         icon="user", hue="pink", on_back=on_back)
+        self.session = getattr(host, "session", None)
+        self.on_logout = on_logout
+        self.values = {}
+        self._build_body()
+        self.add_action("ПОПОЛНИТЬ", self.topup, side="left")
+        self.add_action("ПРОДЛИТЬ", self.extend_license, side="left")
+        self.add_action("ВЫЙТИ", self.logout, variant="danger", side="right")
+        self.add_action("ОБНОВИТЬ", self.refresh, side="right")
+        self.set_hint("Баланс обновляется при открытии страницы")
+
+    # ------------------------------------------------------------ отрисовка
+    def _build_body(self):
+        area = self.make_scroll()
+        body = area.content
+        if self.session is None:
+            card = hud_pages.HudCard(body, "ВХОД НЕ ВЫПОЛНЕН", color=AMBER)
+            card.pack(fill=tk.X, padx=2, pady=(0, 10))
+            tk.Label(card.body,
+                     text="Аккаунт появится после входа: профиль, лицензия "
+                          "и баланс токенов привязаны к пользователю.",
+                     bg=hud_pages.BG, fg=hud_pages.MUTED,
+                     font=hud_pages.text(10), anchor="w", justify="left",
+                     wraplength=640).pack(anchor="w", pady=(4, 0))
+            return
+
+        grid = tk.Frame(body, bg=hud_pages.BG)
+        grid.pack(fill=tk.X, pady=(0, 4))
+        grid.columnconfigure((0, 1), weight=1, uniform="acc")
+        profile = hud_pages.HudCard(grid, "ПРОФИЛЬ", color=hud_pages.LIME)
+        profile.grid(row=0, column=0, sticky="nsew", padx=(2, 4), pady=(0, 8))
+        license_card = hud_pages.HudCard(grid, "ЛИЦЕНЗИЯ",
+                                         color=hud_pages.CYAN)
+        license_card.grid(row=0, column=1, sticky="nsew", padx=(4, 2),
+                          pady=(0, 8))
+
+        self.values["login"] = hud_pages.info_row(
+            profile.body, "логин", self.session.username,
+            value_color=hud_pages.TEXT)
+        self.values["role"] = hud_pages.info_row(
+            profile.body, "роль", self._role_text(),
+            value_color=hud_pages.MAGENTA)
+        self.values["device"] = hud_pages.info_row(
+            profile.body, "устройство", self._device_name(),
+            value_color=hud_pages.CYAN, wrap=300)
+        self.values["status"] = hud_pages.info_row(
+            profile.body, "сеть",
+            "без сети" if self.session.offline else "в сети",
+            value_color=(hud_pages.AMBER if self.session.offline
+                         else hud_pages.LIME))
+
+        self.values["license"] = hud_pages.info_row(
+            license_card.body, "срок", self._license_text(),
+            value_color=hud_pages.TEXT, wrap=300)
+        self.values["plan"] = hud_pages.info_row(
+            license_card.body, "тариф",
+            str((getattr(self.session, "license", {}) or {}).get("plan")
+                or "—"))
+        self.values["devices"] = hud_pages.info_row(
+            license_card.body, "устройств по лицензии",
+            str((getattr(self.session, "license", {}) or {}).get(
+                "max_devices", 1)))
+
+        balance = hud_pages.HudCard(body, "БАЛАНС ТОКЕНОВ",
+                                    color=hud_pages.MAGENTA)
+        balance.pack(fill=tk.X, padx=2, pady=(0, 10))
+        numbers = tk.Frame(balance.body, bg=hud_pages.BG)
+        numbers.pack(fill=tk.X)
+        self.balance_value = tk.Label(
+            numbers, text="—", bg=hud_pages.BG, fg=hud_pages.TEXT,
+            font=hud_pages.head(26), anchor="w")
+        self.balance_value.pack(side=tk.LEFT)
+        self.balance_note = tk.Label(
+            numbers, text="Баланс загрузится при подключении к серверу",
+            bg=hud_pages.BG, fg=hud_pages.MUTED, font=hud_pages.mono(8),
+            anchor="w", justify="left", wraplength=420)
+        self.balance_note.pack(side=tk.LEFT, padx=(14, 0))
+        tk.Label(balance.body,
+                 text="Токены тратятся на AI-ассистента. Пополнение — "
+                      "заявкой в AI-ассистенте или у администратора.",
+                 bg=hud_pages.BG, fg=hud_pages.DIM, font=hud_pages.mono(7),
+                 anchor="w", justify="left", wraplength=640
+                 ).pack(anchor="w", pady=(8, 0))
+
+    # ------------------------------------------------------------ данные
+    def _role_text(self):
+        if self.session is None:
+            return "—"
+        if getattr(self.session, "is_admin", False):
+            return "администратор"
+        role = str(getattr(self.session, "role", "user") or "user")
+        return {"user": "пользователь", "expert": "эксперт"}.get(role, role)
+
+    def _device_name(self):
+        try:
+            from ..account import device
+            return device.device_name()
+        except Exception:
+            return "это устройство"
+
+    def _license_text(self):
+        session = self.session
+        if session is None:
+            return "—"
+        state = getattr(session, "license_state", None)
+        if state is None:
+            state = "active" if getattr(session, "license_active", False) else "none"
+        data = getattr(session, "license", {}) or {}
+        expires = data.get("expires")
+        try:
+            days = session.days_left()
+        except Exception:
+            days = None
+        if state == "active" and expires is None:
+            return "бессрочная"
+        if state == "active":
+            tail = f" · осталось {days} дн." if days is not None else ""
+            return f"до {_date(expires)}{tail}"
+        if state == "expired":
+            return f"истекла {_date(expires)}" if expires else "истекла"
+        if state == "revoked":
+            return "отозвана"
+        return "не активна"
+
+    def _update_profile(self):
+        if self.session is None:
+            return
+        try:
+            self.values["login"].configure(text=self.session.username or "—")
+            self.values["role"].configure(text=self._role_text())
+            self.values["status"].configure(
+                text="без сети" if self.session.offline else "в сети")
+            self.values["license"].configure(text=self._license_text())
+        except (KeyError, tk.TclError):
+            pass
+
+    def _update_balance(self, state):
+        if self.session is None:
+            return
+        try:
+            if not isinstance(state, dict):
+                self.balance_value.configure(text="—")
+                self.balance_note.configure(
+                    text="Не удалось получить баланс — проверьте сеть")
+                return
+            from ..account.ai import format_number, format_rub
+            balance = int(state.get("balance") or 0)
+            rub_per_million = float(state.get("rub_per_million") or 0)
+            self.balance_value.configure(text=f"{format_number(balance)} t")
+            rub = balance * rub_per_million / 1_000_000
+            note = "≈ " + format_rub(rub) + " ₽"
+            minimum = state.get("min_charge")
+            if minimum:
+                note += f" · минимум для запроса {format_number(minimum)} t"
+            self.balance_note.configure(text=note)
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    # ------------------------------------------------------------ действия
+    def on_start(self):
+        """Страницу показали — подтягиваем свежий профиль и баланс."""
+        self.refresh()
+
+    def refresh(self):
+        if self.session is None:
+            return
+        session = self.session
+
+        def work():
+            me, state = None, None
+            try:
+                me = session.api.me()
+            except Exception:
+                me = None
+            try:
+                from ..account.ai import AiClient
+                state = AiClient(session=session).state()
+            except Exception:
+                state = None
+            return me, state
+
+        def done(result):
+            me, state = result
+            try:
+                if me:
+                    session.apply(me)
+                self._update_profile()
+                self._update_balance(state)
+            except tk.TclError:
+                pass
+
+        def failed(_exc):
+            try:
+                self._update_profile()
+                self._update_balance(None)
+            except tk.TclError:
+                pass
+
+        self.host.run_task(work, done, failed)
+
+    def topup(self):
+        self.toast("Пополнение — в AI-ассистенте: кнопка «Пополнить» "
+                   "рядом с балансом", kind="info", duration=5200)
+
+    def extend_license(self):
+        contact = getattr(branding, "APP_EMAIL", "") or "администратору"
+        self.toast(f"Продление лицензии: напишите {contact}", kind="info",
+                   duration=5200)
+
+    def logout(self):
+        if self.session is None:
+            return
+        if not hud_pages.messagebox.askyesno(
+                "Выйти из аккаунта?",
+                "Программа закроется и попросит войти снова.",
+                parent=self.top):
+            return
+        if callable(self.on_logout):
+            self.on_logout()
+        else:
+            self.toast("Выход недоступен в этом окне", kind="error")
+
+
+def build_account_page(parent, host, *, on_back=None, on_logout=None):
+    """Фабрика страницы для ``HubScreen._open_module_window``."""
+    return AccountPage(parent, host, on_back=on_back, on_logout=on_logout)
+
+
+__all__ = ["build_account_view", "build_account_page", "AccountPage",
+           "restart_app"]

@@ -4,6 +4,10 @@ build/
 dist/
 installer/*.exe
 installer/*.log
+# артефакты релиза: патч и индекс файлов публикуются ассетами, не коммитятся
+installer/patch-*.zip
+installer/patch.json
+installer/files.json
 # нативный рантайм DeepSeek Harness (~157 МБ) готовится build.py, не коммитим
 runtime/
 .vscode/

@@ -11,7 +11,8 @@ from .. import fx, icons
 from ..account import library as lib
 from ..account.api import ApiError, NetworkError
 from ..ui_widgets import SegmentedControl, _blend_hex, enable_mousewheel, rounded_rect
-from . import dialogs
+from . import ai_hud, dialogs
+from .hud_pages import HudTabs, mono as hud_mono
 
 EVENT_TYPES = ["", "app_start", "app_exit", "login", "register", "key_activated", "error",
                "export_save", "export_copy", "template_apply", "library_install",
@@ -128,25 +129,44 @@ def build_admin_view(parent, app):
             app.toasts.show(msg, kind="error")
         app.run_task(work, ok, fail)
 
-    # ------------------------------------------------------------ шапка
-    head = tk.Frame(root, bg=p["bg"])
-    head.pack(fill=tk.X, padx=8, pady=(6, 10))
-    ic = tk.Canvas(head, width=52, height=52, bg=p["bg"], highlightthickness=0)
+    # ------------------------------------------------------------ шапка (HUD)
+    # Меню админки — киберпанк-HUD независимо от темы хаба: тёмная полоса,
+    # моно-лейблы, тонкие рамки, угловые скобки, магентовая активная вкладка.
+    hud = ai_hud.HUD
+    head_panel = ai_hud.HudPanel(root, bg=hud["bg"], border=hud["border"],
+                                 brackets=True)
+    head_panel.pack(fill=tk.X, padx=8, pady=(6, 0))
+    head = tk.Frame(head_panel.content, bg=hud["bg"])
+    head.pack(fill=tk.X, padx=12, pady=(9, 8))
+    ic = tk.Canvas(head, width=48, height=48, bg=hud["bg"],
+                   highlightthickness=0, bd=0, takefocus=0)
     ic.pack(side=tk.LEFT)
-    icons.draw_neon(ic, "shield", 26, 26, size=28, color=icons.NEON["red"])
-    box = tk.Frame(head, bg=p["bg"])
-    box.pack(side=tk.LEFT, padx=(10, 0))
-    tk.Label(box, text="Админка", bg=p["bg"], fg=p["text"], font=("Segoe UI", 18, "bold")).pack(anchor="w")
-    tk.Label(box, text="Пользователи, ключи, журналы и настройки сервера", bg=p["bg"],
-             fg=p["text_dim"], font=("Segoe UI", 10)).pack(anchor="w")
+    icons.draw_neon(ic, "shield", 24, 24, size=26, color=ai_hud.RED, glow=0.85)
+    box = tk.Frame(head, bg=hud["bg"])
+    box.pack(side=tk.LEFT, padx=(8, 0))
+    tk.Label(box, text="ECO BURO SYSTEM // АДМИНКА", bg=hud["bg"],
+             fg=hud["muted"], font=hud_mono(8, True), anchor="w"
+             ).pack(anchor="w")
+    tk.Label(box, text="АДМИНКА", bg=hud["bg"], fg=hud["text"],
+             font=hud_mono(14, True), anchor="w").pack(anchor="w")
+    tk.Label(head, text="СИСТЕМНЫЙ РАЗДЕЛ · ОПЕРАЦИИ И ЖУРНАЛ",
+             bg=hud["bg"], fg=hud["dim"], font=hud_mono(8), anchor="e"
+             ).pack(side=tk.RIGHT, padx=(0, 4))
+    ai_hud.Chip(head, 1.0, "ADMIN", fg=ai_hud.RED, bg=hud["panel2"],
+                border=ai_hud.mix(ai_hud.RED, hud["panel2"], 0.35),
+                padx=8, pady=2).pack(side=tk.RIGHT, padx=(0, 10))
 
+    tabs_panel = ai_hud.HudPanel(root, bg=hud["bg"], border=hud["border"],
+                                 brackets=True)
+    tabs_panel.pack(fill=tk.X, padx=8, pady=(4, 8))
     tab_var = tk.StringVar(value="overview")
-    tabs = SegmentedControl(root, {**p, "surface": p["bg"]},
-                            [("overview", "Обзор"), ("users", "Пользователи"), ("ai", "AI"),
-                             ("keys", "Ключи"), ("logs", "Логи"), ("library", "Библиотека"),
-                             ("word", "Word"), ("news", "Новости"), ("server", "Сервер")],
-                            variable=tab_var, padx=12, pady=6)
-    tabs.pack(anchor="w", padx=8, pady=(0, 10))
+    tabs = HudTabs(tabs_panel.content,
+                   [("overview", "Обзор"), ("users", "Пользователи"),
+                    ("ai", "AI"), ("keys", "Ключи"), ("logs", "Логи"),
+                    ("library", "Библиотека"), ("word", "Word"),
+                    ("news", "Новости"), ("server", "Сервер")],
+                   variable=tab_var)
+    tabs.pack(anchor="w", padx=8, pady=6)
     holder = tk.Frame(root, bg=p["bg"])
     holder.pack(fill=tk.BOTH, expand=True, padx=8)
     pages = {}

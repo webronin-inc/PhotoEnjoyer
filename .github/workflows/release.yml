@@ -66,8 +66,12 @@ jobs:
         with:
           # имя установщика задаётся макросами Inno (AppExeName), поэтому не
           # хардкодим бренд: подходит любой *-Setup-<версия>.exe из installer/
+          # patch-*.zip — дельта-обновление относительно прошлого релиза;
+          # files.json нужен следующей сборке, чтобы построить патч.
           files: |
             installer/*-Setup-*.exe
+            installer/patch-*.zip
+            installer/files.json
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -107,6 +111,30 @@ jobs:
           data['download_url'] = url
           data['release_date'] = __import__('datetime').date.today().isoformat()
           data['notes'] = notes
+
+          # Необязательный блок дельта-обновления. Ссылка и хэш патча
+          # попадают в подписанный манифест, поэтому клиент проверяет
+          # архив тем же ключом Ed25519, что и установщик.
+          patch_file = Path('installer/patch.json')
+          data.pop('patch', None)
+          if patch_file.exists():
+              try:
+                  pinfo = json.loads(patch_file.read_text(encoding='utf-8'))
+              except Exception:
+                  pinfo = {}
+              from_version = str(pinfo.get('from_version') or '')
+              zname = str(pinfo.get('zip') or f'patch-{from_version}-to-{ver}.zip')
+              zpath = Path('installer') / Path(zname).name
+              if from_version and zpath.exists():
+                  data['patch'] = {
+                      'from_version': from_version,
+                      'url': (f'https://github.com/{repo}/releases/download/'
+                              f'{tag}/{zpath.name}'),
+                      'sha256': hashlib.sha256(zpath.read_bytes()).hexdigest(),
+                      'size': zpath.stat().st_size,
+                  }
+                  print('patch:', data['patch'])
+
           Path('manifest.json').write_text(
               json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
           print('manifest:', data['version'], url)

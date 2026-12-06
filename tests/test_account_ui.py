@@ -44,6 +44,20 @@ def pump_until(root, cond, timeout=6.0):
     return cond()
 
 
+def _stop_httpd(httpd):
+    """Попросить тестовый WSGI-сервер остановиться, не дожидаясь его.
+
+    ``BaseServer.shutdown()`` блокируется до выхода ``serve_forever()`` и на
+    загруженной машине иногда ждёт бесконечно. Поток сервера — демон: ему
+    достаточно выставить флаг остановки, цикл сам выйдет через poll (~0.5 с),
+    а сокет закроется при сборке объекта. Тест не должен ждать сеть.
+    """
+    try:
+        httpd._BaseServer__shutdown_request = True
+    except Exception:
+        pass
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     if tk.TkVersion >= 9.0:
@@ -59,23 +73,34 @@ def world(tmp_path, monkeypatch):
     pem.write_bytes(security.public_pem(server.priv))
     monkeypatch.setenv("PE_SERVER_URL", f"http://127.0.0.1:{httpd.server_port}")
     monkeypatch.setenv("PE_LICENSE_PUB", str(pem))
-    dnd = True
-    try:
-        from tkinterdnd2 import TkinterDnD
-        root = TkinterDnD.Tk()
-    except Exception as exc:
-        # tkinterdnd2 грузит Tcl-пакет tkdnd один раз на процесс и иногда не
-        # может загрузить его повторно после destroy() предыдущего корня.
-        # Для тестов учёта drag & drop не нужен — берём обычный Tk.
-        dnd = False
+    dnd = False
+    # Специально обычный tk.Tk, а не TkinterDnD.Tk: tkdnd грузит Tcl-пакет
+    # один раз на процесс, и на повторных корнях создание интерпретатора
+    # иногда зависает (а на Tk 9 пакет вообще не поддерживается). Тесты DnD
+    # живут в test_ai_client и создают свой корень; здесь drag & drop не нужен.
+    # Tcl изредка не успевает прочитать init.tcl с первого раза (антивирус,
+    # кириллица в пути) — повторяем создание, чтобы тест не пропускался зря.
+    root, last_error = None, None
+    for _attempt in range(3):
         try:
             root = tk.Tk()
-        except Exception:
-            httpd.shutdown()
-            pytest.skip(f"нет дисплея: {exc!r}")
+            break
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.25)
+    if root is None:
+        _stop_httpd(httpd)
+        pytest.skip(f"нет дисплея: {last_error!r}")
     errors = []
     root.report_callback_exception = lambda *a: errors.append(a)
     root.geometry("1316x872+0+0")
+    # PhotoImage привязан к конкретному Tk-интерпретатору. Если tkinterdnd2
+    # не смог перезагрузить tkdnd и мы откатились на обычный tk.Tk(), прежний
+    # (сломанный) корень мог остаться tkinter._default_root. Тогда icons._epoch()
+    # возьмёт чужую «эпоху», кэш отдаст мёртвую картинку и следующее окно
+    # упадёт с «image pyimageN doesn't exist». Возвращаем актуальный корень.
+    if getattr(tk, "_default_root", None) is not root:
+        tk._default_root = root
 
     class W:
         pass
@@ -88,10 +113,15 @@ def world(tmp_path, monkeypatch):
     yield w
     anim.set_level("full")
     try:
-        root.destroy()
+        try:
+            root.destroy()
+        finally:
+            # корень уничтожен — не оставляем его default root для следующего
+            # теста (иначе кэш иконок снова перепутает интерпретаторы)
+            if getattr(tk, "_default_root", None) is root:
+                tk._default_root = None
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        _stop_httpd(httpd)
 
 
 def _login_screen(w, **kw):

@@ -17,6 +17,10 @@ import threading
 DEFAULT_MANIFEST_URL = branding.APP_MANIFEST_URL
 
 
+class DownloadCancelled(Exception):
+    """Пользователь отменил скачивание (кнопка «Отмена» в диалоге)."""
+
+
 # ---------- окружение ----------
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
@@ -77,8 +81,33 @@ def fetch_manifest(url: str, timeout: int = 10,
 
 
 def analyze(manifest: dict) -> dict:
-    """Возвращает инфо об обновлении: available, version, notes, ..."""
+    """Возвращает инфо об обновлении: available, version, notes, ...
+
+    Поле ``patch`` — необязательный блок манифеста для дельта-обновления::
+
+        "patch": {"from_version": "1.4.0.0", "url": "...",
+                  "sha256": "...", "size": 1234567}
+
+    ``patch_available`` истинно только когда одновременно: есть новая
+    версия, блок ``patch`` полон и ``from_version`` совпадает с текущей
+    версией. Иначе клиент обязан идти полным путём через установщик:
+    наложить патч на чужую версию нельзя.
+    """
     remote = (manifest.get("version") or "").strip()
+    patch = manifest.get("patch")
+    if not isinstance(patch, dict):
+        patch = {}
+    else:
+        patch = dict(patch)
+    patch_from = str(patch.get("from_version") or "").strip()
+    patch_ok = bool(
+        remote
+        and is_newer(remote, __version__)
+        and patch_from
+        and compare(patch_from, __version__) == 0
+        and str(patch.get("url") or "").strip()
+        and str(patch.get("sha256") or "").strip()
+    )
     info = {
         "current": __version__,
         "remote": remote,
@@ -89,8 +118,45 @@ def analyze(manifest: dict) -> dict:
         "sha256": manifest.get("sha256", ""),
         "plugins": manifest.get("plugins", []) or [],
         "homepage": manifest.get("homepage", ""),
+        "patch": patch,
+        "patch_available": patch_ok,
     }
     return info
+
+
+def update_method(info: dict) -> str:
+    """Какой путь выбрать: ``"patch"`` (дельта) или ``"installer"`` (полный).
+
+    Единственное условие быстрого пути — ``patch_available`` из
+    :func:`analyze`. Любая нестыковка версий/хэша автоматически возвращает
+    полный установщик, поэтому старые релизы и битые манифесты продолжают
+    обновляться как раньше.
+    """
+    return "patch" if (info or {}).get("patch_available") else "installer"
+
+
+def format_size(size) -> str:
+    """Размер в человекочитаемом виде для диалога («12,3 МБ»)."""
+    try:
+        value = int(size)
+    except (TypeError, ValueError):
+        return "—"
+    if value >= 1 << 20:
+        return f"{value / (1 << 20):.1f} МБ"
+    if value >= 1 << 10:
+        return f"{value / (1 << 10):.0f} КБ"
+    return f"{value} Б"
+
+
+def patch_zip_path(to_version: str) -> Path:
+    """Куда кладётся скачанный патч: ``<APPDATA>\\PhotoEnjoyer\\updates\\<to>.zip``."""
+    name = str(to_version or "update").strip() or "update"
+    # версия приходит из манифеста — никаких разделителей пути в имени
+    name = "".join(ch for ch in name if ch.isalnum() or ch in "._-")
+    directory = user_data_dir() / "updates"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"{name}.zip"
+
 
 
 # ---------- скачивание ----------
@@ -103,12 +169,17 @@ def _sha256_file(path: Path) -> str:
 
 
 def download_file(url: str, dest: Path,
-                  progress_cb=None, chunk: int = 65536) -> Path:
+                  progress_cb=None, chunk: int = 65536,
+                  cancel_cb=None) -> Path:
     """Скачивает url в dest. progress_cb(got_bytes, total_bytes|None).
 
     Пишет во временный *.part и подменяет файл только после полной загрузки,
     поэтому обрыв связи не оставляет повреждённый файл (особенно важно для
     плагинов, которые потом исполняются).
+
+    ``cancel_cb`` — необязательная функция без аргументов: если вернёт True,
+    загрузка прерывается исключением :class:`DownloadCancelled`, а ``.part``
+    удаляется. Используется кнопкой «Отмена» в диалоге обновления.
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +197,8 @@ def download_file(url: str, dest: Path,
             got = 0
             with open(part, "wb") as f:
                 while True:
+                    if cancel_cb is not None and cancel_cb():
+                        raise DownloadCancelled("загрузка отменена")
                     buf = r.read(chunk)
                     if not buf:
                         break
@@ -149,6 +222,88 @@ def verify_sha256(path: Path, expected: str) -> bool:
     if not expected:
         return True  # проверка не задана
     return _sha256_file(path).lower() == expected.lower()
+
+
+# ---------- дельта-обновление (patch) ----------
+def download_patch(info: dict, progress_cb=None, cancel_cb=None,
+                   dest: Path | None = None) -> Path:
+    """Скачать и проверить ``patch-*.zip`` из манифеста.
+
+    Хэш берётся из уже проверенного (подписанного) манифеста. При
+    несовпадении файл удаляется и бросается ``ValueError``: применять
+    повреждённый архив нельзя, клиент остаётся на установщике.
+    """
+    patch = (info or {}).get("patch") or {}
+    if not (info or {}).get("patch_available"):
+        raise ValueError("быстрое обновление недоступно для этой версии")
+    url = str(patch.get("url") or "").strip()
+    if not url:
+        raise ValueError("в манифесте нет ссылки на патч")
+    target = Path(dest) if dest is not None else patch_zip_path(
+        (info or {}).get("remote") or "")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    download_file(url, target, progress_cb=progress_cb,
+                  cancel_cb=cancel_cb)
+    expected = str(patch.get("sha256") or "").strip()
+    if expected and not verify_sha256(target, expected):
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise ValueError("sha256 патча не совпадает — файл повреждён или подменён")
+    return target
+
+
+def launch_patch_helper(zip_path, to_version: str, pid=None,
+                        sha256: str = "") -> bool:
+    """Запустить helper ``--apply-patch`` и вернуть управление.
+
+    Helper — копия ``EcoBuroSystem.exe`` в ``%LOCALAPPDATA%\\PhotoEnjoyer\\
+    helper``. Копия нужна потому, что процесс, запущенный из каталога
+    приложения, держит открытыми ``base_library.zip``/``python313.dll`` —
+    заменить их на живом процессе Windows нельзя. Копия ждёт наш pid,
+    меняет файлы настоящего каталога и перезапускает приложение.
+    """
+    if not is_frozen():
+        return False
+    exe = current_exe()
+    if exe is None:
+        return False
+    from . import patch_update
+    try:
+        helper_exe = patch_update.prepare_helper_copy(
+            exe.parent, Path(zip_path), patch_update.helper_copy_dir())
+    except Exception as exc:          # noqa: BLE001 — копия не должна ронять UI
+        try:
+            print(f"[update] копия helper'а не создана: {exc}")
+        except Exception:
+            pass
+        return False
+    if helper_exe is None:
+        return False
+
+    args = [
+        str(helper_exe), "--apply-patch", str(Path(zip_path)),
+        "--wait-pid", str(int(pid if pid is not None else os.getpid())),
+        "--to-version", str(to_version or ""),
+        "--app-dir", str(exe.parent),
+    ]
+    if sha256:
+        args += ["--sha256", str(sha256)]
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    try:
+        subprocess.Popen(args, cwd=str(helper_exe.parent), close_fds=True,
+                         creationflags=DETACHED_PROCESS |
+                                       CREATE_NEW_PROCESS_GROUP)
+        return True
+    except OSError as exc:
+        try:
+            print(f"[update] не удалось запустить helper патча: {exc}")
+        except Exception:
+            pass
+        return False
+
 
 
 # ---------- применение (подмена exe) ----------

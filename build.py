@@ -15,10 +15,13 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import time
+import urllib.request
+import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -26,7 +29,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
 from photogrid import branding
-from photogrid.version import __version__
+from photogrid.version import __version__, compare
 
 sys.path.insert(0, str(HERE / "tools"))
 import codesign  # noqa: E402  (подпись кода, если заданы PE_SIGN_*)
@@ -177,16 +180,21 @@ def clean():
     installer/assets и installer/WHATS_NEW.txt — это входные данные для
     ISCC (арт генерируется скриптом, «что нового» — из CHANGELOG),
     поэтому папку installer целиком больше не сносим.
+
+    Патч и files.json — тоже генерируемые артефакты: старые версии не
+    должны случайно попасть в новый релиз.
     """
     for p in (DIST, BUILD):
         if p.exists():
             shutil.rmtree(p, ignore_errors=True)
     if INSTALLER.exists():
-        for old in INSTALLER.glob("*-Setup-*.exe"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
+        for pattern in ("*-Setup-*.exe", "patch-*.zip", "patch.json",
+                        "files.json"):
+            for old in INSTALLER.glob(pattern):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
     print("✓ очищено")
 
 
@@ -453,6 +461,401 @@ def write_files_index(app_dir: Path | None = None) -> Path | None:
     return target
 
 
+# ---------------------------------------------------------------- патч
+# Дельта-обновление: архив только с новыми/изменёнными файлами относительно
+# предыдущего релиза. Схема и клиентская часть — photogrid/patch_update.py.
+PATCH_CACHE = HERE / ".tmp" / "patch"
+PATCH_TIMEOUT = 20                     # секунд на скачивание базового files.json
+
+
+def _git_output(*args: str) -> str | None:
+    """Вывод git-команды или None (git может отсутствовать/быть без тегов)."""
+    try:
+        res = subprocess.run(
+            ["git", *args], cwd=HERE, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"· git {' '.join(args)}: {exc}")
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def previous_release_tag(current: str | None = None) -> tuple[str, str] | None:
+    """Найти предыдущий релизный тег: ``(tag, version)`` или None.
+
+    Сначала перебираем все теги ``v*`` и берём максимальный, который
+    МЕНЬШЕ текущей версии, — это надёжнее ``git describe`` на CI, где
+    checkout сделан на ветку, а не на сам тег. Если тегов нет, пробуем
+    ``git describe --tags --abbrev=0 HEAD^``.
+    """
+    current = current or __version__
+    out = _git_output("tag", "--list", "v*", "--sort=-v:refname")
+    best = None
+    for raw in (out or "").splitlines():
+        tag = raw.strip()
+        version = tag.lstrip("vV")
+        if not version or not version[:1].isdigit():
+            continue
+        try:
+            if compare(version, current) >= 0:
+                continue
+            if best is None or compare(version, best[1]) > 0:
+                best = (tag, version)
+        except Exception:
+            continue
+    if best is not None:
+        return best
+
+    described = _git_output("describe", "--tags", "--abbrev=0", "HEAD^")
+    if described:
+        version = described.lstrip("vV")
+        if version[:1].isdigit() and compare(version, current) < 0:
+            return described, version
+    return None
+
+
+def _repo_slug() -> str:
+    """``owner/repo`` для ссылки на релизные ассеты (из branding или env)."""
+    explicit = (os.environ.get("PATCH_REPO") or "").strip()
+    if explicit:
+        return explicit
+    match = re.search(r"github\.com[/:]([^/]+)/([^/#?\s]+)",
+                      branding.APP_HOMEPAGE or "")
+    if not match:
+        return ""
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def _download_base_index(tag: str) -> dict | None:
+    """Скачать ``files.json`` из GitHub-релиза тега (публичный репозиторий).
+
+    Кэш в ``.tmp/patch/<tag>-files.json``: повторная сборка не дёргает сеть,
+    а офлайн-сборка может заранее положить файл руками.
+    """
+    cache = PATCH_CACHE / f"{tag}-files.json"
+    if cache.is_file():
+        try:
+            payload = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("files"), dict):
+                print(f"✓ базовый files.json из кэша: {cache.relative_to(HERE)}")
+                return payload
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"· кэш {cache.name} не читается: {exc}")
+
+    repo = _repo_slug()
+    if not repo:
+        print("⚠ не удалось определить репозиторий GitHub (PATCH_REPO/branding)")
+        return None
+    url = f"https://github.com/{repo}/releases/download/{tag}/files.json"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": branding.user_agent()})
+    try:
+        with urllib.request.urlopen(req, timeout=PATCH_TIMEOUT) as resp:
+            raw = resp.read()
+    except Exception as exc:          # noqa: BLE001 — сеть не должна ронять сборку
+        print(f"⚠ базовый files.json не скачан ({url}): {exc}")
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"⚠ базовый files.json повреждён: {exc}")
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), dict):
+        print("⚠ базовый files.json без поля files — патч пропущен")
+        return None
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(raw)
+    except OSError:
+        pass
+    print(f"✓ базовый files.json: {tag} ({len(payload['files'])} файлов)")
+    return payload
+
+
+def _load_previous_release() -> tuple[str, str, dict] | None:
+    """Версия, тег и индекс предыдущего релиза.
+
+    Переопределения (полезны локально и в тестах):
+
+    * ``PATCH_BASE_FILES`` — путь к готовому ``files.json`` предыдущей версии;
+    * ``PATCH_FROM_TAG`` — тег, с которым сравнивать (иначе ищется сам).
+    """
+    override = (os.environ.get("PATCH_BASE_FILES") or "").strip()
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            path = HERE / path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"⚠ PATCH_BASE_FILES не читается ({path}): {exc}")
+            return None
+        version = str(payload.get("version") or "").strip()
+        if not version or not isinstance(payload.get("files"), dict):
+            print(f"⚠ PATCH_BASE_FILES без version/files: {path}")
+            return None
+        tag = (os.environ.get("PATCH_FROM_TAG") or f"v{version}").strip()
+        print(f"· база патча задана вручную: {version} ({path})")
+        return version, tag, payload
+
+    tag_override = (os.environ.get("PATCH_FROM_TAG") or "").strip()
+    if tag_override:
+        version = tag_override.lstrip("vV")
+        payload = _download_base_index(tag_override)
+        if payload is None:
+            return None
+        version = str(payload.get("version") or version).strip() or version
+        return version, tag_override, payload
+
+    found = previous_release_tag()
+    if found is None:
+        print("⚠ предыдущий релиз не найден — патч пропущен")
+        return None
+    tag, version = found
+    payload = _download_base_index(tag)
+    if payload is None:
+        return None
+    version = str(payload.get("version") or version).strip() or version
+    return version, tag, payload
+
+
+def _index_files(index: dict | None) -> dict:
+    """Достать словарь ``path -> {size, sha256}`` из payload'а files.json."""
+    if not isinstance(index, dict):
+        return {}
+    files = index.get("files")
+    return dict(files) if isinstance(files, dict) else {}
+
+
+def _write_zip_entry(zf: zipfile.ZipFile, arcname: str, source: Path | None,
+                     data: bytes | None = None) -> None:
+    """Детерминированная запись в zip (фиксированная дата, DEFLATE).
+
+    Одинаковые исходники дают одинаковый архив — это упрощает сверку
+    хэшей и повторные сборки.
+    """
+    info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 0
+    info.external_attr = (0o644 & 0xFFFF) << 16
+    if data is not None:
+        zf.writestr(info, data)
+        return
+    if source is None:
+        raise ValueError(f"нет источника для {arcname}")
+    with open(source, "rb") as src, zf.open(info, "w") as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+
+
+def _entry_sig(entry: dict | None) -> tuple:
+    """Сравнимый «отпечаток» записи files.json (размер + sha256).
+
+    Сравниваем только эти поля: ``mtime`` (если появится) не должен
+    превращать неизменённые файлы в «изменённые» и раздувать патч.
+    """
+    if not isinstance(entry, dict):
+        return (None, "")
+    return (entry.get("size"), str(entry.get("sha256") or "").lower())
+
+
+def build_patch_archive(app_dir: Path, current_index: dict, base_index: dict,
+                        out_dir: Path, from_version: str,
+                        to_version: str) -> dict:
+    """Собрать ``patch-<from>-to-<to>.zip`` и ``patch.json``.
+
+    В архив попадают только новые и изменённые файлы; удалённые
+    перечисляются в метаданных. ``files.json`` всегда входит в патч: без
+    нового индекса проверка целостности после обновления ругалась бы на
+    старые хэши.
+
+    Возвращает словарь релизной информации (он же пишется в
+    ``patch.json`` рядом с архивом):
+
+        {"from_version", "to_version", "sha256", "size",
+         "files": {path: {size, sha256}}, "removed": [path], "zip": name}
+    """
+    app_dir = Path(app_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    current = _index_files(current_index)
+    base = _index_files(base_index)
+
+    # files.json не входит сам в себя — добавляем его вручную в обе карты,
+    # иначе новый индекс не доедет до клиента (а старый не будет удалён).
+    index_path = app_dir / "files.json"
+    if index_path.is_file():
+        current["files.json"] = {
+            "size": index_path.stat().st_size,
+            "sha256": _sha256(index_path),
+        }
+
+    changed = sorted(
+        rel for rel, entry in current.items()
+        if _entry_sig(base.get(rel)) != _entry_sig(entry)
+    )
+    removed = sorted(rel for rel in base if rel not in current)
+
+    # Проверяем, что индекс не устарел: файл на диске должен совпадать с
+    # записью, иначе патч привезёт клиенту не то, что обещает files.json.
+    for rel in changed:
+        source = app_dir / Path(*rel.split("/"))
+        if not source.is_file():
+            raise FileNotFoundError(f"в индексе есть, на диске нет: {rel}")
+        entry = current[rel]
+        if entry.get("size") != source.stat().st_size \
+                or str(entry.get("sha256", "")).lower() != _sha256(source).lower():
+            raise ValueError(f"files.json устарел: {rel}")
+
+    zip_name = f"patch-{from_version}-to-{to_version}.zip"
+    zip_path = out_dir / zip_name
+    meta = {
+        "from_version": str(from_version),
+        "to_version": str(to_version),
+        "zip": zip_name,
+        "files": {rel: current[rel] for rel in changed},
+        "removed": removed,
+    }
+    meta_bytes = json.dumps(meta, ensure_ascii=False, sort_keys=True,
+                            separators=(",", ":")).encode("utf-8")
+
+    tmp_zip = zip_path.with_name(zip_path.name + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=9) as zf:
+            # patch.json первым: helper читает метаданные до распаковки тел.
+            _write_zip_entry(zf, "patch.json", None, data=meta_bytes)
+            for rel in changed:
+                _write_zip_entry(zf, rel, app_dir / Path(*rel.split("/")))
+        tmp_zip.replace(zip_path)
+    except BaseException:
+        try:
+            tmp_zip.unlink()
+        except OSError:
+            pass
+        raise
+
+    info = dict(meta)
+    info["sha256"] = _sha256(zip_path)
+    info["size"] = zip_path.stat().st_size
+    patch_json = out_dir / "patch.json"
+    tmp_json = patch_json.with_name(patch_json.name + ".tmp")
+    try:
+        tmp_json.write_text(json.dumps(info, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+        tmp_json.replace(patch_json)
+    except OSError:
+        try:
+            tmp_json.unlink()
+        except OSError:
+            pass
+        raise
+    return info
+
+
+def stage_release_files() -> Path | None:
+    """Положить текущий ``files.json`` в installer/ — его публикуют ассетом.
+
+    Клиент следующей версии скачает именно этот файл, чтобы построить
+    патч относительно текущего релиза. Без ассета следующая дельта просто
+    пропустится с предупреждением.
+    """
+    source = DIST / branding.APP_EXE_NAME / "files.json"
+    if not source.is_file():
+        print(f"⚠ files.json нет в {source} — ассет релиза не подготовлен")
+        return None
+    INSTALLER.mkdir(parents=True, exist_ok=True)
+    target = INSTALLER / "files.json"
+    try:
+        shutil.copy2(source, target)
+    except OSError as exc:
+        print(f"⚠ не удалось скопировать files.json в installer/: {exc}")
+        return None
+    print(f"✓ files.json для релиза: {target.relative_to(HERE)}")
+    return target
+
+
+def create_release_patch() -> dict | None:
+    """Создать патч относительно предыдущего релиза. Не роняет сборку.
+
+    Любая проблема (нет тега, релиз без files.json, сеть, устаревший
+    индекс) — предупреждение и возврат None: полноценный установщик
+    собирается дальше, а обновление у пользователей идёт полным путём.
+    """
+    print("\n▶ дельта-обновление: патч относительно предыдущего релиза")
+    index_path = DIST / branding.APP_EXE_NAME / "files.json"
+    if not index_path.is_file():
+        print(f"· нет {index_path.relative_to(HERE)} — патч пропущен")
+        return None
+    try:
+        current = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"⚠ текущий files.json не читается: {exc}")
+        return None
+
+    try:
+        found = _load_previous_release()
+    except Exception as exc:          # noqa: BLE001 — патч не критичен
+        print(f"⚠ не удалось определить предыдущий релиз: {exc}")
+        return None
+    if found is None:
+        return None
+    from_version, tag, base = found
+
+    if compare(from_version, __version__) >= 0:
+        print(f"· предыдущий релиз {from_version} не старше текущего "
+              f"{__version__} — патч не нужен")
+        return None
+
+    try:
+        info = build_patch_archive(
+            DIST / branding.APP_EXE_NAME, current, base, INSTALLER,
+            from_version, __version__)
+    except Exception as exc:          # noqa: BLE001 — сборка продолжается
+        print(f"⚠ патч не создан: {exc}")
+        return None
+
+    size_mb = info["size"] / (1024 * 1024)
+    print(f"✓ патч: installer/{info['zip']} — {size_mb:.1f} МБ "
+          f"({len(info['files'])} файлов, {len(info['removed'])} удалено; "
+          f"из {tag})")
+    print(f"✓ patch.json: sha256={info['sha256'][:12]}…")
+    return info
+
+
+def read_patch_release_info() -> dict | None:
+    """Прочитать ``installer/patch.json`` для фрагмента манифеста.
+
+    Возвращает готовый блок ``"patch"`` манифеста или None, если патча
+    текущей версии нет.
+    """
+    path = INSTALLER / "patch.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if str(data.get("to_version") or "") != __version__:
+        return None
+    zip_name = str(data.get("zip") or
+                   f"patch-{data.get('from_version')}-to-{__version__}.zip")
+    zip_path = INSTALLER / Path(zip_name).name
+    if not zip_path.is_file():
+        return None
+    home = (branding.APP_HOMEPAGE or "").rstrip("/")
+    if not home.startswith("http"):
+        home = "https://github.com/USER/REPO"
+    return {
+        "from_version": str(data.get("from_version") or ""),
+        "url": f"{home}/releases/download/v{__version__}/{zip_path.name}",
+        "sha256": str(data.get("sha256") or ""),
+        "size": int(data.get("size") or 0),
+    }
+
+
 def print_manifest_snippet(has_installer):
     if not has_installer:
         return
@@ -477,6 +880,9 @@ def print_manifest_snippet(has_installer):
                   "• …"),
         "plugins": [],
     }
+    patch_info = read_patch_release_info()
+    if patch_info:
+        snippet["patch"] = patch_info
 
     print()
     print("─" * 68)
@@ -521,6 +927,15 @@ def final_report(has_installer, has_dsh=False):
             print(f"  Размер:            {setup.stat().st_size / (1024*1024):.1f} МБ")
             print()
             print(f"  👉 Отдавайте людям: {setup.name}")
+    patch_json = INSTALLER / "patch.json"
+    if patch_json.exists():
+        try:
+            patch = json.loads(patch_json.read_text(encoding="utf-8"))
+            print(f"  Патч:              installer/{patch.get('zip')} "
+                  f"({patch.get('size', 0) / (1024*1024):.1f} МБ, "
+                  f"из {patch.get('from_version')})")
+        except (OSError, json.JSONDecodeError):
+            pass
     print("═" * 64)
 
 
@@ -545,6 +960,12 @@ def main():
     if write_files_index() is None:
         print("✗ сборка без files.json не имеет смысла — остановлено")
         sys.exit(1)
+    # files.json публикуется ассетом релиза: по нему следующая сборка
+    # построит патч, а клиент — сверит целостность после обновления.
+    stage_release_files()
+    # Патч — до Inno и без права ронять сборку: нет сети/прошлого релиза —
+    # просто предупреждение, пользователи обновятся установщиком.
+    create_release_patch()
     has_installer = build_installer(dsh_ready)
     if has_installer:
         codesign.sign_files([INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"],

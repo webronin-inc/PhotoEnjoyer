@@ -389,6 +389,15 @@ class _ServiceButton(tk.Canvas):
                          fill=_blend_hex(p["surface_hi"], self.row_bg, 0.75 * k),
                          outline=_blend_hex(self.hue, self.row_bg, 0.45 * hv),
                          width=1)
+            # угловые скобки HUD: видны только при наведении/нажатии
+            length = max(2, int(round(s * 0.16)))
+            color = _blend_hex(self.hue, self.row_bg, 0.75 * k)
+            for cx, cy, dx, dy in ((3, 3, 1, 1), (s - 3, 3, -1, 1),
+                                   (3, s - 3, 1, -1), (s - 3, s - 3, -1, -1)):
+                self.create_line(cx, cy, cx + dx * length, cy,
+                                 fill=color, tags="corner")
+                self.create_line(cx, cy, cx, cy + dy * length,
+                                 fill=color, tags="corner")
 
         # свечение квантуем: кэш иконок не должен расти на каждом кадре
         glow = round((0.55 + 0.45 * hv) * 4) / 4.0
@@ -422,6 +431,7 @@ class HubScreen:
         self._panel = None             # последняя открытая панель (совместимость)
         self._panel_window = None      # её окно Toplevel
         self.module_windows = {}       # id модуля -> Toplevel с панелью
+        self._service_host = None      # мини-хост для страниц «Сервис» (лениво)
         self._saved_geometry = None    # позиция меню до запуска редактора
         self.cards = []
         self.toasts = ToastManager(root, p)
@@ -1045,24 +1055,17 @@ class HubScreen:
     def _service_entries(self):
         """Состав ряда иконок: (ключ, иконка, неон, подпись тултипа).
 
-        «Обновление» добавляется только когда проверка манифеста нашла новую
-        версию; без сети и без обновления иконки нет вовсе. «Админка» — только
-        администратору.
+        По плану 10.4 отдельных иконок «аккаунт», «настройки» и «о программе»
+        больше нет: они живут внутри страницы «Сервис». В ряду остаются
+        «Сервис», «Тема», «Админка» (только администратору) и «Обновление»
+        (только когда проверка манифеста нашла новую версию).
         """
         entries = [
+            ("service", "apps", "violet",
+             "Сервис\nАккаунт, настройки и о программе"),
             ("theme", "theme", "orange", "Тема\nТёмная / светлая"),
-            ("settings", "settings", "violet",
-             "Настройки\nТема, анимации, обновления"),
-            ("about", "info", "cyan",
-             "О программе\nВерсия, горячие клавиши, что нового"),
         ]
         s_ = self.session
-        # Личный кабинет переехал сюда из рельса редактора. Без сессии его
-        # нет: гостю показывать лицензию, устройства и пароль нечего.
-        if s_ is not None:
-            entries.insert(0, ("account", "user", "pink",
-                               f"Личный кабинет\n{s_.username} · лицензия, "
-                               "устройства, пароль"))
         is_admin = getattr(s_, "is_admin", False) or getattr(s_, "role", "") == "admin"
         if is_admin:
             entries.insert(0, ("admin", "shield", "red",
@@ -1096,6 +1099,11 @@ class HubScreen:
         пересекается ни с карточками, ни с «Выйти»/лицензией в шапке. Если
         есть обновление — слева от иконки появляется подпись «Доступна 1.3.3 —
         что нового»; она ведёт в тот же диалог, что и иконка.
+
+        Сам ряд оформлен как HUD-меню (план 10.5): тонкая рамка, угловые
+        скобки и моно-лейбл «СЕРВИС». Подложка непрозрачная и совпадает с
+        градиентом витрины — иначе на светлой теме вокруг ряда был бы виден
+        прямоугольник.
         """
         self._clear_actions()
         entries = self._service_entries()
@@ -1107,6 +1115,38 @@ class HubScreen:
         y = self.H - int(round(FOOTER_H / 2 * s))
         x = self.W - margin - total + size // 2
         icons_left = x - size // 2
+
+        # подпись меню — только если не наезжает на «версия …» по центру
+        try:
+            from ..screens.ai_hud import font_mono
+            label_font = font_mono(8, True)
+            import tkinter.font as tkfont
+            label_w = tkfont.Font(font=label_font).measure("СЕРВИС")
+        except Exception:
+            label_font, label_w = ("Consolas", 8, "bold"), 56
+        version_box = None
+        try:
+            if getattr(self, "version_item", None) is not None:
+                version_box = self.cv.bbox(self.version_item)
+        except tk.TclError:
+            version_box = None
+        limit = (version_box[2] if version_box else self.W // 2) + \
+            int(round(18 * s))
+        strip_x0 = icons_left - label_w - int(round(24 * s))
+        show_label = strip_x0 > limit
+        if not show_label:
+            strip_x0 = icons_left - int(round(10 * s))
+        strip_y0 = y - size // 2 - max(3, int(round(4 * s)))
+        strip_y1 = y + size // 2 + max(3, int(round(4 * s)))
+        strip_x1 = self.W - margin + max(4, int(round(6 * s)))
+        self._menu_strip_x0 = strip_x0
+        self._draw_menu_strip(strip_x0, strip_y0, strip_x1, strip_y1)
+        if show_label:
+            self.cv.create_text(
+                strip_x0 + int(round(10 * s)), y, text="СЕРВИС",
+                anchor="w", fill=self.p["text_faint"], font=label_font,
+                tags=("hub_actions", "hub_menu_label"))
+
         for key, kind, hue, tooltip in entries:
             btn = _ServiceButton(
                 self.frame, self.p, kind, size, self._hue(hue),
@@ -1117,7 +1157,34 @@ class HubScreen:
             self.action_buttons[key] = btn
             x += size + gap
         if self._update_info is not None:
-            self._draw_update_line(icons_left - gap, y)
+            # подпись об обновлении — слева от HUD-рамки, чтобы не лечь на «СЕРВИС»
+            self._draw_update_line(
+                getattr(self, "_menu_strip_x0", icons_left) - gap, y)
+
+    def _draw_menu_strip(self, x0, y0, x1, y1):
+        """Тонкая рамка с угловыми скобками вокруг ряда иконок."""
+        try:
+            rounded_rect(self.cv, x0, y0, x1, y1,
+                         radius=max(4, int(round(8 * self.s))),
+                         fill=self._backdrop_color_at((y0 + y1) // 2),
+                         outline=self.p["border"], width=1,
+                         tags=("hub_actions", "hub_menu_strip"))
+            # угловые скобки: короткие яркие штрихи поверх рамки
+            length = max(3, int(round(6 * self.s)))
+            color = self.p["text_faint"]
+            corners = (
+                (x0 + 1, y0 + 1, 1, 1), (x1 - 1, y0 + 1, -1, 1),
+                (x0 + 1, y1 - 1, 1, -1), (x1 - 1, y1 - 1, -1, -1),
+            )
+            for cx, cy, dx, dy in corners:
+                self.cv.create_line(cx, cy, cx + dx * length, cy,
+                                    fill=color, tags=("hub_actions",
+                                                      "hub_menu_corner"))
+                self.cv.create_line(cx, cy, cx, cy + dy * length,
+                                    fill=color, tags=("hub_actions",
+                                                      "hub_menu_corner"))
+        except tk.TclError:
+            pass
 
     def _draw_update_line(self, x_right, y):
         """Подпись «Доступна <версия> — что нового» слева от иконок.
@@ -1181,15 +1248,25 @@ class HubScreen:
     def _service_action(self, name):
         """Нажатие служебной иконки.
 
-        Меню намеренно не открывает окна редактора само: для настроек,
-        «О программе», админки и обновления оно возвращает действие наружу
-        (``("action", name)``), а app.py выполняет его теми же функциями, что и
-        редактор. Исключение — «Тема»: её можно переключить прямо здесь.
+        «Тема» переключается прямо здесь. «Сервис» открывает страницу-меню
+        (внутри неё — аккаунт, настройки и «О программе»), а «Админка» и
+        «Обновление» по-прежнему возвращаются наружу как действие
+        ``("action", name)``: их окна открывает app.py теми же функциями, что
+        и редактор. Страницы сервиса хаб открывает сам через
+        ``_open_module_window`` — так же, как КП и Договор: хаб уходит, а
+        закрытие страницы возвращает его на место.
         """
         if self._closed or self._busy:
             return
         if name == "theme":
             self._toggle_theme()
+            return
+        if name == "service":
+            self._show_service()
+            return
+        if name in ("account", "settings", "about"):
+            # совместимость: старые кнопки/вызовы открывают страницу напрямую
+            self._open_service_page(name)
             return
 
         self.action = name
@@ -1200,6 +1277,100 @@ class HubScreen:
         # после возврата из диалога вызовет resume() и это же меню продолжит
         # работу — без пересоздания и повторных анимаций
         self._done.set(True)
+
+    # ------------------------------------------------------ страницы «Сервис»
+    def _page_host(self):
+        """Мини-хост для HUD-страниц: конфиг, сессия, задачи, выход.
+
+        Создаётся лениво: гостю, который не открывал сервисные страницы,
+        лишняя работа с конфигом не нужна. Хост живёт столько же, сколько
+        хаб, и сохраняет конфиг при закрытии.
+        """
+        host = getattr(self, "_service_host", None)
+        if host is None:
+            from ..screens.hud_pages import PageHost
+            host = PageHost(self.root, self.session,
+                            on_exit=self.request_exit_for_update,
+                            config=Config())
+            self._service_host = host
+        return host
+
+    def _show_service(self):
+        """Открыть страницу-меню «Сервис» в окне модуля."""
+        if self._closed or self._finished:
+            return None
+        from ..screens.hud_pages import build_service_page
+        host = self._page_host()
+        return self._open_module_window(
+            "service", "Сервис",
+            lambda parent: build_service_page(
+                parent, host,
+                on_open=self._open_service_page,
+                on_back=lambda: self._close_module_window("service")),
+            *self.MODULE_SIZES["service"])
+
+    def _open_service_page(self, kind):
+        """Открыть «Аккаунт», «Настройки» или «О программе» как модуль.
+
+        Если окно «Сервис» уже открыто, оно на время прячется: закрытие
+        страницы вернёт его (а закрытие «Сервиса» — хаб). Так сохраняется
+        единая навигация «хаб → сервис → страница → назад».
+        """
+        if self._closed or self._finished:
+            return None
+        kind = str(kind)
+        if kind not in ("account", "settings", "about"):
+            return None
+        if kind in self.module_windows:
+            self._focus_window(self.module_windows[kind])
+            return self.module_windows[kind]
+
+        service = self.module_windows.get("service")
+        if service is not None:
+            try:
+                service.withdraw()
+            except tk.TclError:
+                service = None
+
+        host = self._page_host()
+        from ..screens.about import build_about_page
+        from ..screens.account import build_account_page
+        from ..screens.settings_page import build_settings_page
+
+        titles = {"account": "Аккаунт", "settings": "Настройки",
+                  "about": "О программе"}
+        on_back = lambda: self._close_module_window(kind)   # noqa: E731
+
+        if kind == "account":
+            factory = lambda parent: build_account_page(   # noqa: E731
+                parent, host, on_back=on_back,
+                on_logout=self._logout_from_page)
+        elif kind == "settings":
+            factory = lambda parent: build_settings_page(  # noqa: E731
+                parent, host, on_back=on_back,
+                on_open_ai=self._show_ai)
+        else:
+            factory = lambda parent: build_about_page(     # noqa: E731
+                parent, host, on_back=on_back)
+
+        top = self._open_module_window(kind, titles[kind], factory,
+                                       *self.MODULE_SIZES[kind])
+        if top is None and service is not None:
+            # страница не построилась — не оставляем пользователя без окна
+            try:
+                service.deiconify()
+                service.lift()
+                service.focus_force()
+            except tk.TclError:
+                pass
+        return top
+
+    def _logout_from_page(self):
+        """«Выйти» на странице аккаунта: закрыть хаб с результатом logout."""
+        self._track("hub_action", name="logout")
+        gate.logout(self.session)
+        self.result = "logout"
+        self._finish()
 
     def _toggle_theme(self):
         """Переключает светлую/тёмную тему хаба и сразу её применяет.
@@ -1258,6 +1429,11 @@ class HubScreen:
         "kp": (920, 580),
         "dogovor": (920, 580),
         "ai": (700, 560),
+        # сервисные страницы: компактные окна, содержимое прокручивается
+        "service": (760, 520),
+        "account": (820, 560),
+        "settings": (940, 600),
+        "about": (900, 620),
     }
 
     def _open_module_window(self, module_id, title, factory, min_w, min_h):
@@ -1346,9 +1522,9 @@ class HubScreen:
                 except Exception:
                     pass
                 top._grow_job = None
-            # окно закрыли напрямую (крестик/Esc/уничтожение) — вернуть меню,
-            # если других окон модулей не осталось
-            if not self.module_windows and getattr(self, "_hub_withdrawn", False):
+            # окно закрыли напрямую (крестик/Esc/уничтожение) — вернуть меню
+            # или спрятанное окно «Сервис», если страница была открыта из него
+            if getattr(self, "_hub_withdrawn", False):
                 self._focus_hub()
 
         top.bind("<Destroy>", _forget, add="+")
@@ -1395,14 +1571,40 @@ class HubScreen:
             pass
 
     def _focus_hub(self):
-        """Возвращает меню на экран после закрытия окна модуля."""
+        """Вернуть на экран меню или предыдущее окно модуля.
+
+        Обычный случай — закрыли окно модуля, показываем хаб. Но у страниц
+        «Сервис» есть вложенность: пока открыта «О программе», окно «Сервис»
+        спрятано. Тогда после закрытия страницы возвращаем «Сервис», а хаб
+        оставляем скрытым до закрытия самого «Сервиса».
+
+        Здесь же подхватывается тема, сменённая в «Настройках»: хаб
+        перерисовывается без перезапуска.
+        """
         try:
-            if not self._finished and self.frame.winfo_exists():
-                self.root.deiconify()
-                self.root.lift()
-                self.root.focus_force()
-                self._hub_withdrawn = False
-                self._flush_update_toast()   # показать тост, отложенный модулем
+            if self._finished or not self.frame.winfo_exists():
+                return
+            if self.module_windows:
+                top = list(self.module_windows.values())[-1]
+                try:
+                    top.deiconify()
+                    top.lift()
+                    top.focus_force()
+                    return
+                except tk.TclError:
+                    pass
+            # тему могли переключить на странице настроек, пока хаб был скрыт
+            theme = self._config_theme()
+            if theme != self.theme:
+                try:
+                    self._render_theme(theme)
+                except tk.TclError:
+                    pass
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            self._hub_withdrawn = False
+            self._flush_update_toast()   # показать тост, отложенный модулем
         except tk.TclError:
             pass
 
@@ -1562,6 +1764,15 @@ class HubScreen:
             pass
         for c in self.cards:
             c.close()
+        # мини-хост сервисных страниц сохраняет конфиг (настройки применяются
+        # на лету, но запись — одна на закрытие хаба)
+        host = getattr(self, "_service_host", None)
+        if host is not None:
+            try:
+                host.close()
+            except Exception:
+                pass
+            self._service_host = None
         try:
             self.root.unbind("<Escape>")
         except Exception:

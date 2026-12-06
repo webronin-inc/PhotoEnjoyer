@@ -101,6 +101,9 @@ class _UpdateDialog:
         self.p = app.palette
         self._installing = False
         self._alive = True
+        # Быстрый путь выбирается один раз: патч — только если манифест
+        # подтверждает совпадение from_version с текущей версией.
+        self._mode = updater.update_method(info)
         # события воркера -> (вид, номер запуска, данные); читает только main
         self._events = queue.Queue()
         self._run_id = 0
@@ -179,6 +182,16 @@ class _UpdateDialog:
                  font=("Segoe UI", 16, "bold")).pack(side=tk.LEFT, padx=14)
         self._chip(chips, "Новая", self.info["remote"], muted=False)
 
+        # ---- 2b. ПОДСКАЗКА О БЫСТРОМ ОБНОВЛЕНИИ ----
+        if self._mode == "patch":
+            size = updater.format_size((self.info.get("patch") or {}).get("size"))
+            tk.Label(
+                self.top,
+                text=f"Быстрое обновление: {size} вместо установщика (~121 МБ)",
+                bg=p["surface"], fg=p["text_dim"],
+                font=("Segoe UI", 9), anchor="w",
+            ).pack(fill=tk.X, padx=24, pady=(4, 0), side=tk.TOP)
+
         # ---- 3. FOOTER (прижат к низу, ПОСТРОЕН ДО NOTES) ----
         self._build_footer()
 
@@ -203,13 +216,28 @@ class _UpdateDialog:
         right = tk.Frame(footer, bg=p["surface"])
         right.pack(side=tk.RIGHT)
 
-        self.install_btn = ttk.Button(right, text="Обновить сейчас",
+        if self._mode == "patch":
+            size = updater.format_size((self.info.get("patch") or {}).get("size"))
+            install_text = f"Быстрое обновление ({size})"
+        else:
+            install_text = "Обновить сейчас"
+
+        self.install_btn = ttk.Button(right, text=install_text,
                                       style="Accent.TButton",
                                       command=self._install)
         self.install_btn.pack(side=tk.RIGHT)
 
+        # Полный путь остаётся доступен всегда: если патч почему-то не
+        # встанет, пользователь может скачать установщик как раньше.
+        self.full_btn = None
+        if self._mode == "patch":
+            self.full_btn = ttk.Button(
+                right, text="Полное обновление (установщик)",
+                command=self._install_full)
+            self.full_btn.pack(side=tk.RIGHT, padx=(0, 10))
+
         self.later_btn = ttk.Button(right, text="Позже",
-                                    command=self._close_dialog)
+                                    command=self._on_later_click)
         self.later_btn.pack(side=tk.RIGHT, padx=(0, 10))
 
         # Левая группа — ссылка
@@ -359,8 +387,10 @@ class _UpdateDialog:
                 self._set_progress(pct, text)
             elif kind == "error":
                 self._fail(payload)
+            elif kind == "cancelled":
+                self._on_cancelled()
             elif kind == "launched":
-                self._on_installer_launched()
+                self._on_installer_launched(patch=(payload == "patch"))
             elif kind == "manual":
                 self._on_manual_update()
         except tk.TclError:
@@ -388,9 +418,22 @@ class _UpdateDialog:
         self._deadline = 0.0
         self._cancel.set()                 # опоздавший воркер не запустит установщик
         self._set_status(f"Ошибка: {message}")
+        self._set_buttons_idle()
+
+    def _on_cancelled(self):
+        """Пользователь отменил скачивание — окно остаётся открытым."""
+        self._installing = False
+        self._deadline = 0.0
+        self._set_progress(0, "Обновление отменено")
+        self._set_buttons_idle()
+
+    def _set_buttons_idle(self):
+        """Вернуть кнопки в исходное состояние (без исключений при destroy)."""
         try:
             self.install_btn.config(state="normal")
-            self.later_btn.config(state="normal")
+            if self.full_btn is not None:
+                self.full_btn.config(state="normal")
+            self.later_btn.config(text="Позже", state="normal")
         except tk.TclError:
             pass
 
@@ -405,11 +448,16 @@ class _UpdateDialog:
         self._fail("превышено время ожидания (5 минут). "
                    "Проверьте соединение и попробуйте снова")
 
-    def _on_installer_launched(self):
-        """Установщик стартовал: закрываем приложение из главного потока."""
+    def _on_installer_launched(self, patch=False):
+        """Установщик/helper стартовал: закрываем приложение из главного потока."""
         self._deadline = 0.0
         self._set_progress(100)
-        self._set_status("Установщик запущен. Приложение закроется автоматически…")
+        if patch:
+            self._set_status(
+                "Обновление запущено. Приложение закроется, файлы заменятся "
+                "и программа перезапустится автоматически…")
+        else:
+            self._set_status("Установщик запущен. Приложение закроется автоматически…")
         try:
             self.app.root.after(self.EXIT_DELAY_MS, self._request_app_exit)
         except tk.TclError:
@@ -496,22 +544,54 @@ class _UpdateDialog:
     # -----------------------------------------------------------------
     #  Установка
     # -----------------------------------------------------------------
-    def _install(self):
-        """«Обновить сейчас»: блокируем кнопки и уходим в фоновый поток."""
+    def _install(self, mode=None):
+        """«Обновить сейчас»: блокируем кнопки и уходим в фоновый поток.
+
+        ``mode`` — ``"patch"`` (быстрое) или ``"installer"`` (полное).
+        Без аргумента используется путь, выбранный при открытии окна: Tk
+        вызывает команду кнопки без параметров.
+        """
         if self._installing or not self._alive:
             return
+        if mode:
+            self._mode = mode
         self._installing = True
         self._cancel.clear()
         self._run_id += 1
         self._deadline = time.monotonic() + self.DOWNLOAD_TIMEOUT
         try:
             self.install_btn.config(state="disabled")
-            self.later_btn.config(state="disabled")
+            if self.full_btn is not None:
+                self.full_btn.config(state="disabled")
+            # На время загрузки «Позже» превращается в «Отмена».
+            self.later_btn.config(text="Отмена", state="normal")
         except tk.TclError:
             pass
         self._set_progress(0, "Подготовка…")
         threading.Thread(target=self._run, args=(self._run_id,),
                          name="update-install", daemon=True).start()
+
+    def _install_full(self):
+        """Явно выбрать полный установщик, даже если доступен патч."""
+        self._install("installer")
+
+    def _on_later_click(self):
+        """Кнопка «Позже» во время загрузки работает как «Отмена»."""
+        if self._installing:
+            self._cancel_install()
+            return
+        self._close_dialog()
+
+    def _cancel_install(self):
+        """Попросить воркер остановиться; окно закроется после его ответа."""
+        if not self._installing:
+            return
+        self._cancel.set()
+        self._set_status("Отмена…")
+        try:
+            self.later_btn.config(state="disabled")
+        except tk.TclError:
+            pass
 
     def _run(self, run_id):
         """Фоновый поток: сеть, sha256, запуск установщика. Tk не трогает."""
@@ -536,6 +616,14 @@ class _UpdateDialog:
                 self._post(run_id, "status",
                            f"Плагины обновлены: {ok}/{len(reports)}")
 
+            # Дельта-путь: только изменившиеся файлы (обычно единицы МБ),
+            # затем helper сам заменит их после нашего выхода. Ссылка на
+            # установщик для него не нужна — только патч из манифеста.
+            if (updater.is_frozen() and self._mode == "patch"
+                    and info.get("patch_available")):
+                self._run_patch(run_id)
+                return
+
             if updater.is_frozen() and info.get("download_url"):
                 import tempfile
                 from pathlib import Path
@@ -549,19 +637,19 @@ class _UpdateDialog:
 
                 self._post(run_id, "status", "Подключение к серверу…")
                 self._download_with_ui(run_id, info["download_url"], tmp_setup)
-                if self._cancelled(run_id):
+                if self._stop_if_cancelled(run_id):
                     return
 
                 if info.get("sha256"):
                     self._post(run_id, "status", "Проверка целостности…")
                     if not updater.verify_sha256(tmp_setup, info["sha256"]):
                         raise ValueError("sha256 не совпадает — файл повреждён")
-                if self._cancelled(run_id):
+                if self._stop_if_cancelled(run_id):
                     return
 
                 self._post(run_id, "status", "Запуск установщика…")
                 time.sleep(0.3)        # окно успевает перерисовать статус
-                if self._cancelled(run_id):
+                if self._stop_if_cancelled(run_id):
                     return
                 # отдельный процесс: не блокирует поток и переживёт наш выход
                 updater.launch_installer(tmp_setup)
@@ -570,12 +658,56 @@ class _UpdateDialog:
 
             # не frozen (или нет download_url): установщик не запускаем
             self._post(run_id, "manual", None)
+        except updater.DownloadCancelled:
+            self._post(run_id, "cancelled", None)
         except Exception as e:         # noqa: BLE001 — ошибка видна в статусе
             self._post(run_id, "error", str(e) or e.__class__.__name__)
+
+    def _run_patch(self, run_id):
+        """Фоновый поток: скачать патч, проверить sha256, запустить helper.
+
+        Применение файлов выполняет не этот процесс: helper ждёт наш pid и
+        меняет файлы после выхода приложения (на живом процессе Windows их
+        не заменить).
+        """
+        info = self.info
+        patch = info.get("patch") or {}
+        self._post(run_id, "status", "Скачивание быстрого обновления…")
+        dest = updater.patch_zip_path(info["remote"])
+        updater.download_patch(
+            info,
+            progress_cb=self._progress_cb(run_id),
+            cancel_cb=self._cancel.is_set,
+            dest=dest,
+        )
+        if self._stop_if_cancelled(run_id):
+            return
+        self._post(run_id, "status", "Запуск установки обновления…")
+        time.sleep(0.3)
+        if self._stop_if_cancelled(run_id):
+            return
+        if not updater.launch_patch_helper(
+                dest, str(info.get("remote") or ""),
+                sha256=str(patch.get("sha256") or "")):
+            raise RuntimeError(
+                "не удалось запустить помощник обновления — "
+                "попробуйте полное обновление установщиком")
+        self._post(run_id, "launched", "patch")
 
     def _cancelled(self, run_id):
         """Отменён ли запуск (таймаут или повторное нажатие «Обновить»)."""
         return self._cancel.is_set() or run_id != self._run_id
+
+    def _stop_if_cancelled(self, run_id) -> bool:
+        """Если загрузку отменили — сообщить UI и остановить воркер.
+
+        Проверка нужна после каждого сетевого шага: «Отмена» может прийти
+        ровно между завершением скачивания и запуском helper'а.
+        """
+        if not self._cancelled(run_id):
+            return False
+        self._post(run_id, "cancelled", None)
+        return True
 
     def _download_with_ui(self, run_id, url, dest):
         """Скачивание с прогрессом; сам прогресс уходит только в очередь."""
@@ -583,6 +715,11 @@ class _UpdateDialog:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
+        updater.download_file(url, dest, progress_cb=self._progress_cb(run_id))
+        self._post(run_id, "progress", (100, "Загрузка завершена"))
+
+    def _progress_cb(self, run_id):
+        """Функция прогресса для любого скачивания (общая для патча/установщика)."""
         start = time.monotonic()
         last_update = [0.0]
 
@@ -605,8 +742,7 @@ class _UpdateDialog:
 
             self._post(run_id, "progress", (pct, text))
 
-        updater.download_file(url, dest, progress_cb=progress)
-        self._post(run_id, "progress", (100, "Загрузка завершена"))
+        return progress
 
     def _post_progress(self, run_id, got, total):
         """Прогресс обновления плагинов (вызывается из фонового потока)."""
