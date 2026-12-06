@@ -21,6 +21,8 @@ DEFAULTS = {
     "ai_model": "deepseek-flash",
     "ai_thinking": False,
     "ai_scanlines": True,
+    "ai_activity_open": True,
+    "ai_step_limit": 30,
 }
 
 LAYOUTS = {

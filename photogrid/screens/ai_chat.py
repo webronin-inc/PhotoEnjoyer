@@ -29,6 +29,18 @@
 «списано» — разница баланса до/после через ``AiClient.state()``), суммы за
 сессию, список вызванных инструментов и подтверждения за сегодня.
 
+Пункт 6 плана: файлы можно перетащить в ленту или композер (tkdnd). Папка
+разворачивается рекурсивно (до 3 уровней и 20 файлов), дальше действуют те
+же лимиты, что у скрепки: 5 файлов, 25 МБ, поддерживаемые форматы. Ошибки
+показываются строкой-тостом, без модальных окон.
+
+Пункт 7 и дополнения: между лентой и композером живёт сворачиваемая панель
+«АКТИВНОСТЬ» — текущий шаг, таймлайн из событий ``{"type": "tool"}``,
+счётчик шагов ``N / ai_step_limit`` и отдельная строка подагента. При
+достижении лимита шагов движок останавливается, а в ленте появляется
+системная строка «Продолжить?». Под композером — черновая оценка стоимости
+запроса (символы/4, тариф из ``/ai/state``, множитель мышления 2,5).
+
 Конструктор: ``AiChatPanel(parent, p, session, on_back, client=None, *,
 config=None, engine_factory=None, mode=None, mode_file=None, workspace=None,
 home_dir=None, store_dir=None, store_path=None, login=None)``.
@@ -41,6 +53,7 @@ import json
 import math
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -123,6 +136,33 @@ MODEL_PRICE_SUFFIX = "₽ за 1 млн"
 AGENT_HOME_FOLDER = "dsh"
 DEFAULT_WORKSPACE = ("Documents", "Eco Buro System")
 
+# ---- пункт 6: перетаскивание файлов -------------------------------------
+# Тип tkdnd для файлов (строкой, чтобы не тянуть tkinterdnd2 на импорте).
+DND_FILES_TYPE = "DND_Files"
+# Папку разворачиваем не глубже трёх уровней и не больше 20 файлов: иначе
+# случайно брошенная папка с проектом заставила бы читать сотни файлов.
+DND_MAX_FILES = 20
+DND_MAX_DEPTH = 3
+DROP_HINT_TEXT = "Отпустите, чтобы прикрепить"
+
+# ---- пункт 7 и лимит шагов ----------------------------------------------
+# Лимит шагов агента по умолчанию; значение переопределяется конфигом
+# ``ai_step_limit`` (UI читает его при старте окна).
+AGENT_STEP_LIMIT = 30
+# Текст продолжения: повторяем не весь запрос, а просим агента продолжить —
+# сессия DSH уже помнит контекст предыдущего хода.
+CONTINUE_PROMPT = "Продолжи с того же места — лимит шагов увеличен."
+# Предупреждение о большом числе шагов в панели «Активность».
+ACTIVITY_WARN_STEPS = 20
+
+# ---- оценка стоимости до отправки --------------------------------------
+# Черновая оценка: ~4 символа на токен. Картинка не читается на клиенте,
+# поэтому для неё берём номинальный «вес» в символах — только для оценки.
+COST_CHARS_PER_TOKEN = 4
+COST_DEBOUNCE_MS = 300
+COST_THINKING_FACTOR = 2.5
+COST_IMAGE_CHARS = 1200
+
 # Готовые тексты для ошибок движка (в ленте — только человеческие фразы).
 ENGINE_MESSAGES = {
     "engine_missing": ("Не найден движок DeepSeek Harness. Установите DSH "
@@ -161,6 +201,98 @@ def _tool_action(name):
         if low.startswith(prefixes) or any(p in low for p in prefixes):
             return titles
     return ("Вызывает инструмент…", "Выполнил инструмент", "tools")
+
+
+def _activity_title(name, args=None):
+    """Человеческое название шага для панели «Активность».
+
+    Берём то же имя инструмента, что и карточка ленты, но формулируем
+    коротко и по-русски: «Читает файл КП.docx», «Ищет в интернете»,
+    «Пишет файл отчёт.md». Аргументы нужны только для подписи цели.
+    """
+    low = str(name or "").strip().lower()
+    target = ""
+    if isinstance(args, dict):
+        for key in ("path", "file", "filePath", "filename", "pattern",
+                    "query", "command", "url", "task", "description"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                target = _one_line(value, 40)
+                break
+    elif isinstance(args, str):
+        target = _one_line(args, 40)
+    # Длинный путь показываем хвостом: имя файла важнее каталогов.
+    base = re.split(r"[\\/]", target)[-1] if target else ""
+    base = _one_line(base, 32)
+
+    # «Интернет» проверяем раньше поиска: web_search — это не grep.
+    if any(key in low for key in ("web", "fetch", "http", "url", "browse")):
+        return "Ищет в интернете" + (f": {base}" if base else "")
+    if "subagent" in low or "sub-agent" in low:
+        return "Запускает подагента" + (f": {base}" if base else "")
+    if any(key in low for key in ("read", "open", "cat", "view", "head")):
+        return "Читает файл" + (f" {base}" if base else "")
+    if any(key in low for key in ("write", "save", "edit", "create",
+                                  "patch", "append", "mkdir")):
+        return "Пишет файл" + (f" {base}" if base else "")
+    if any(key in low for key in ("ls", "list", "glob", "dir", "tree")):
+        return "Смотрит папку" + (f" {base}" if base else "")
+    if any(key in low for key in ("grep", "find", "scan", "search")):
+        return "Ищет по файлам" + (f": {base}" if base else "")
+    if any(key in low for key in ("run", "bash", "shell", "exec",
+                                  "command", "terminal")):
+        return "Выполняет команду" + (f": {base}" if base else "")
+    if any(key in low for key in ("delete", "remove", "rm")):
+        return "Удаляет файл" + (f" {base}" if base else "")
+    title = str(name or "").strip()
+    return "Вызывает инструмент" + (f": {title}" if title else "")
+
+
+# Признаки подагента в событии инструмента (пункт 7.4): движок может
+# прислать их как в самом событии, так и в ``args``/``result``.
+_SUBAGENT_KEYS = ("subagent", "agentId", "agent_id", "parentSession",
+                  "parent_session", "childSession", "child_session")
+
+
+def _subagent_event_info(event):
+    """Событие инструмента → ``(имя/задача, статус, цвет)`` или ``None``.
+
+    Блок подагента появляется только если в событии есть явный признак:
+    имя инструмента ``subagent``/``team`` или одно из полей ``agentId``,
+    ``agent_id``, ``parentSession``. Обычный вызов инструмента возвращает
+    ``None`` — и в панели ничего не появляется, без ошибок.
+    """
+    if not isinstance(event, dict):
+        return None
+    merged = dict(event)
+    for key in ("args", "data", "result"):
+        value = event.get(key)
+        if isinstance(value, dict):
+            for nested_key, nested_value in value.items():
+                merged.setdefault(nested_key, nested_value)
+    low = str(event.get("name") or event.get("tool") or "").lower()
+    flagged = ("subagent" in low or "sub-agent" in low or low == "team"
+               or any(key in merged for key in _SUBAGENT_KEYS))
+    if not flagged:
+        return None
+    name = ""
+    for key in ("task", "description", "title", "agentId", "agent_id",
+                "subagent", "name"):
+        value = merged.get(key)
+        if isinstance(value, str) and value.strip():
+            name = _one_line(value, 48)
+            break
+    tool_name = str(event.get("name") or "")
+    if name and name == tool_name:
+        name = ""                    # «Подагент: subagent» ничего не говорит
+    phase = str(event.get("phase") or "start").lower()
+    if phase in ("end", "done", "finish"):
+        if _tool_failed(event):
+            return (name or "без имени", "ошибка", "red")
+        return (name or "без имени", "готово", "lime")
+    if phase == "error":
+        return (name or "без имени", "ошибка", "red")
+    return (name or "без имени", "работает", "amber")
 
 
 def _one_line(value, limit=90):
@@ -213,6 +345,62 @@ ATTACH_FILETYPES = [
     ("Изображения", "*.png *.jpg *.jpeg *.webp"),
     ("Все файлы", "*.*"),
 ]
+
+
+def expand_dropped_paths(paths, max_files=DND_MAX_FILES,
+                         max_depth=DND_MAX_DEPTH):
+    """Развернуть пути из drag & drop: файлы и папки → поддерживаемые файлы.
+
+    Папка обходится рекурсивно, но не глубже ``max_depth`` уровней вложенности
+    и не больше ``max_files`` файлов. Возвращает ``(files, skipped)``:
+    ``files`` — найденные файлы поддерживаемых форматов, ``skipped`` —
+    сколько файлов отброшено (неподдерживаемый формат или лимит).
+
+    Функция не читает содержимое файлов — только строит список путей,
+    поэтому её можно звать до проверки лимитов вложений.
+    """
+    found, skipped = [], 0
+
+    def add_file(path):
+        nonlocal skipped
+        if len(found) >= max_files:
+            skipped += 1
+            return
+        if path.suffix.lower() in SUPPORTED_SUFFIXES:
+            found.append(path)
+        else:
+            skipped += 1
+
+    for raw in paths or []:
+        # TkinterDnD отдаёт пути списком; на всякий случай снимаем фигурные
+        # скобки, если событие пришло строкой без splitlist.
+        text = str(raw or "").strip()
+        if text.startswith("{") and text.endswith("}"):
+            text = text[1:-1]
+        if not text:
+            continue
+        target = Path(text).expanduser()
+        try:
+            if target.is_dir():
+                for current, dirs, names in os.walk(target):
+                    dirs.sort()
+                    depth = len(Path(current).relative_to(target).parts)
+                    # На последнем разрешённом уровне дальше не спускаемся,
+                    # но файлы этого уровня ещё берём.
+                    if depth >= max_depth:
+                        dirs[:] = []
+                    for name in sorted(names):
+                        if len(found) >= max_files:
+                            skipped += 1
+                            continue
+                        add_file(Path(current) / name)
+            elif target.is_file():
+                add_file(target)
+            else:
+                skipped += 1
+        except OSError:
+            skipped += 1
+    return found, skipped
 
 
 class AttachmentError(Exception):
@@ -1521,6 +1709,38 @@ class AiChatPanel(tk.Frame):
         self._inspector_open = True
         self._inspector_job = None
 
+        # ---- пункт 6: drag & drop файлов в ленту и композер
+        # DnD включается только на TkinterDnD-корне: на обычном Tk методы
+        # tkdnd недоступны, и окно продолжает работать без перетаскивания.
+        self._dnd_available = False
+        self._dnd_installed = False
+        self._dnd_types = (DND_FILES_TYPE,)
+        self._dnd_bound = set()
+        self._drop_active = False
+
+        # ---- пункт 7: панель «Активность» и лимит шагов
+        # Счётчик шагов живёт в пределах сессии (чата): при переключении чата
+        # он обнуляется. ``_step_limit_base`` — значение из конфига,
+        # ``_agent_step_limit`` — текущий лимит (после «Продолжить» растёт).
+        self._activity_open = True
+        self._step_limit_base = AGENT_STEP_LIMIT
+        self._agent_step_limit = AGENT_STEP_LIMIT
+        self._agent_steps = 0
+        self._agent_limit_hit = False
+        self._activity_steps = []
+        self._activity_running = 0
+        self._activity_current = ""
+        self._activity_phase = "idle"
+        self._activity_subagent = None
+        self._step_limit_row = None
+        self.btn_limit_continue = None
+        self.btn_limit_stop = None
+        self._activity_job = None
+
+        # ---- оценка стоимости до отправки (дополнение к плану)
+        self._cost_job = None
+        self._cost_text = ""
+
         # ---- скан-линии и анимации (пункт 4 плана)
         # Скан-линии включены по умолчанию; состояние живёт в конфиге
         # ``ai_scanlines``. Пульсация точки «Думает…» уважает ``anim_level``:
@@ -1626,6 +1846,16 @@ class AiChatPanel(tk.Frame):
 
         # ---- режим по умолчанию и хранилище
         stored = self._read_mode_state()
+        # Свёрнутость панели «Активность» и лимит шагов — из конфига/ai_mode.
+        saved_activity = stored.get("activity_open")
+        if saved_activity is not None:
+            self._activity_open = bool(saved_activity)
+        try:
+            saved_limit = int(stored.get("step_limit") or AGENT_STEP_LIMIT)
+        except (TypeError, ValueError):
+            saved_limit = AGENT_STEP_LIMIT
+        self._step_limit_base = max(1, saved_limit)
+        self._agent_step_limit = self._step_limit_base
         # Выбор мышления/модели переживает перезапуск окна. None у мышления —
         # «пользователь ещё не выбирал», тогда берём серверный default.
         saved_thinking = stored.get("thinking")
@@ -1764,11 +1994,23 @@ class AiChatPanel(tk.Frame):
         self._build_fallback_banner(center)
         self._build_feed(center)
 
+        # Строка «Отпустите, чтобы прикрепить» — только пока файл тащат над
+        # окном; в обычном состоянии скрыта и места не занимает.
+        self.drop_hint = tk.Label(
+            center, text=DROP_HINT_TEXT, bg=p["bg"], fg=p["cyan"],
+            font=self._mono(8, True), anchor="w")
+        self.drop_hint.grid(row=2, column=0, sticky="ew", padx=self._px(24),
+                            pady=(self._px(2), 0))
+        self.drop_hint.grid_remove()
+
+        # Панель «Активность» — между лентой и композером (пункт 7).
+        self._build_activity(center)
+
         # «Печатает…»: тонкая строка между лентой и композером.
         self.typing = tk.Label(
             center, text="Печатает…", bg=p["bg"], fg=p["cyan"],
             font=self._mono(8), anchor="w")
-        self.typing.grid(row=2, column=0, sticky="w", padx=self._px(24),
+        self.typing.grid(row=4, column=0, sticky="w", padx=self._px(24),
                          pady=(self._px(1), 0))
         self.typing.grid_remove()
 
@@ -1784,9 +2026,11 @@ class AiChatPanel(tk.Frame):
         # Колесо мыши — точечно по зонам: лента, список чатов, «Пульт», поле
         # ввода. Никаких bind_all: колесо над одной зоной не двигает другую.
         self._install_wheel()
+        self._install_dnd()
         self._sync_feed_scrollbar()
         self._sync_chat_scrollbar()
         self._refresh_inspector()
+        self._render_activity()
         self._set_online(False)
 
     # ------------------------------------------------------------- верхняя панель
@@ -2000,7 +2244,10 @@ class AiChatPanel(tk.Frame):
     def _build_feed(self, center):
         """Лента: Canvas с фоном-сеткой, прокруткой и пузырями сообщений."""
         p = self.p
-        holder = tk.Frame(center, bg=p["bg"])
+        # Рамка ленты: в обычном состоянии совпадает с фоном и не видна, при
+        # перетаскивании файла загорается цианом (пункт 6).
+        holder = tk.Frame(center, bg=p["bg"], highlightthickness=2,
+                          highlightbackground=p["bg"], bd=0)
         holder.grid(row=1, column=0, sticky="nsew")
         holder.grid_columnconfigure(0, weight=1)
         holder.grid_rowconfigure(0, weight=1)
@@ -2233,7 +2480,7 @@ class AiChatPanel(tk.Frame):
         self.composer = ai_hud.HudPanel(
             center, self._scale, bg=p["panel"], border=p["border"],
             brackets=True)
-        self.composer.grid(row=3, column=0, sticky="ew", padx=self._px(16),
+        self.composer.grid(row=5, column=0, sticky="ew", padx=self._px(16),
                            pady=(self._px(8), 0))
         # Рамка композера — это и есть «input_frame» для проверок колеса.
         self.input_frame = self.composer
@@ -2355,6 +2602,701 @@ class AiChatPanel(tk.Frame):
         self.notice.grid(row=4, column=0, sticky="ew", pady=(self._px(3), 0))
         self._update_char_count()
 
+        # ---- оценка стоимости до отправки (под композером)
+        self.cost_estimate = tk.Label(
+            center, text="", bg=p["bg"], fg=p["dim"],
+            font=self._mono(7), anchor="w")
+        self.cost_estimate.grid(row=6, column=0, sticky="w",
+                                padx=self._px(20),
+                                pady=(self._px(2), self._px(4)))
+        self.cost_estimate.grid_remove()
+
+    # ------------------------------------------------------- «Активность» (п. 7)
+    def _build_activity(self, center):
+        """Сворачиваемая панель «АКТИВНОСТЬ» между лентой и композером.
+
+        В шапке — заголовок, счётчик шагов ``N / 30`` и кнопка свернуть.
+        В теле: текущий шаг, отдельная строка подагента (появляется только
+        при явных признаках) и таймлайн выполненных шагов. Карточки
+        инструментов остаются в ленте — панель показывает сводку.
+        """
+        p = self.p
+        self.activity = ai_hud.HudPanel(
+            center, self._scale, bg=p["panel"], border=p["border"],
+            brackets=False)
+        self.activity.grid(row=3, column=0, sticky="ew", padx=self._px(16),
+                           pady=(self._px(6), 0))
+        self.activity.grid_columnconfigure(0, weight=1)
+
+        header = tk.Frame(self.activity.content, bg=p["panel"])
+        header.pack(fill=tk.X, padx=self._px(10),
+                    pady=(self._px(5), self._px(2)))
+        self.activity_title = tk.Label(
+            header, text="АКТИВНОСТЬ", bg=p["panel"], fg=p["muted"],
+            font=self._mono(8, True), anchor="w")
+        self.activity_title.pack(side=tk.LEFT)
+        self.activity_counter = tk.Label(
+            header, text=f"0 / {self._agent_step_limit}", bg=p["panel"],
+            fg=p["dim"], font=self._mono(8, True), anchor="e")
+        self.activity_counter.pack(side=tk.RIGHT)
+        self.btn_activity = ai_hud.HudButton(
+            header, self._scale, "СВЕРНУТЬ ▾", self.toggle_activity,
+            variant="subtle", height=self._px(18), padx=6,
+            font=self._mono(7, True), fg=p["muted"], bg=p["panel"])
+        self.btn_activity.pack(side=tk.RIGHT, padx=(0, self._px(8)))
+
+        self.activity_body = tk.Frame(self.activity.content, bg=p["panel"])
+        self.activity_body.pack(fill=tk.X, padx=self._px(10),
+                                pady=(0, self._px(5)))
+
+        # ---- текущий шаг: «Сейчас: Думает» / «Сейчас: Читает файл КП.docx»
+        self.activity_current_row = tk.Frame(self.activity_body, bg=p["panel"])
+        self.activity_current_row.pack(fill=tk.X, pady=(0, self._px(3)))
+        self._activity_dot = tk.Canvas(
+            self.activity_current_row, width=self._px(10),
+            height=self._px(10), bg=p["panel"], highlightthickness=0, bd=0,
+            takefocus=0)
+        self._activity_dot.pack(side=tk.LEFT, padx=(0, self._px(5)))
+        ai_hud.draw_dot(self._activity_dot, self._px(5), self._px(5),
+                        p["dim"], radius=max(2, self._px(2)), glow=False)
+        self.activity_current = tk.Label(
+            self.activity_current_row, text="Сейчас: —", bg=p["panel"],
+            fg=p["muted"], font=self._mono(8), anchor="w")
+        self.activity_current.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # ---- подагент: строка есть в раскладке, но скрыта до события
+        self.subagent_row = tk.Frame(self.activity_body, bg=p["panel"])
+        self._subagent_dot = tk.Canvas(
+            self.subagent_row, width=self._px(10), height=self._px(10),
+            bg=p["panel"], highlightthickness=0, bd=0, takefocus=0)
+        self._subagent_dot.pack(side=tk.LEFT, padx=(0, self._px(5)))
+        self.subagent_label = tk.Label(
+            self.subagent_row, text="", bg=p["panel"], fg=p["amber"],
+            font=self._mono(8), anchor="w")
+        self.subagent_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        # Строку подагента не пакуем: при первом событии она встанет перед
+        # таймлайном (см. _render_subagent).
+
+        # Предупреждение о большом числе шагов: в плане — после 20 шагов.
+        self.activity_warning = tk.Label(
+            self.activity_body, text="", bg=p["panel"], fg=p["amber"],
+            font=self._mono(7), anchor="w")
+        # Лейбл в раскладку не ставим: он появится сам при N > 20.
+
+        # ---- таймлайн: время + шаг + статус, только для чтения
+        self.activity_timeline = tk.Text(
+            self.activity_body, height=6, wrap="none", bd=0, relief="flat",
+            bg=p["panel2"], fg=p["muted"], insertbackground=p["muted"],
+            highlightthickness=1, highlightbackground=p["border"],
+            font=self._mono(8), padx=self._px(6), pady=self._px(3),
+            spacing1=0, spacing3=0, takefocus=0)
+        self.activity_timeline.pack(fill=tk.X)
+        self.activity_timeline.configure(state="disabled")
+        self.activity_timeline.tag_configure("time", foreground=p["dim"])
+        self.activity_timeline.tag_configure("title", foreground=p["muted"])
+        self.activity_timeline.tag_configure("run", foreground=p["amber"])
+        self.activity_timeline.tag_configure("ok", foreground=p["lime"])
+        self.activity_timeline.tag_configure("err", foreground=p["red"])
+        self.activity_timeline.tag_configure("empty", foreground=p["dim"])
+
+        self._apply_activity_open()
+
+    def toggle_activity(self):
+        """Кнопка «Свернуть/Развернуть» панели «Активность»."""
+        return self.set_activity_open(not self._activity_open)
+
+    def set_activity_open(self, opened, *, save=True):
+        """Показать/скрыть тело панели и сохранить выбор в конфиге."""
+        self._activity_open = bool(opened)
+        self._apply_activity_open()
+        if save:
+            self._save_mode_state()
+        return self._activity_open
+
+    def _apply_activity_open(self):
+        """Разложить тело панели по текущему состоянию ``_activity_open``."""
+        if not hasattr(self, "activity_body") or self._closed:
+            return
+        try:
+            if self._activity_open:
+                # Порядок pack важен: тело — после шапки.
+                if self.activity_body.winfo_manager() == "":
+                    self.activity_body.pack(fill=tk.X, padx=self._px(10),
+                                            pady=(0, self._px(5)))
+                self.btn_activity.set_text("СВЕРНУТЬ ▾")
+            else:
+                self.activity_body.pack_forget()
+                self.btn_activity.set_text("РАЗВЕРНУТЬ ▸")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _render_activity(self):
+        """Перерисовать счётчик, текущий шаг, подагента и таймлайн."""
+        if self._closed or not hasattr(self, "activity_counter"):
+            return
+        p = self.p
+        steps = int(self._agent_steps)
+        limit = max(1, int(self._agent_step_limit))
+        if steps >= limit:
+            counter_color = p["red"]
+        elif steps > ACTIVITY_WARN_STEPS:
+            counter_color = p["amber"]
+        else:
+            counter_color = p["dim"]
+        try:
+            self.activity_counter.configure(text=f"{steps} / {limit}",
+                                            fg=counter_color)
+        except tk.TclError:
+            return
+
+        # Текущий шаг: инструмент важнее общей фазы хода.
+        current = self._activity_current
+        if not current and self._agent_busy:
+            current = {"thinking": "Думает", "answering": "Отвечает",
+                       "retrying": "Перезапускает движок",
+                       "approval": "Ждёт подтверждения"}.get(
+                           self._activity_phase, "Работает")
+        if not current and self._agent_limit_hit:
+            current = f"Лимит шагов: {limit}"
+        if not current and steps:
+            current = "Готов"
+        # Больше 20 шагов (но лимит ещё не достигнут) — предупреждаем:
+        # возможно, агент зациклился на чтении/поиске.
+        try:
+            if ACTIVITY_WARN_STEPS < steps < limit:
+                self.activity_warning.configure(
+                    text=f"Шагов больше {ACTIVITY_WARN_STEPS} — проверьте, "
+                         f"не зациклился ли агент.")
+                if self.activity_warning.winfo_manager() == "":
+                    self.activity_warning.pack(
+                        fill=tk.X, pady=(0, self._px(2)),
+                        before=self.activity_timeline)
+            else:
+                self.activity_warning.pack_forget()
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.activity_current.configure(
+                text="Сейчас: " + (current or "—"),
+                fg=(p["cyan"] if self._agent_busy else p["muted"]))
+            ai_hud.draw_dot(
+                self._activity_dot, self._px(5), self._px(5),
+                (p["red"] if self._agent_limit_hit else
+                 p["cyan"] if self._agent_busy else p["dim"]),
+                radius=max(2, self._px(2)), glow=False)
+        except (tk.TclError, AttributeError):
+            pass
+
+        self._render_activity_timeline()
+
+    def _render_activity_timeline(self):
+        """Таймлайн: ``12:04:33  Читает файл КП.docx  готово``."""
+        widget = getattr(self, "activity_timeline", None)
+        if widget is None:
+            return
+        p = self.p
+        symbols = {"run": "…", "ok": "✓", "error": "✗"}
+        words = {"run": "выполняется", "ok": "готово", "error": "ошибка"}
+        try:
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            if not self._activity_steps:
+                empty = ("Пока нет шагов — запустите агента."
+                         if self._mode == MODE_AGENT else
+                         "Шаги инструментов появятся в режиме «Агент».")
+                widget.insert("end", empty + "\n", "empty")
+            for step in self._activity_steps[-80:]:
+                status = str(step.get("status") or "run")
+                tag = {"run": "run", "ok": "ok",
+                       "error": "err"}.get(status, "title")
+                try:
+                    clock = time.strftime(
+                        "%H:%M:%S", time.localtime(float(step.get("ts") or 0)))
+                except (TypeError, ValueError, OSError):
+                    clock = "--:--:--"
+                widget.insert("end", f"{clock}  ", "time")
+                widget.insert("end", str(step.get("title") or "шаг"), "title")
+                widget.insert("end",
+                              f"  {symbols.get(status, '·')} "
+                              f"{words.get(status, status)}\n", tag)
+            widget.configure(state="disabled")
+            widget.see("end")
+        except tk.TclError:
+            pass
+        try:
+            widget.configure(highlightbackground=(
+                p["red"] if self._agent_limit_hit else p["border"]))
+        except tk.TclError:
+            pass
+
+    def _start_activity_step(self, name, args=None):
+        """Инструмент начался: добавить шаг в таймлайн и посчитать его."""
+        if self._closed:
+            return
+        title = _activity_title(name, args)
+        self._activity_steps.append({
+            "ts": time.time(), "name": str(name or "tool"),
+            "title": title, "status": "run", "result": ""})
+        self._activity_steps = self._activity_steps[-200:]
+        self._agent_steps += 1
+        self._activity_running += 1
+        self._activity_current = title
+        self._render_activity()
+        self._schedule_feed_scroll()
+        # Лимит шагов: 30-й (или настроенный) шаг останавливает движок и
+        # спрашивает, продолжать ли (см. _hit_step_limit).
+        if (self._agent_busy and not self._agent_limit_hit
+                and self._agent_steps >= self._agent_step_limit):
+            self._hit_step_limit()
+
+    def _finish_activity_step(self, name, failed=False, result=None):
+        """Инструмент завершился: закрыть шаг, обновить статус и счётчик."""
+        if self._closed:
+            return
+        step = None
+        for candidate in reversed(self._activity_steps):
+            if (candidate.get("status") == "run"
+                    and candidate.get("name") == str(name or "tool")):
+                step = candidate
+                break
+        if step is None:
+            # Конец без старта: событие не теряем и считаем шагом.
+            step = {"ts": time.time(), "name": str(name or "tool"),
+                    "title": _activity_title(name), "status": "run",
+                    "result": ""}
+            self._activity_steps.append(step)
+            self._agent_steps += 1
+        step["status"] = "error" if failed else "ok"
+        step["result"] = _one_line(result, 60) if result else ""
+        self._activity_running = max(0, self._activity_running - 1)
+        if self._activity_running == 0 and not self._agent_limit_hit:
+            # Инструмент закончился — снова фаза хода, а не название шага.
+            self._activity_current = ""
+        self._render_activity()
+        self._schedule_feed_scroll()
+
+    def _render_subagent(self):
+        """Показать строку «Подагент: <задача> · <статус>» (если есть)."""
+        info = self._activity_subagent
+        if not info or self._closed:
+            return
+        p = self.p
+        color = {"amber": p["amber"], "lime": p["lime"],
+                 "red": p["red"]}.get(str(info.get("color")), p["amber"])
+        try:
+            self.subagent_label.configure(
+                text=f"Подагент: {info.get('name') or 'без имени'} · "
+                     f"{info.get('status') or 'работает'}",
+                fg=color)
+            ai_hud.draw_dot(self._subagent_dot, self._px(5), self._px(5),
+                            color, radius=max(2, self._px(2)), glow=False)
+            if self.subagent_row.winfo_manager() == "":
+                self.subagent_row.pack(
+                    fill=tk.X, pady=(0, self._px(3)),
+                    before=self.activity_timeline)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _hide_subagent(self):
+        """Скрыть строку подагента (сброс сессии)."""
+        self._activity_subagent = None
+        try:
+            self.subagent_row.pack_forget()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _apply_subagent_event(self, event):
+        """Событие инструмента с признаками подагента → отдельная строка."""
+        info = _subagent_event_info(event)
+        if info is None:
+            return False
+        name, status, color = info
+        self._activity_subagent = {"name": name, "status": status,
+                                   "color": color}
+        self._render_subagent()
+        return True
+
+    def _reset_agent_activity(self):
+        """Обнулить счётчик и таймлайн (новый чат = новая сессия)."""
+        self._agent_steps = 0
+        self._agent_step_limit = max(1, int(self._step_limit_base))
+        self._agent_limit_hit = False
+        self._activity_steps = []
+        self._activity_running = 0
+        self._activity_current = ""
+        self._activity_phase = "idle"
+        self._step_limit_row = None
+        self.btn_limit_continue = None
+        self.btn_limit_stop = None
+        self._hide_subagent()
+        self._render_activity()
+
+    # -------------------------------------------------- лимит шагов агента
+    def _show_step_limit_row(self, force=False):
+        """Системная строка «Достигнут лимит N шагов. Продолжить?».
+
+        ``force=True`` — новый лимит после «Продолжить»: старая строка уже
+        с погашенными кнопками, поэтому рисуем новую с актуальным числом.
+        """
+        if self._step_limit_row is not None and not force:
+            return self._step_limit_row
+        p = self.p
+        limit = max(1, int(self._agent_step_limit))
+        row = tk.Frame(self.feed_inner, bg=p["bg"])
+        row.pack(fill=tk.X, padx=self._px(18), pady=self._px(2))
+        label = tk.Label(
+            row, text=f"Достигнут лимит {limit} шагов. Продолжить?",
+            bg=p["bg"], fg=p["amber"], font=self._mono(9), anchor="w",
+            justify="left")
+        label.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                   padx=(self._px(6), self._px(8)))
+        btn_stop = ai_hud.HudButton(
+            row, self._scale, "ОСТАНОВИТЬСЯ", self._dismiss_step_limit,
+            variant="danger", height=self._px(26), padx=10,
+            font=self._mono(7, True), fg=p["red"], bg=p["bg"])
+        btn_stop.pack(side=tk.RIGHT)
+        btn_continue = ai_hud.HudButton(
+            row, self._scale, "ПРОДОЛЖИТЬ",
+            lambda: self._continue_after_step_limit(row),
+            variant="primary", height=self._px(26), padx=12,
+            font=self._mono(7, True), bg=p["bg"])
+        btn_continue.pack(side=tk.RIGHT, padx=(0, self._px(6)))
+        row.buttons = (btn_continue, btn_stop)
+        row.label = label
+        self._step_limit_row = row
+        self.btn_limit_continue = btn_continue
+        self.btn_limit_stop = btn_stop
+        if self._dnd_installed:
+            self._register_drop_target(row)
+        self._schedule_feed_scroll()
+        return row
+
+    def _hit_step_limit(self):
+        """Достигнут лимит шагов: остановить движок и спросить пользователя."""
+        if self._agent_limit_hit or self._closed:
+            return False
+        self._agent_limit_hit = True
+        self._activity_current = f"Лимит шагов: {self._agent_step_limit}"
+        self._show_step_limit_row(force=True)
+        self._render_activity()
+        self._agent_set_status(
+            f"Лимит шагов: {self._agent_step_limit}", self.p["amber"])
+        # stop() гасит рантайм; окно при этом сразу разблокирует ввод.
+        self.stop_agent()
+        return True
+
+    def _continue_after_step_limit(self, row=None):
+        """«ПРОДОЛЖИТЬ»: поднять лимит ещё на шаг-базу и возобновить агента."""
+        if self._closed:
+            return False
+        # stop() гасит рантайм в фоне: не плодим второй движок на той же
+        # папке home, а мягко повторяем клик через мгновение.
+        stop_thread = self._agent_stop_thread
+        if stop_thread is not None and stop_thread.is_alive():
+            self._flash_notice("Агент останавливается, подождите секунду.")
+            try:
+                self.after(300, lambda r=row: self._continue_after_step_limit(r))
+            except tk.TclError:
+                pass
+            return False
+        row = row if row is not None else self._step_limit_row
+        if row is not None:
+            try:
+                for button in getattr(row, "buttons", ()):
+                    button.set_enabled(False)
+                row.label.configure(
+                    text=f"Лимит увеличен до "
+                         f"{self._agent_step_limit + self._step_limit_base} "
+                         f"шагов — продолжаю.")
+            except (tk.TclError, AttributeError):
+                pass
+        self._agent_step_limit += max(1, int(self._step_limit_base))
+        self._agent_limit_hit = False
+        self._activity_current = "Продолжает после лимита"
+        self._render_activity()
+        self._flash_notice(
+            f"Лимит шагов увеличен до {self._agent_step_limit}.")
+        if self._agent_busy or self.busy or self.blocked:
+            return True
+        self._last_prompt = CONTINUE_PROMPT
+        self._start_agent_job(CONTINUE_PROMPT)
+        return True
+
+    def _dismiss_step_limit(self, row=None):
+        """«ОСТАНОВИТЬСЯ»: оставить ход остановленным, кнопки погасить."""
+        row = row if row is not None else self._step_limit_row
+        if row is not None:
+            try:
+                for button in getattr(row, "buttons", ()):
+                    button.set_enabled(False)
+                row.label.configure(text="Ход остановлен на лимите шагов.")
+            except (tk.TclError, AttributeError):
+                pass
+        self._agent_current_after_stop()
+        return False
+
+    def _agent_current_after_stop(self):
+        """Подпись текущего шага после остановки."""
+        self._activity_current = ""
+        self._render_activity()
+        if not self._agent_busy:
+            self._agent_set_status("Остановлено", self.p["warning"])
+
+    # ------------------------------------------------------ стоимость (доп.)
+    def _cost_chars(self):
+        """Символы запроса для грубой оценки: текст поля + текст вложений."""
+        try:
+            chars = len(self._input_value())
+        except (tk.TclError, AttributeError):
+            chars = 0
+        for att in self._pending_attachments or []:
+            if not isinstance(att, dict):
+                continue
+            if att.get("kind") == "image":
+                chars += COST_IMAGE_CHARS       # картинка — номинальный вес
+            else:
+                chars += len(str(att.get("text") or ""))
+        return max(0, chars)
+
+    def _cost_estimate_text(self):
+        """Строка «≈ N t · X ₽» (с пометкой мышления) или пустая строка."""
+        chars = self._cost_chars()
+        if chars <= 0:
+            return ""
+        try:
+            tokens = max(1, int(round(chars / float(COST_CHARS_PER_TOKEN))))
+        except (TypeError, ValueError, ZeroDivisionError):
+            tokens = 0
+        thinking = bool(getattr(self, "_thinking", False))
+        if thinking:
+            tokens = max(1, int(round(tokens * COST_THINKING_FACTOR)))
+        try:
+            tariff = float(getattr(self, "rub_per_million", 150) or 0)
+        except (TypeError, ValueError):
+            tariff = 0.0
+        rub = tokens * tariff / 1_000_000.0
+        rub_text = format_rub(rub)
+        if rub > 0 and rub_text in ("0", "0,0"):
+            rub_text = "<0,1"
+        text = f"≈ {format_number(tokens)} t · {rub_text} ₽"
+        if thinking:
+            text += " (с мышлением)"
+        return text
+
+    def _schedule_cost_estimate(self):
+        """Пересчитать оценку после паузы 300 мс (не на каждый символ)."""
+        if self._closed:
+            return
+        job, self._cost_job = self._cost_job, None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            self._cost_job = self.after(COST_DEBOUNCE_MS,
+                                        self._render_cost_estimate)
+        except tk.TclError:
+            self._cost_job = None
+
+    def _render_cost_estimate(self):
+        """Показать/скрыть строку оценки стоимости под композером."""
+        self._cost_job = None
+        if self._closed:
+            return
+        text = self._cost_estimate_text()
+        self._cost_text = text
+        widget = getattr(self, "cost_estimate", None)
+        if widget is None:
+            return
+        try:
+            if text:
+                widget.configure(text=text)
+                widget.grid()
+            else:
+                widget.grid_remove()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------ drag & drop (п. 6)
+    def _install_dnd(self):
+        """Зарегистрировать ленту и композер как drop-цели (если tkdnd есть)."""
+        if self._dnd_installed or self._closed:
+            return False
+        try:
+            # Импорт нужен ради константы и методов BaseWidget. Пакет tkdnd
+            # подгружаем в текущий Tk-корень сами: для приёма файлов не важно,
+            # создан ли он через TkinterDnD.Tk или обычным tk.Tk.
+            from tkinterdnd2 import TkinterDnD
+            TkinterDnD._require(self.winfo_toplevel())
+        except Exception:
+            self._dnd_available = False
+            self._dnd_installed = True
+            return False
+        self._dnd_types = (DND_FILES_TYPE,)
+        probe = getattr(self, "feed_holder", None)
+        try:
+            # Первую регистрацию делаем без «глушения» ошибок: если tkdnd не
+            # поднялся, DnD должен быть выключен, а не притворяться живым.
+            probe.drop_target_register(*self._dnd_types)
+            probe.dnd_bind("<<Drop>>", self._on_drop)
+            probe.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+            probe.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+            self._dnd_bound.add(str(probe))
+            self._dnd_available = True
+        except (tk.TclError, AttributeError):
+            self._dnd_available = False
+            self._dnd_installed = True
+            return False
+        for widget in (getattr(self, "feed_holder", None),
+                       getattr(self, "composer", None)):
+            if widget is not None:
+                self._register_drop_target(widget)
+        self._dnd_installed = True
+        return self._dnd_available
+
+    def _register_drop_target(self, widget):
+        """Повесить приём файлов на ``widget`` и всех его потомков.
+
+        tkdnd доставляет события конкретному виджету под курсором и не
+        всплывает к родителю, поэтому Label внутри пузыря без регистрации
+        «съел» бы перетаскивание. Обходим дерево итеративно (без глубокой
+        рекурсии) и запоминаем уже привязанные виджеты.
+        """
+        if widget is None or self._closed:
+            return
+        stack = [widget]
+        while stack:
+            current = stack.pop()
+            try:
+                key = str(current)
+            except tk.TclError:
+                continue
+            if key not in self._dnd_bound:
+                self._dnd_bound.add(key)
+                try:
+                    current.drop_target_register(*self._dnd_types)
+                    current.dnd_bind("<<Drop>>", self._on_drop)
+                    current.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                    current.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+                except (tk.TclError, AttributeError):
+                    continue
+            try:
+                stack.extend(current.winfo_children())
+            except tk.TclError:
+                continue
+
+    def _on_drop_enter(self, _event=None):
+        """Курсор с файлами вошёл в drop-зону: подсветка и подсказка."""
+        self._set_drop_active(True)
+        return "copy"          # tkdnd ждёт действие, иначе drop не примут
+
+    def _on_drop_leave(self, _event=None):
+        """Курсор ушёл из drop-зоны: вернуть обычную рамку."""
+        self._set_drop_active(False)
+        return None
+
+    def _set_drop_active(self, active):
+        """Включить/выключить циановую подсветку ленты и композера."""
+        active = bool(active and not self._closed)
+        if active == self._drop_active:
+            return
+        self._drop_active = active
+        try:
+            if active:
+                self.composer.set_glow(self.p["cyan"])
+                self.feed_holder.configure(
+                    highlightbackground=self.p["cyan"])
+                self.drop_hint.grid()
+            else:
+                # Композер мог быть в фокусе — тогда возвращаем не пустую
+                # рамку, а обычное циановое свечение поля ввода.
+                focused = False
+                try:
+                    focused = self.focus_get() is self.input
+                except (tk.TclError, AttributeError):
+                    focused = False
+                if focused:
+                    self.composer.set_glow(self.p["cyan"])
+                else:
+                    self.composer.clear_glow()
+                    self.composer.set_border(
+                        ai_hud.mix(ai_hud.mode_color(self._mode),
+                                   self.p["border"], 0.45))
+                self.feed_holder.configure(
+                    highlightbackground=self.p["bg"])
+                self.drop_hint.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _on_drop(self, event):
+        """Файлы брошены: развернуть папки, проверить лимиты и прикрепить."""
+        self._set_drop_active(False)
+        if self._closed:
+            return "copy"
+        data = getattr(event, "data", "")
+        if isinstance(data, (list, tuple)):
+            items = [str(item) for item in data]
+        else:
+            text = str(data or "")
+            try:
+                items = list(self.tk.splitlist(text))
+            except (tk.TclError, ValueError):
+                items = [text] if text else []
+            # Один путь с пробелами без фигурных скобок Tcl разрежет на части:
+            # если исходная строка существует как файл, считаем её одним путём.
+            if len(items) > 1 and text and not text.lstrip().startswith("{"):
+                try:
+                    if Path(text).expanduser().exists():
+                        items = [text]
+                except OSError:
+                    pass
+        self._attach_dropped_paths(items)
+        return "copy"
+
+    def _attach_dropped_paths(self, items):
+        """Прикрепить пути из drop-события с теми же лимитами, что у скрепки."""
+        if not items:
+            return [], []
+        if self.blocked or self.busy or self._agent_busy:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return [], ["busy"]
+        files, skipped = expand_dropped_paths(items)
+        if not files:
+            self._flash_notice(
+                "Поддерживаемые файлы не найдены. Можно прикрепить txt, md, "
+                "json, csv, py, log, docx, pdf, png, jpg, jpeg или webp.")
+            return [], ["unsupported"]
+        added, errors = [], []
+        for path in files:
+            if len(self._pending_attachments) >= ATTACH_MAX_FILES:
+                errors.append(
+                    f"Можно прикрепить не больше {ATTACH_MAX_FILES} файлов.")
+                break
+            try:
+                added.append(append_attachment(self._pending_attachments, path))
+            except AttachmentError as exc:
+                errors.append(str(exc))
+            except Exception as exc:       # noqa: BLE001 - drop не должен падать
+                errors.append(
+                    f"Не удалось прикрепить «{Path(path).name}»: {exc}")
+        self._render_pending_attachments()
+        # Итог одним тостом: ошибки/пропуски не открывают модальных окон.
+        parts = []
+        if added:
+            parts.append(f"Прикреплено файлов: {len(added)}.")
+            if len(files) > len(added):
+                parts.append(f"Найдено файлов: {len(files)}.")
+        if errors:
+            parts.append(" ".join(dict.fromkeys(errors[:2])))
+        if skipped:
+            parts.append(f"Пропущено файлов: {skipped}.")
+        if parts:
+            self._flash_notice(" ".join(parts)[:240])
+        self._update_char_count()
+        self._schedule_cost_estimate()
+        return added, errors
+
     def _on_input_focus(self, _event=None):
         try:
             # Двухслойное свечение рамки + магентовая кнопка отправки:
@@ -2376,6 +3318,7 @@ class AiChatPanel(tk.Frame):
 
     def _on_input_key(self, _event=None):
         self._update_char_count()
+        self._schedule_cost_estimate()
 
     def _update_char_count(self, value=None):
         """Счётчик символов в правом краю композера."""
@@ -3001,6 +3944,8 @@ class AiChatPanel(tk.Frame):
         self._close_engine()
         self._render_thinking_controls()
         self._refresh_inspector()
+        # Оценка стоимости учитывает множитель мышления — пересчитать.
+        self._schedule_cost_estimate()
         self._flash_notice(
             "Глубокое мышление включено." if value
             else "Глубокое мышление выключено.")
@@ -3075,6 +4020,9 @@ class AiChatPanel(tk.Frame):
                                     else (ids[0] if ids else ""))
         self._render_models()
         self._render_thinking_controls()
+        # Тариф и множитель мышления могли измениться — оценка стоимости
+        # должна обновиться, даже если текст уже введён.
+        self._schedule_cost_estimate()
 
     def _log_thinking_locked(self):
         """Предупреждение в engine.log: мышление выключено администратором."""
@@ -3742,6 +4690,8 @@ class AiChatPanel(tk.Frame):
         self._tool_cards = []
         self._agent_text_widget = None
         self._agent_streamed = False
+        # Новый чат — новая сессия: шаги, лимит и подагент начинаются с нуля.
+        self._reset_agent_activity()
         try:
             self.feed_grid.lower()
         except (tk.TclError, AttributeError):
@@ -4011,6 +4961,8 @@ class AiChatPanel(tk.Frame):
         """Чипы «📎 имя (размер)» с крестиком над полем ввода."""
         if not hasattr(self, "attach_bar") or self._closed:
             return
+        # Стоимость зависит от вложений — пересчитываем после паузы.
+        self._schedule_cost_estimate()
         p = self.p
         try:
             for child in self.attach_bar.winfo_children():
@@ -4073,7 +5025,11 @@ class AiChatPanel(tk.Frame):
                          "workspace": self._config.get("ai_workspace"),
                          "thinking": self._config.get("ai_thinking"),
                          "model": self._config.get("ai_model"),
-                         "inspector_open": self._config.get("ai_inspector_open")}
+                         "inspector_open": self._config.get("ai_inspector_open"),
+                         "activity_open": self._config.get(
+                             "ai_activity_open", True),
+                         "step_limit": self._config.get(
+                             "ai_step_limit", AGENT_STEP_LIMIT)}
                 approvals = self._config.get("ai_approvals")
                 if approvals is not None:
                     state["approvals"] = approvals
@@ -4090,7 +5046,9 @@ class AiChatPanel(tk.Frame):
                    "approvals": dict(self._approvals),
                    "thinking": thinking,
                    "model": str(self._selected_model or ""),
-                   "inspector_open": bool(self._inspector_open)}
+                   "inspector_open": bool(self._inspector_open),
+                   "activity_open": bool(self._activity_open),
+                   "step_limit": int(self._step_limit_base)}
         if self._config is not None:
             try:
                 self._config["ai_mode"] = self._mode
@@ -4099,6 +5057,8 @@ class AiChatPanel(tk.Frame):
                 self._config["ai_thinking"] = thinking
                 self._config["ai_model"] = str(self._selected_model or "")
                 self._config["ai_inspector_open"] = bool(self._inspector_open)
+                self._config["ai_activity_open"] = bool(self._activity_open)
+                self._config["ai_step_limit"] = int(self._step_limit_base)
                 self._config.save()
                 return
             except Exception:
@@ -4135,6 +5095,7 @@ class AiChatPanel(tk.Frame):
         self._update_workspace_label()
         self._update_statusbar()
         self._refresh_inspector()
+        self._render_activity()
         try:
             self.after_idle(lambda m=mode: self._show_chat_section(m))
         except tk.TclError:
@@ -4503,9 +5464,15 @@ class AiChatPanel(tk.Frame):
             self._disarm_agent_watchdog()
             if self._runtime_state != "ОШИБКА":
                 self._runtime_state = "OK"
+            # «Активность»: ход закончился — текущий шаг «Готов». После
+            # лимита шагов подпись не трогаем: там своё сообщение.
+            self._activity_phase = "idle"
+            if not self._activity_running and not self._agent_limit_hit:
+                self._activity_current = "Готов" if self._agent_steps else ""
         self._update_statusbar()
         self._update_send_state()
         self._refresh_inspector()
+        self._render_activity()
 
     # ------------------------------------------------- страховка от зависания
     def _arm_agent_watchdog(self):
@@ -4670,6 +5637,16 @@ class AiChatPanel(tk.Frame):
         if phase in ("thinking", "answering"):
             # Любая активность сервера снимает «slow»-приписку.
             self._agent_slow = False
+        # Панель «Активность»: инструмент важнее фазы, поэтому подпись
+        # текущего шага меняем только когда ни один инструмент не выполняется.
+        self._activity_phase = phase
+        if not self._activity_running:
+            self._activity_current = {
+                "thinking": "Думает", "answering": "Отвечает",
+                "retrying": "Перезапускает движок",
+                "approval": "Ждёт подтверждения",
+                "idle": "Готов", "done": "Готов"}.get(phase, "")
+            self._render_activity()
         self._agent_status_render()
         self._arm_agent_tick()
 
@@ -4855,10 +5832,20 @@ class AiChatPanel(tk.Frame):
             self._agent_on_tool(event)
 
     def _agent_on_tool(self, event):
-        """Вызов инструмента → карточка в ленте (старт и конец)."""
+        """Вызов инструмента → карточка в ленте (старт и конец).
+
+        Параллельно обновляем панель «Активность»: карточка показывает
+        подробности в ленте, панель — короткую сводку и счётчик шагов.
+        События подагента в ленту карточкой не попадают — для них есть
+        отдельная строка «Подагент: …» (пункт 7.4).
+        """
         if self._agent_busy and self._agent_phase == "thinking":
             # Первый инструмент — тоже начало ответа.
             self._agent_begin_phase("answering")
+        # Признаки подагента проверяем до карточки и счётчика шагов.
+        if self._apply_subagent_event(event):
+            self._schedule_feed_scroll()
+            return
         phase = str(event.get("phase") or "start").lower()
         name = str(event.get("name") or event.get("tool") or "tool")
         args = event.get("args")
@@ -4868,9 +5855,13 @@ class AiChatPanel(tk.Frame):
                 self._count_tool(name)
                 card = _ToolCard(self, name, args, phase="start")
                 self._bind_wheel(card.frame, "feed")
+                if self._dnd_installed:
+                    self._register_drop_target(card.frame)
                 self._tool_cards.append(card)
             failed = phase == "error" or _tool_failed(event)
             card.finish(event.get("result"), error=failed)
+            self._finish_activity_step(name, failed=failed,
+                                       result=event.get("result"))
         else:
             # Текст после инструмента — новый пузырь; предыдущий закрываем.
             self._finish_stream_bubble()
@@ -4878,7 +5869,10 @@ class AiChatPanel(tk.Frame):
             self._count_tool(name)
             card = _ToolCard(self, name, args, phase="start")
             self._bind_wheel(card.frame, "feed")
+            if self._dnd_installed:
+                self._register_drop_target(card.frame)
             self._tool_cards.append(card)
+            self._start_activity_step(name, args)
         if self._agent_busy and self._agent_phase == "thinking":
             self._agent_status_render()
         self._schedule_feed_scroll()
@@ -5073,6 +6067,11 @@ class AiChatPanel(tk.Frame):
             thread.start()
         self._agent_set_busy(False)
         self._agent_set_status("Остановлено", self.p["warning"])
+        # Ручная остановка: в «Активности» так и пишем (лимит шагов ставит
+        # свою подпись и сюда не попадает).
+        if not self._agent_limit_hit:
+            self._activity_current = "Остановлено"
+            self._render_activity()
         self._flash_notice("Агент остановлен.")
 
     def retry_agent(self):
@@ -5478,6 +6477,9 @@ class AiChatPanel(tk.Frame):
                          attachments=attachments, ts=ts)
         # Новый пузырь — новая зона колеса: подписываем его и всех детей.
         self._bind_wheel(getattr(bubble, "frame", None), "feed")
+        # ...и новая drop-зона: файл можно бросить прямо на текст сообщения.
+        if self._dnd_installed:
+            self._register_drop_target(getattr(bubble, "frame", None))
         self.after_idle(self._scroll_to_bottom)
         self._schedule_feed_geometry()
         return bubble.text_widget
@@ -6020,6 +7022,8 @@ class AiChatPanel(tk.Frame):
             self.input.delete("1.0", "end")
         except tk.TclError:
             pass
+        # Поле опустело — оценка стоимости должна исчезнуть (с задержкой).
+        self._schedule_cost_estimate()
 
     def _on_return(self, _event=None):
         # Пока идёт ход (агент или серверный чат), Enter ничего не отправляет:
@@ -6349,7 +7353,8 @@ class AiChatPanel(tk.Frame):
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
                      "_agent_job", "_agent_ui_job", "_agent_tick_job",
                      "_grid_job", "_geometry_job", "_inspector_job",
-                     "_pulse_job", "_scroll_job"):
+                     "_pulse_job", "_scroll_job", "_cost_job",
+                     "_activity_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:

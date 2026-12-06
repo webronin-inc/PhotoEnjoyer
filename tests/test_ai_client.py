@@ -361,7 +361,8 @@ from photogrid.screens import ai_chat                              # noqa: E402
 from photogrid.screens.ai_chat import (                             # noqa: E402
     MODE_AGENT, MODE_CHAT, AiChatPanel, AttachmentError,
     agent_content_blocks, agent_prompt, append_attachment,
-    attachment_chip_text, compose_chat_text, load_attachment,
+    attachment_chip_text, compose_chat_text, expand_dropped_paths,
+    load_attachment,
 )
 from photogrid.screens import ai_hud                                # noqa: E402
 from photogrid.screens.ai_hud import HUD                            # noqa: E402
@@ -3056,4 +3057,372 @@ def test_approval_dialog_hud_chip_args_and_enter(root, tmp_path):
         root.withdraw()
     except tk.TclError:
         pass
+    panel.destroy()
+
+# ============================================================ пункт 6: DnD
+def _write_drop_file(path, text="данные"):
+    """Создать маленький поддерживаемый файл для drop-тестов."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_drop_expands_folders_depth_and_caps(tmp_path):
+    """Папка: рекурсивно, не глубже 3 уровней, не больше 20 файлов."""
+    folder = tmp_path / "Папка с файлами"
+    (folder / "sub" / "sub2" / "sub3" / "sub4").mkdir(parents=True)
+    _write_drop_file(folder / "one.txt", "a")
+    _write_drop_file(folder / "sub" / "two.md", "b")
+    _write_drop_file(folder / "sub" / "sub2" / "sub3" / "three.py", "c")
+    _write_drop_file(folder / "sub" / "sub2" / "sub3" / "sub4" / "deep.txt", "d")
+    (folder / "skip.exe").write_bytes(b"x")
+
+    files, skipped = expand_dropped_paths([folder])
+    names = sorted(path.name for path in files)
+    assert names == ["one.txt", "three.py", "two.md"]
+    assert skipped == 1                      # .exe не поддерживается
+
+    bulk = tmp_path / "bulk"
+    for index in range(25):
+        _write_drop_file(bulk / f"f{index:02d}.txt", "x")
+    files, skipped = expand_dropped_paths([bulk])
+    assert len(files) == 20 and skipped >= 5  # лимит 20 файлов
+
+
+def test_drop_event_attaches_multiple_files_and_folder(root, tmp_path):
+    """Событие drop с несколькими путями и папкой (пути в фигурных скобках)."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    spaced = _write_drop_file(tmp_path / "имя с пробелом.txt", "текст")
+    folder = tmp_path / "вложенная папка"
+    _write_drop_file(folder / "вложенный.txt", "данные")
+    data = "{" + str(spaced) + "} {" + str(folder) + "}"
+
+    assert panel._on_drop(SimpleNamespace(data=data)) == "copy"
+    names = [att["name"] for att in panel._pending_attachments]
+    assert "имя с пробелом.txt" in names
+    assert "вложенный.txt" in names
+    assert panel.attach_bar.winfo_manager() != ""       # чипы появились
+    assert "Прикреплено файлов: 2" in panel.notice.cget("text")
+    panel.destroy()
+
+
+def test_drop_respects_attachment_limits_and_toast(root, tmp_path):
+    """Как у скрепки: 5 файлов и 25 МБ; ошибки — строкой, без диалогов."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    folder = tmp_path / "много"
+    for index in range(7):
+        _write_drop_file(folder / f"file{index}.txt", "x")
+    bad = tmp_path / "bad.exe"
+    bad.write_bytes(b"x")
+
+    added, errors = panel._attach_dropped_paths([str(folder), str(bad)])
+    assert len(added) == 5
+    assert len(panel._pending_attachments) == 5
+    notice = panel.notice.cget("text")
+    assert "не больше 5" in notice
+    assert "Пропущено файлов: 1" in notice
+    panel.destroy()
+
+
+def test_drop_enter_highlights_and_shows_hint(root):
+    """<<DropEnter>>: циановая рамка ленты/композера и подсказка."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    assert panel._on_drop_enter(SimpleNamespace()) == "copy"
+    assert panel._drop_active
+    assert panel.drop_hint.winfo_manager() == "grid"
+    assert panel.drop_hint.cget("text") == "Отпустите, чтобы прикрепить"
+    assert panel.feed_holder.cget("highlightbackground") == panel.p["cyan"]
+    assert panel.composer._glow == panel.p["cyan"]
+    # <<DropLeave>> возвращает обычную рамку и прячет подсказку.
+    panel._on_drop_leave(SimpleNamespace())
+    assert not panel._drop_active
+    assert panel.drop_hint.winfo_manager() == ""
+    assert panel.feed_holder.cget("highlightbackground") == panel.p["bg"]
+    panel.destroy()
+
+
+def test_dnd_registers_feed_composer_and_children(root):
+    """Drop-цель — не только лента, но и Label/Text внутри пузырей."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    assert panel._dnd_installed
+    assert panel._dnd_available
+    bound = panel._dnd_bound
+    assert str(panel.feed_holder) in bound
+    assert str(panel.feed_canvas) in bound
+    assert str(panel.composer) in bound
+    assert str(panel.input) in bound
+    # Пузырь приветствия уже нарисован — его Label/Text тоже зарегистрированы.
+    bubble = panel._bubble_objects[0]
+    assert str(bubble.bubble) in bound
+    assert str(bubble.text_widget) in bound
+    panel.destroy()
+
+
+# ====================================================== пункт 7: активность
+def test_activity_panel_lists_steps_and_counter(root, tmp_path):
+    """Панель: текущий шаг, таймлайн времени/имени/статуса и счётчик N / 30."""
+    def run(engine):
+        for name, args in [
+                ("read_file", {"path": "КП.docx"}),
+                ("web_search", {"query": "экспертиза конструкций"}),
+                ("write_file", {"path": "отчёт.md"}),
+                ("list_directory", {"path": "C:/Projects"}),
+                ("run_command", {"command": "python check.py"})]:
+            engine.on_event({"type": "tool", "phase": "start",
+                             "name": name, "args": dict(args)})
+            engine.on_event({"type": "tool", "phase": "end",
+                             "name": name, "args": dict(args),
+                             "result": "ок"})
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь папку и сайт")
+    panel.send()
+    assert pump_until(root, lambda: len(panel._activity_steps) == 5
+                      and not panel._agent_busy)
+
+    assert panel.activity_counter.cget("text") == "5 / 30"
+    timeline = panel.activity_timeline.get("1.0", "end-1c")
+    assert "Читает файл КП.docx" in timeline
+    assert "Ищет в интернете: экспертиза конструкций" in timeline
+    assert "Пишет файл отчёт.md" in timeline
+    assert timeline.count("готово") == 5
+    # Время в каждой строке (ЧЧ:ММ:СС) — это таймлайн, а не просто список.
+    assert timeline.count(":") >= 10
+    assert "Сейчас:" in panel.activity_current.cget("text")
+    # Лента не дублирует сводку: карточки инструментов остаются на месте.
+    assert len(panel._tool_cards) == 5
+    panel.destroy()
+
+
+def test_activity_subagent_row_only_with_signs(root, tmp_path):
+    """Подагент — отдельная строка; у обычного инструмента её нет."""
+    gate = threading.Event()
+
+    def run(engine):
+        engine.on_event({"type": "tool", "phase": "start",
+                         "name": "read_file", "args": {"path": "a.txt"}})
+        engine.on_event({"type": "tool", "phase": "end",
+                         "name": "read_file", "args": {"path": "a.txt"}})
+        # Обычный инструмент строку подагента не показывает.
+        engine.on_event({"type": "tool", "phase": "start",
+                         "name": "subagent",
+                         "args": {"task": "Проверить реквизиты",
+                                  "agentId": "sa-7",
+                                  "parentSession": "sess-1"}})
+        gate.wait(5)
+        engine.on_event({"type": "tool", "phase": "end",
+                         "name": "subagent",
+                         "args": {"task": "Проверить реквизиты",
+                                  "agentId": "sa-7"},
+                         "result": "готово"})
+        engine.on_done({})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    assert panel.subagent_row.winfo_manager() == ""      # до события скрыта
+    panel.input.insert("1.0", "Делегируй проверку")
+    panel.send()
+    assert pump_until(root, lambda: panel.subagent_row.winfo_manager() != "")
+    assert "Подагент: Проверить реквизиты" in panel.subagent_label.cget("text")
+    assert "работает" in panel.subagent_label.cget("text")
+    assert panel._agent_steps == 1                       # подагент — не шаг
+    assert "sa-7" not in panel.activity_timeline.get("1.0", "end-1c")
+    gate.set()
+    assert pump_until(root, lambda: "готово" in panel.subagent_label.cget("text")
+                      and not panel._agent_busy)
+    panel.destroy()
+
+
+def test_activity_collapse_is_persisted_in_config(root, tmp_path):
+    """Свёрнутость панели живёт в конфиге ``ai_activity_open``."""
+    config = FakeConfig()
+    panel = _panel(root, FakeAiClient(STATE), config=config,
+                   mode_file=tmp_path / "activity_mode.json")
+    assert pump_until(root, lambda: panel.balance == 42000)
+    assert panel.activity_body.winfo_manager() == "pack"
+    assert panel._activity_open is True
+
+    assert panel.set_activity_open(False) is False
+    assert panel.activity_body.winfo_manager() == ""
+    assert config["ai_activity_open"] is False
+    assert config["ai_step_limit"] == 30
+    panel.destroy()
+
+    restored = FakeConfig()
+    restored.update(config)
+    again = _panel(root, FakeAiClient(STATE), config=restored,
+                   mode_file=tmp_path / "activity_mode2.json")
+    assert again._activity_open is False
+    assert again.activity_body.winfo_manager() == ""
+    again.destroy()
+
+
+# ============================================= оценка стоимости (дополнение)
+def test_cost_estimate_debounce_tariff_and_thinking(root, tmp_path):
+    """«≈ N t · X ₽»: 300 мс паузы, тариф из /ai/state и множитель мышления."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    assert panel.rub_per_million == 150
+    assert panel.cost_estimate.winfo_manager() == ""     # пусто — скрыто
+
+    panel.input.insert("1.0", "x" * 4000)
+    panel._on_input_key()
+    assert panel._cost_job is not None                   # debounce заведён
+    assert panel.cost_estimate.winfo_manager() == ""     # ещё не пересчитали
+    pump(root, 0.45)
+    assert panel.cost_estimate.winfo_manager() == "grid"
+    assert "≈ 1 000 t" in panel.cost_estimate.cget("text")
+
+    # Пока 300 мс не прошли, на экране прежняя оценка.
+    panel.input.insert("end", "y" * 4000)
+    panel._on_input_key()
+    assert "≈ 1 000 t" in panel.cost_estimate.cget("text")
+    pump(root, 0.45)
+    assert "≈ 2 000 t" in panel.cost_estimate.cget("text")
+
+    # Глубокое мышление: ×2,5 и пометка.
+    assert panel.set_thinking(True)
+    pump(root, 0.45)
+    text = panel.cost_estimate.cget("text")
+    assert "≈ 5 000 t" in text and "(с мышлением)" in text
+
+    # Тариф берётся из состояния: 300 ₽ за 1 млн → другая сумма.
+    panel.rub_per_million = 300
+    panel._render_cost_estimate()
+    assert "1,5 ₽" in panel.cost_estimate.cget("text")
+
+    # Пустой ввод (и нет вложений) — строку прячем.
+    panel.input.delete("1.0", "end")
+    panel._on_input_key()
+    pump(root, 0.45)
+    assert panel.cost_estimate.winfo_manager() == ""
+    panel.destroy()
+
+
+def test_cost_estimate_counts_attachments(root, tmp_path):
+    """Текст вложения входит в оценку (символы/4)."""
+    panel = _panel(root, FakeAiClient(STATE))
+    assert pump_until(root, lambda: panel.balance == 42000)
+    path = _write_drop_file(tmp_path / "смета.txt", "a" * 800)
+    added, errors = panel.add_attachments([str(path)])
+    assert added and not errors
+    pump(root, 0.45)
+    assert panel.cost_estimate.winfo_manager() == "grid"
+    assert "≈ 200 t" in panel.cost_estimate.cget("text")
+    panel.destroy()
+
+
+# ==================================================== лимит шагов (дополнение)
+def _limit_engine(steps=3):
+    """Движок: на первый ход делает N шагов, на «Продолжи…» — завершается."""
+    def run(engine):
+        prompt = engine.runs[-1] if engine.runs else ""
+        if prompt.startswith("Продолжи"):
+            engine.on_done({"text": "продолжил"})
+            return
+        for _index in range(steps):
+            engine.on_event({"type": "tool", "phase": "start",
+                             "name": "read_file", "args": {"path": "КП.docx"}})
+            engine.on_event({"type": "tool", "phase": "end",
+                             "name": "read_file", "args": {"path": "КП.docx"},
+                             "result": "ок"})
+        engine.on_done({})
+    return FakeAgentEngine(run)
+
+
+def test_step_limit_stops_engine_and_prompts(root, tmp_path):
+    """30-й (настроенный) шаг останавливает движок и спрашивает о продолжении."""
+    config = FakeConfig(ai_step_limit=3)
+    engine = _limit_engine(3)
+    panel = agent_panel(root, engine, tmp_path, config=config)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь документы")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_limit_hit
+                      and not panel._agent_busy)
+
+    assert engine.stops == 1                       # движок остановлен
+    assert panel._agent_steps == 3
+    assert panel._agent_step_limit == 3
+    assert panel.activity_counter.cget("text") == "3 / 3"
+    assert panel.activity_counter.cget("fg") == panel.p["red"]
+    assert panel._step_limit_row is not None
+    assert "Достигнут лимит 3 шагов" in panel._step_limit_row.label.cget("text")
+    assert panel.btn_limit_continue.winfo_manager() == "pack"
+    assert panel.btn_limit_stop.winfo_manager() == "pack"
+    assert pump_until(root, lambda: panel.input.cget("state") == "normal")
+    panel.destroy()
+
+
+def test_step_limit_continue_extends_and_reset_clears(root, tmp_path):
+    """«ПРОДОЛЖИТЬ» — ещё N шагов и новый ход; новый чат сбрасывает счётчик."""
+    config = FakeConfig(ai_step_limit=3)
+    engine = _limit_engine(3)
+    panel = agent_panel(root, engine, tmp_path, config=config)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь документы")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_limit_hit
+                      and not panel._agent_busy)
+
+    panel.btn_limit_continue.invoke()
+    assert pump_until(root, lambda: len(engine.runs) >= 2
+                      and not panel._agent_busy)
+    assert panel._agent_step_limit == 6
+    assert panel._agent_steps == 3
+    assert panel._agent_limit_hit is False
+    assert panel.activity_counter.cget("text") == "3 / 6"
+    assert engine.runs[-1].startswith("Продолжи")
+    assert "Лимит увеличен до 6" in panel._step_limit_row.label.cget("text")
+
+    # Новый чат — новая сессия: счётчик и лимит снова с нуля.
+    panel.new_chat()
+    assert panel._agent_steps == 0
+    assert panel._agent_step_limit == 3
+    assert panel._agent_limit_hit is False
+    assert panel._step_limit_row is None
+    assert panel.activity_counter.cget("text") == "0 / 3"
+    panel.destroy()
+
+
+def test_step_limit_stop_button_leaves_run_stopped(root, tmp_path):
+    """«ОСТАНОВИТЬСЯ» гасит кнопки и не запускает новый ход."""
+    config = FakeConfig(ai_step_limit=2)
+    engine = _limit_engine(2)
+    panel = agent_panel(root, engine, tmp_path, config=config)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь документы")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_limit_hit
+                      and not panel._agent_busy)
+    runs_before = len(engine.runs)
+    panel.btn_limit_stop.invoke()
+    pump(root, 0.2)
+    assert not panel.btn_limit_continue.is_enabled()
+    assert "остановлен" in panel._step_limit_row.label.cget("text").lower()
+    assert len(engine.runs) == runs_before
+    panel.destroy()
+
+
+def test_activity_warns_when_steps_over_twenty(root, tmp_path):
+    """После 20 шагов (до лимита) панель показывает предупреждение."""
+    config = FakeConfig(ai_step_limit=30)
+    engine = _limit_engine(21)
+    panel = agent_panel(root, engine, tmp_path, config=config)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Прочитай всё")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_steps == 21
+                      and not panel._agent_busy)
+    assert panel.activity_warning.winfo_manager() != ""
+    assert "больше 20" in panel.activity_warning.cget("text")
+    assert panel.activity_counter.cget("fg") == panel.p["amber"]
     panel.destroy()
