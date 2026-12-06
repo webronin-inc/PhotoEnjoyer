@@ -2681,6 +2681,72 @@ def _install_global_error_handlers(root):
 
     sys.excepthook = excepthook
 
+
+def _splash_disabled():
+    """Аварийный выключатель сплэша (диагностика/CI/автотесты)."""
+    return ("--no-splash" in sys.argv
+            or os.environ.get("PHOTOGRID_NO_SPLASH") == "1")
+
+
+def _startup_integrity(root):
+    """Быстрая проверка файлов + сплэш ДО основного окна.
+
+    Возвращает ``(splash, index)``. Сплэш показывается всегда (кроме
+    ``--no-splash``), быстрое считывание ``stat`` укладывается в доли секунды.
+    Если ``files.json`` нет — проверка молча пропускается: так запускаются
+    dev-режим и старые сборки. При провале окно остаётся с красной строкой и
+    кнопками, запуск ждёт решения пользователя.
+    """
+    import time
+
+    from . import integrity, updater
+
+    base = integrity.find_exe_dir()
+    try:
+        index = integrity.load_index(base)
+    except Exception as exc:                 # проверка не имеет права уронить старт
+        print(f"[integrity] load failed: {exc!r}")
+        index = None
+
+    if _splash_disabled():
+        if index is not None:
+            try:
+                integrity.check_fast(base, index)
+            except Exception as exc:
+                print(f"[integrity] fast check failed: {exc!r}")
+        return None, index
+
+    splash = None
+    try:
+        from .screens.splash import show_splash
+        splash = show_splash(root, updates=updater.get_pending())
+    except Exception as exc:                 # нет дисплея/тема — запускаемся без него
+        print(f"[splash] не удалось показать: {exc!r}")
+
+    started = time.perf_counter()
+    if index is None:
+        integrity.log("startup fast check: skipped (files.json not found)", base)
+        if splash is not None:
+            splash.set_status("files", "—", ok=None)
+        return splash, None
+
+    try:
+        result = integrity.check_fast(base, index)
+    except Exception as exc:
+        integrity.log(f"startup fast check crashed: {exc!r}", base)
+        result = {"ok": False, "checked": 0, "skipped": False,
+                  "failed": [{"path": "files.json", "reason": "internal_error"}],
+                  "elapsed": time.perf_counter() - started}
+    elapsed = time.perf_counter() - started
+
+    if splash is not None:
+        splash.set_files_result(result, elapsed)
+        if not result.get("ok") and not result.get("skipped"):
+            splash.show_failure(result.get("failed") or [])
+            splash.wait_for_continue()
+    return splash, index
+
+
 def run():
     if "--agent-selftest" in sys.argv:
         _agent_selftest()
@@ -2705,6 +2771,24 @@ def run():
     apply_dark_titlebar_to_toplevels(
         root, caption_color=DARK["bg"], text_color=DARK["text"],
         border_color=DARK["border"])
+
+    # ---- целостность и сплэш: быстрая проверка до окна входа/хаба ----
+    from . import integrity
+    splash, files_index = _startup_integrity(root)
+    # Полная проверка sha256 — в фоне и с небольшой задержкой: сплэш уже
+    # закрылся, хаб успел появиться, диск не отбирается у старта. Результат
+    # (включая найденные расхождения) уходит в integrity.log.
+    if files_index is not None:
+        def _full_check_later():
+            try:
+                integrity.start_background_check(root, index=files_index)
+            except Exception as exc:
+                print(f"[integrity] background check not started: {exc!r}")
+
+        try:
+            root.after(1500, _full_check_later)
+        except Exception:
+            _full_check_later()
 
     # ---- вход: включается, когда указан адрес сервера и есть открытый ключ ----
     session = None

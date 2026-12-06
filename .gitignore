@@ -13,6 +13,7 @@ runtime/
 keys/private_key.pem
 keys/_tmp_private.pem
 run.log
+integrity.log
 *.part
 
 # секреты подписи кода и сервера — никогда в репозиторий

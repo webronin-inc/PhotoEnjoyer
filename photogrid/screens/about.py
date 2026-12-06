@@ -3,7 +3,7 @@ import tkinter as tk
 import webbrowser
 from pathlib import Path
 
-from .. import branding, fx, icons
+from .. import branding, fx, icons, integrity
 from ..ui_widgets import LogoMark, _blend_hex
 
 # (группа, [(сочетание, описание)])
@@ -136,7 +136,9 @@ def show_about(app):
     # краю, чтобы на её месте не оставалось пустого отступа.
     for i, (text, cmd) in enumerate((
             ("Горячие клавиши", lambda: (top.destroy(), show_hotkeys(app))),
-            ("GitHub", lambda: webbrowser.open(branding.APP_HOMEPAGE)))):
+            ("GitHub", lambda: webbrowser.open(branding.APP_HOMEPAGE)),
+            ("Проверить файлы",
+             lambda: integrity.show_check_dialog(app, parent=top)))):
         b = tk.Button(bar, text=text, command=cmd, bg=p["surface_alt"],
                       fg=p["text"], activebackground=p["surface_hi"],
                       activeforeground=p["text"], bd=0, relief="flat",

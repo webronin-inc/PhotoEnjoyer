@@ -49,7 +49,11 @@ def get_font(size=10, bold=False, italic=False):
 
 
 # ---------------------------------------------------------------- палитры
+# Ключ "neon" — те же имена оттенков, что icons.NEON, но подогнанные под фон
+# темы: в тёмной это яркие «трубки», в светлой — затемнённые, чтобы подписи и
+# иконки на белом читались (WCAG AA, контраст ≥ 4,5:1 для текста).
 DARK = {
+    "scheme":        "dark",
     "bg":            "#0f0f17",   # нейтральный тёмный фон
     "surface":       "#18181f",   # панели
     "surface_alt":   "#21212a",   # поля ввода
@@ -59,7 +63,9 @@ DARK = {
 
     "text":          "#e6e6ef",
     "text_dim":      "#8a8a9c",
-    "text_faint":    "#5a5a6c",
+    # было #5a5a6c — на фоне давало 2,83:1 (на полях ввода 2,4:1);
+    # для вторичного текста нужно ≥ 3:1 на любом фоне темы
+    "text_faint":    "#6e6e8a",
 
     "accent":        "#7c7cff",   # мягкий индиго
     "accent_hi":     "#9292ff",   # hover
@@ -74,38 +80,57 @@ DARK = {
     "slot_bg":       "#1a1a22",
     "slot_border":   "#2a2a36",
     "shadow":        "#000000",
+
+    "neon": {
+        "violet": "#a07bff", "cyan": "#23e5ff", "pink": "#ff4fd8",
+        "lime": "#86ff6b", "orange": "#ffa23d", "blue": "#4f8bff",
+        "red": "#ff5470", "white": "#e9ecff",
+    },
 }
 
 LIGHT = {
-    "bg":            "#f4f5f9",
-    "surface":       "#ffffff",
-    "surface_alt":   "#eef0f5",
-    "surface_hi":    "#e2e5ef",
-    "border":        "#dde0ea",
-    "border_soft":   "#e8eaf2",
+    "scheme":        "light",
+    # светлый HUD: не «белый лист», а прохладный фон с белыми панелями
+    "bg":            "#F5F7FA",
+    "surface":       "#FFFFFF",
+    "surface_alt":   "#EDF1F7",   # поля ввода
+    "surface_hi":    "#E2E8F1",   # hover
+    "border":        "#D6DEE8",
+    "border_soft":   "#E6EBF3",
 
-    "text":          "#171726",
-    "text_dim":      "#6d6d88",
-    "text_faint":    "#9a9ab0",
+    "text":          "#10161E",
+    "text_dim":      "#4A5568",
+    "text_faint":    "#66707C",
 
-    "accent":        "#6666e0",
-    "accent_hi":     "#7878e8",
-    "accent_lo":     "#5252c4",
-    "accent2":       "#6666e0",
-    "accent_soft":   "#e4e4fc",
+    "accent":        "#0E7490",   # циан (темнее, чем в тёмной теме)
+    "accent_hi":     "#0B6178",
+    "accent_lo":     "#084C5D",
+    "accent2":       "#BE185D",   # магента (темнее, чем в тёмной теме)
+    "accent_soft":   "#D8EEF3",
 
-    "success":       "#16a34a",
-    "danger":        "#dc2626",
-    "warning":       "#d97706",
+    "success":       "#15803D",
+    "danger":        "#B91C1C",
+    "warning":       "#B45309",
 
-    "slot_bg":       "#f0f0f6",
-    "slot_border":   "#dcdce6",
-    "shadow":        "#c8c8dc",
+    "slot_bg":       "#F0F3F8",
+    "slot_border":   "#D6DEE8",
+    "shadow":        "#C3CDD9",
+
+    "neon": {
+        "violet": "#6D28D9", "cyan": "#0E7490", "pink": "#BE185D",
+        "lime": "#4D7C0F", "orange": "#B45309", "blue": "#1D4ED8",
+        "red": "#BE123C", "white": "#334155",
+    },
 }
 
 
+def get_palette(name):
+    """Палитра по имени темы: всё, кроме "light", считается тёмной."""
+    return LIGHT if str(name).lower() == "light" else DARK
+
+
 def apply_theme(root, name="dark"):
-    palette = DARK if name == "dark" else LIGHT
+    palette = get_palette(name)
     style = ttk.Style(root)
     try:
         style.theme_use("clam")

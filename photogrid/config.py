@@ -23,6 +23,8 @@ DEFAULTS = {
     "ai_scanlines": True,
     "ai_activity_open": True,
     "ai_step_limit": 30,
+    # Версия, о которой уже показали тост «Вышла …» в хабе.
+    "update_seen_version": "",
 }
 
 LAYOUTS = {

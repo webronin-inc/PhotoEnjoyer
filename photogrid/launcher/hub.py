@@ -17,8 +17,10 @@ None — окно закрыли, ("action", имя) — служебное де
 и радиусов считается от фактического DPI (``winfo_fpixels('1i') / 96``), а
 карточки раскладываются сеткой в один или два ряда.
 """
+import queue
 import sys
 import threading
+import time
 import tkinter as tk
 
 from PIL import ImageTk
@@ -26,7 +28,7 @@ from PIL import ImageTk
 from .. import anim, branding, icons, updater
 from ..account import gate
 from ..config import Config
-from ..theme import DARK, apply_theme, system_font_family
+from ..theme import apply_theme, get_palette, system_font_family
 from ..toast import ToastManager
 from ..ui_widgets import Tooltip, _blend_hex, rounded_rect
 from ..window_chrome import schedule_dark_titlebar, ui_scale
@@ -49,9 +51,17 @@ ACTION_SIZE = 30                 # сторона кнопки
 ACTION_GAP = 8                   # зазор между кнопками
 ACTION_MARGIN = 24               # отступ от правого края окна
 
-# Проверка обновлений при показе меню: короткий таймаут, чтобы отсутствие
-# сети не задерживало интерфейс (сам запрос идёт в отдельном потоке).
-UPDATE_CHECK_TIMEOUT = 4
+# Проверка обновлений при показе меню: сам запрос идёт в отдельном потоке,
+# поэтому таймаут не задерживает интерфейс. 10 с — с запасом на медленную сеть.
+UPDATE_CHECK_TIMEOUT = 10
+
+# Повторные проверки: раз в 15 минут и при возврате фокуса в окно, но не чаще
+# раза в 2 минуты (иначе переключение между окном модуля и хабом дёргало бы
+# сеть на каждый клик).
+UPDATE_INTERVAL_MS = 15 * 60 * 1000
+FOCUS_MIN_INTERVAL = 120.0        # секунд
+UPDATE_POLL_MS = 80               # как часто главный поток забирает результат
+UPDATE_STALE_EXTRA = 5.0          # запас к таймауту, прежде чем бросить проверку
 
 
 def _grid_shape(n):
@@ -132,7 +142,11 @@ def _draw_content(cv, metrics, module, cx, top, width, *, tag, title_fill,
 
 
 def _measure_content(cv, metrics, module, width):
-    """Высота содержимого карточки (без фона) по фактическим bbox элементов."""
+    """Высота содержимого карточки (без фона) по фактическим bbox элементов.
+
+    Цвета здесь не важны: элементы сразу удаляются — замеряем только габариты
+    (поэтому временные заливки не участвуют в оформлении и не зависят от темы).
+    """
     tag = f"_measure_{module.id}"
     try:
         cv.delete(tag)
@@ -178,7 +192,10 @@ class _ModuleCard:
         self.y0 = int(cy - self.CH / 2)
         self.tag = f"card_{module.id}"
         self.cursor = "hand2" if module.available else "arrow"
-        self.hue = icons.NEON[module.hue]
+        # оттенок карточки берём из палитры темы: в светлой теме неоновые
+        # цвета заменяются затемнёнными, иначе на белом они не читаются
+        self.hue = ((p.get("neon") or {}).get(module.hue)
+                    or icons.NEON.get(module.hue, p["accent"]))
         self._hv, self._rv, self._fl = 0.0, 0.0, 1.0
         self._closed = False
         self._hidden = False          # карточка спрятана за открытой панелью
@@ -258,7 +275,11 @@ class _ModuleCard:
             icon_color=self.hue if ok else p["text_faint"], glow=glow)
 
         if ok:
-            col = _blend_hex(self.hue, p["surface"], 0.20 + 0.20 * hv)
+            # подложка кнопки почти прозрачная в обеих темах: на 20 % цветной
+            # заливки контраст подписи падал до 4,1:1 (синий Word), а нужно
+            # ≥ 4,5:1. Наведение показывает рамка и свечение, а не заливка.
+            col = _blend_hex(self.hue, p["surface"],
+                             0.06 if p.get("scheme") == "light" else 0.12)
             rounded_rect(cv, cx - mt.button_w // 2, button_top,
                          cx + mt.button_w // 2, button_top + mt.button_h,
                          radius=mt.button_h // 2, fill=fade(col), outline="",
@@ -267,8 +288,9 @@ class _ModuleCard:
                            fill=fade(self.hue), font=mt.button_font(), tags=tag)
         else:
             cv.create_text(cx, button_top + mt.button_h // 2, text="Только в Windows",
-                           fill=fade(icons.NEON["orange"]), font=mt.button_font(),
-                           tags=tag)
+                           fill=fade((p.get("neon") or {}).get("orange")
+                                     or icons.NEON["orange"]),
+                           font=mt.button_font(), tags=tag)
 
         # фон создаём последним (чтобы он не перекрыл текст) и опускаем под него
         bg = rounded_rect(cv, ox + 4, dy + 10, ox + self.CW - 4, dy + self.CH - 4,
@@ -291,8 +313,12 @@ class _ServiceButton(tk.Canvas):
     """
 
     def __init__(self, master, palette, kind, size, hue, command, tooltip,
-                 badge=False):
-        super().__init__(master, width=size, height=size, bg=palette["bg"],
+                 badge=False, row_bg=None):
+        # row_bg — цвет фона в этой точке холста: кнопка-холст непрозрачна,
+        # поэтому в светлой теме её заливка должна совпадать с градиентом,
+        # иначе вокруг иконки виден светлый квадрат
+        self.row_bg = row_bg or palette["bg"]
+        super().__init__(master, width=size, height=size, bg=self.row_bg,
                          highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
         self.palette = palette
         self.size = int(size)
@@ -360,8 +386,8 @@ class _ServiceButton(tk.Canvas):
             k = 1.0 if self._pressed else hv
             rounded_rect(self, 2, 2, s - 2, s - 2,
                          radius=max(6, int(round(s * 0.30))),
-                         fill=_blend_hex(p["surface_hi"], p["bg"], 0.75 * k),
-                         outline=_blend_hex(self.hue, p["bg"], 0.45 * hv),
+                         fill=_blend_hex(p["surface_hi"], self.row_bg, 0.75 * k),
+                         outline=_blend_hex(self.hue, self.row_bg, 0.45 * hv),
                          width=1)
 
         # свечение квантуем: кэш иконок не должен расти на каждом кадре
@@ -375,14 +401,15 @@ class _ServiceButton(tk.Canvas):
             r = max(2, int(round(s * 0.075)))
             x, y = s - r - 2, r + 2
             self.create_oval(x - r, y - r, x + r, y + r,
-                             fill=self.hue, outline=p["bg"], width=1)
+                             fill=self.hue, outline=self.row_bg, width=1)
 
 
 class HubScreen:
     def __init__(self, root, session=None):
         self.root, self.session = root, session
-        self.p = p = DARK
-        apply_theme(root, p)
+        # тема хаба — из конфига; переключатель в шапке меняет её на лету
+        self.theme = self._config_theme()
+        self.p = p = get_palette(self.theme)
         self.result = None
         self.action = None             # имя служебного действия (или None)
         self.action_buttons = {}       # имя действия -> _ServiceButton
@@ -398,11 +425,22 @@ class HubScreen:
         self._saved_geometry = None    # позиция меню до запуска редактора
         self.cards = []
         self.toasts = ToastManager(root, p)
+        self.btn_theme = None          # переключатель темы в шапке
+        self.btn_logout = None         # кнопка «Выйти» (только с сессией)
+        self.backdrop = None
+        self._theme_built = False      # _build() уже вызывался
+        self._cancel_titlebar = lambda: None
         # обновление: None — иконки нет; словарь analyze() — иконка с подсветкой
         self._update_info = None
-        self._update_check_started = False
-        self._update_result = None
-        self._update_ready = threading.Event()
+        self._update_checking = False  # запрос уже в полёте
+        self._update_gen = 0           # поколение проверки (защита от старых ответов)
+        self._update_queue = queue.Queue()
+        self._update_timer_job = None  # периодический after
+        self._update_poll_job = None   # опрос очереди в главном потоке
+        self._last_update_check = 0.0  # time.monotonic() последней проверки
+        self._update_started_at = 0.0
+        self._focus_bind_id = None     # id привязки <FocusIn>
+        self._deferred_update_toast = None   # тост, отложенный до показа хаба
 
         root.title(branding.APP_NAME)
         root.configure(bg=p["bg"])
@@ -427,17 +465,134 @@ class HubScreen:
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{self.W}x{self.H}+{max(0, (sw - self.W) // 2)}"
                       f"+{max(0, (sh - self.H) // 3)}")
-        self._cancel_titlebar = schedule_dark_titlebar(
-            root, dark=True, caption_color=p["bg"],
-            text_color=p["text"], border_color=p["border"])
 
+        # палитра, фон, карточки и иконки — одним проходом
+        self._render_theme(self.theme)
+        self._bind_focus()
+        # проверка манифеста — сразу при открытии и далее по таймеру/фокусу
+        self._schedule_update_timer()
+        self._start_update_check(force=True, reason="start")
+        self._track("hub_open")
+
+    # --------------------------------------------------------------- тема
+    @staticmethod
+    def _config_theme():
+        """Тема из конфига; повреждённый конфиг не должен ломать хаб."""
+        try:
+            return "light" if Config()["theme"] == "light" else "dark"
+        except Exception:
+            return "dark"
+
+    def _hue(self, name):
+        """Оттенок иконки из палитры темы (с запасным icons.NEON)."""
+        return ((self.p.get("neon") or {}).get(name)
+                or icons.NEON.get(name) or self.p["accent"])
+
+    def _font(self, pt, weight=None):
+        """Шрифт в пикселях от масштаба интерфейса (как в _build)."""
+        size = max(7, int(round(pt * 96 / 72 * self.s)))
+        family = system_font_family()
+        return (family, -size) if weight is None else (family, -size, weight)
+
+    def _backdrop_color_at(self, y):
+        """Цвет фона витрины на высоте ``y`` — тот же градиент, что у backdrop.
+
+        Кнопки-иконки — непрозрачные Tk-Canvas; чтобы их квадрат не выделялся
+        на градиенте (особенно заметно в светлой теме), заливку подбираем по
+        этой же формуле градиента.
+        """
+        bottom = _blend_hex(self.p["bg"], self.p["border"],
+                            0.70 if self.p.get("scheme") != "light" else 0.55)
+        t = max(0.0, min(1.0, float(y) / max(1, self.H - 1)))
+        return _blend_hex(bottom, self.p["bg"], t)
+
+    def _destroy_header_widgets(self):
+        """Убирает кнопки шапки перед перерисовкой темы (без утечки виджетов)."""
+        for attr in ("btn_logout", "btn_theme"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                try:
+                    widget.destroy()
+                except tk.TclError:
+                    pass
+            setattr(self, attr, None)
+
+    def _render_theme(self, name, *, force=False):
+        """Применяет тему и перерисовывает хаб целиком, без перезапуска.
+
+        Размер окна и его позиция сохраняются: сетка карточек от темы не
+        зависит. Состояние (``_update_info``, окна модулей, тосты) не
+        сбрасывается — пересоздаются только виджеты шапки, ряд иконок и
+        карточки. Возвращает True, если что-то перерисовали.
+        """
+        if self._closed or self._finished:
+            return False
+        name = "light" if str(name).lower() == "light" else "dark"
+        if self._theme_built and name == self.theme and not force:
+            return False
+        try:
+            geometry = self.root.geometry()
+        except tk.TclError:
+            geometry = None
+
+        self.theme = name
+        self.p = p = get_palette(name)
+        apply_theme(self.root, name)
+        try:
+            self.root.configure(bg=p["bg"])
+            self.frame.configure(bg=p["bg"])
+            self.cv.configure(bg=p["bg"], width=self.W, height=self.H)
+        except tk.TclError:
+            return False
+
+        # старые анимации и виджеты — вон; холст начинаем с чистого листа
+        self._clear_actions()
+        for card in self.cards:
+            card.close()
+        self.cards = []
+        self._destroy_header_widgets()
+        try:
+            self.cv.delete("all")
+        except tk.TclError:
+            return False
+        if self.backdrop is not None:
+            self.backdrop.stop()
         self.backdrop = NeonBackdrop(self.cv, self.W, self.H, p)
-        self._build()
         if anim.effects_enabled():
             self.backdrop.start()
-        # проверка манифеста — в фоне, чтобы меню появилось сразу
-        self._start_update_check()
-        self._track("hub_open")
+
+        # тосты, созданные после переключения, должны быть в новой палитре
+        try:
+            self.toasts.palette = p
+        except Exception:
+            pass
+
+        self._build()
+        # системный титул: светлый для светлой темы, тёмный для тёмной
+        try:
+            self._cancel_titlebar()
+        except Exception:
+            pass
+        self._cancel_titlebar = schedule_dark_titlebar(
+            self.root, dark=(name == "dark"), caption_color=p["bg"],
+            text_color=p["text"], border_color=p["border"])
+
+        if geometry:
+            # до первого показа WM может отдать «1x1+…» — такую геометрию
+            # восстанавливать нельзя, иначе окно останется точкой
+            try:
+                size = geometry.split("+", 1)[0]
+                gw, gh = (int(v) for v in size.split("x"))
+            except (ValueError, TypeError):
+                gw = gh = 0
+            if gw > 1 and gh > 1:
+                try:
+                    self.root.geometry(geometry)
+                except tk.TclError:
+                    pass
+        self._theme_built = True
+        return True
+
 
     # ---------------------------------------------------------- размеры/сетка
     def _fit_window(self):
@@ -531,9 +686,11 @@ class HubScreen:
     def resume(self):
         """Возвращает управление в то же окно меню после диалога или редактора.
 
-        Ничего не пересобирает: позиция окна, карточки, фон и уже проигранные
+        Не пересоздаёт меню: позиция окна, карточки, фон и уже проигранные
         анимации остаются как были. Сбрасываются только «занято» и результат
-        прошлого действия. False — меню успели закрыть, работать дальше нельзя.
+        прошлого действия. Если в «Настройках» сменили тему — хаб
+        перерисовывается здесь же, без перезапуска. False — меню успели
+        закрыть, работать дальше нельзя.
         """
         if self._finished:
             return False
@@ -559,8 +716,14 @@ class HubScreen:
                 self.frame.pack(fill=tk.BOTH, expand=True)
             self.cv.configure(width=self.W, height=self.H)
             self.root.title(branding.APP_NAME)
-            self.root.configure(bg=self.p["bg"])
-            apply_theme(self.root, "dark")
+            # тему могли переключить в «Настройках», пока меню было скрыто
+            theme = self._config_theme()
+            if theme != self.theme:
+                self._render_theme(theme)
+            else:
+                self.root.configure(bg=self.p["bg"])
+                apply_theme(self.root, self.theme)
+            theme = self.theme       # после перерисовки тема та же
             # редактор ставил minsize 1120×720 — иначе меню 960×620 не вернётся
             self.root.minsize(1, 1)
             self.root.resizable(False, False)
@@ -571,15 +734,23 @@ class HubScreen:
             # после служебного диалога геометрию не трогаем: меню уже на месте
             self.root.protocol("WM_DELETE_WINDOW", self._close)
             self.root.bind("<Escape>", lambda e: self._escape())
-            # тёмный титул: после редактора мог остаться светлый (тема light)
+            # титул в тон теме: после редактора мог остаться противоположный
+            try:
+                self._cancel_titlebar()
+            except Exception:
+                pass
             self._cancel_titlebar = schedule_dark_titlebar(
-                self.root, dark=True, caption_color=self.p["bg"],
-                text_color=self.p["text"], border_color=self.p["border"])
+                self.root, dark=(theme == "dark"),
+                caption_color=self.p["bg"], text_color=self.p["text"],
+                border_color=self.p["border"])
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+            self._flush_update_toast()      # хаб виден — отложенный тост уместен
         except tk.TclError:
             pass
+        # «при открытии хаба»: повторная проверка, но не чаще двух минут
+        self._start_update_check(force=False, reason="resume")
         return True
 
     # ------------------------------------------------------- проверка обновлений
@@ -597,52 +768,131 @@ class HubScreen:
     def _fetch_update_info(self):
         """Блокирующая проверка (вызывается только из фонового потока).
 
-        Любая ошибка — в том числе отсутствие сети и таймаут — означает
-        «обновления нет»: меню не должно показывать иконку и не должно падать.
+        Ошибки здесь не глотаются молча: поток-работник ловит их и передаёт в
+        главный поток, где они уходят в журнал через ``track``, а интерфейс
+        просто остаётся с прежним состоянием.
         """
-        try:
-            manifest = updater.fetch_manifest(
-                self._manifest_url(), timeout=UPDATE_CHECK_TIMEOUT)
-            info = updater.analyze(manifest)
-        except Exception:
-            return None
+        manifest = updater.fetch_manifest(
+            self._manifest_url(), timeout=UPDATE_CHECK_TIMEOUT)
+        info = updater.analyze(manifest)
         return info if info.get("available") else None
 
-    def _start_update_check(self):
-        """Запускает проверку обновлений один раз, в отдельном потоке.
+    def _bind_focus(self):
+        """Проверка при получении окном фокуса (с защитой от частых вызовов)."""
+        try:
+            self._focus_bind_id = self.root.bind("<FocusIn>", self._on_focus,
+                                                 add="+")
+        except tk.TclError:
+            self._focus_bind_id = None
 
-        Поток не трогает Tk: результат кладётся в поле и будится событие, а
-        главный поток забирает его коротким опросом after(). Так проверка
-        работает и под mainloop, и в тестах, где крутится только update().
+    def _on_focus(self, _event=None):
+        """<FocusIn> окна или любого его виджета — повод проверить обновление.
+
+        Частые переключения фокуса (окно модуля ↔ хаб) не должны дёргать сеть:
+        сама проверка отсекается по времени в ``_start_update_check``.
         """
-        if self._update_check_started or self._closed or self._finished:
+        if self._closed or self._finished or self._busy:
             return
-        self._update_check_started = True
-        self._update_result = None
-        self._update_ready = threading.Event()
+        if getattr(self, "_hub_withdrawn", False):
+            return
+        self._flush_update_toast()      # хаб снова на экране — показать отложенное
+        self._start_update_check(force=False, reason="focus")
+
+    def _schedule_update_timer(self):
+        """Ставит периодическую проверку (каждые 15 минут)."""
+        if self._closed or self._finished:
+            return
+        try:
+            self._update_timer_job = self.root.after(
+                UPDATE_INTERVAL_MS, self._periodic_update_check)
+        except (tk.TclError, RuntimeError):
+            self._update_timer_job = None
+
+    def _periodic_update_check(self):
+        """Сработал таймер: проверяем и сразу планируем следующий."""
+        self._update_timer_job = None
+        if self._closed or self._finished:
+            return
+        self._start_update_check(force=True, reason="timer")
+        self._schedule_update_timer()
+
+    def _arm_update_poll(self, delay=UPDATE_POLL_MS):
+        if self._closed or self._finished:
+            return
+        try:
+            self._update_poll_job = self.root.after(
+                delay, self._poll_update_check)
+        except (tk.TclError, RuntimeError):
+            self._update_poll_job = None
+
+    def _start_update_check(self, *, force=False, reason="manual"):
+        """Запускает проверку манифеста в фоне.
+
+        ``force=False`` — это фокус/открытие хаба: если с прошлой проверки
+        прошло меньше :data:`FOCUS_MIN_INTERVAL`, ничего не делаем. Поток не
+        трогает Tk: результат кладётся в очередь, а главный поток забирает его
+        коротким опросом ``after`` — работает и под mainloop, и в тестах, где
+        крутится только ``update()``. Возвращает True, если проверка началась.
+        """
+        if self._closed or self._finished:
+            return False
+        if self._update_checking:
+            return False
+        now = time.monotonic()
+        if not force and (now - self._last_update_check) < FOCUS_MIN_INTERVAL:
+            return False
+        self._last_update_check = now
+        self._update_started_at = now
+        self._update_checking = True
+        self._update_gen += 1
+        gen = self._update_gen
 
         def worker():
-            self._update_result = self._fetch_update_info()
-            self._update_ready.set()
+            result, error = None, None
+            try:
+                result = self._fetch_update_info()
+            except Exception as exc:          # сеть, таймаут, битый манифест
+                error = exc
+            # очередь потокобезопасна; Tk из фонового потока не трогаем
+            try:
+                self._update_queue.put((gen, result, error))
+            except Exception:
+                pass
 
         threading.Thread(target=worker, name="hub-update-check",
                          daemon=True).start()
-        try:
-            self.root.after(80, self._poll_update_check)
-        except (tk.TclError, RuntimeError):
-            pass
+        self._track("update_check", reason=reason)
+        self._arm_update_poll()
+        return True
 
     def _poll_update_check(self):
         """Забирает результат фоновой проверки в главном потоке Tk."""
+        self._update_poll_job = None
         if self._closed or self._finished:
             return
-        if not self._update_ready.is_set():
-            try:
-                self.root.after(80, self._poll_update_check)
-            except (tk.TclError, RuntimeError):
-                pass
+        try:
+            gen, result, error = self._update_queue.get_nowait()
+        except queue.Empty:
+            # поток мог зависнуть дольше таймаута — не ждём его вечно
+            elapsed = time.monotonic() - self._update_started_at
+            if elapsed > UPDATE_CHECK_TIMEOUT + UPDATE_STALE_EXTRA:
+                self._update_checking = False
+                self._track("update_check_timeout",
+                            seconds=round(elapsed, 1))
+                return
+            self._arm_update_poll()
             return
-        self._apply_update_info(self._update_result)
+        if gen != self._update_gen:
+            # ответ предыдущей (уже брошенной) проверки — игнорируем
+            self._arm_update_poll()
+            return
+        self._update_checking = False
+        if error is not None:
+            # тихо для пользователя, но с записью в журнал/телеметрию
+            self._track("update_check_error",
+                        error=f"{type(error).__name__}: {error}"[:120])
+            return  # прежняя плашка остаётся: разовая ошибка сети её не снимает
+        self._apply_update_info(result)
 
     def _apply_update_info(self, info):
         """Показывает иконку «Обновление» только при реально новой версии."""
@@ -650,6 +900,8 @@ class HubScreen:
             return
         new_info = info if info and info.get("available") else None
         was_available = self._update_info is not None
+        old_version = (self._update_info or {}).get("remote")
+        new_version = (new_info or {}).get("remote")
         self._update_info = new_info
         # диалог обновления берёт данные из signal-шины updater: без этого
         # клик по иконке заново ходил бы в сеть и мог сказать «URL не настроен»
@@ -657,12 +909,68 @@ class HubScreen:
             updater.set_pending(new_info)
         except Exception:
             pass
-        if (new_info is not None) != was_available:
-            # ряд иконок становится длиннее/короче — пересобираем только его
+        if ((new_info is not None) != was_available
+                or old_version != new_version):
+            # ряд иконок/подпись версии могли измениться — пересобираем его
             self._build_actions()
         if new_info is not None:
-            version = new_info.get("remote") or ""
+            version = new_version or ""
             self._track("update_available", version=version)
+            self._announce_update(version)
+
+    def _announce_update(self, version):
+        """Тост «Вышла <версия>» — один раз на версию, без модальных окон.
+
+        Показанная версия запоминается в конфиге (``update_seen_version``),
+        поэтому после перезапуска уведомление не повторяется. Ошибка записи
+        конфига не мешает показу и наоборот.
+        """
+        if not version:
+            return
+        config = None
+        try:
+            config = Config()
+            if config.get("update_seen_version") == version:
+                return
+        except Exception:
+            config = None
+        if config is not None:
+            try:
+                config["update_seen_version"] = version
+                config.save()
+            except Exception:
+                pass
+        # тост показываем только когда хаб на экране: если открыт модуль в
+        # отдельном Toplevel, корень скрыт и тост был бы невидим. Тогда
+        # запоминаем версию и показавем уведомление при возврате в хаб.
+        self._deferred_update_toast = version
+        if not self._flush_update_toast():
+            try:
+                self.root.after_idle(self._flush_update_toast)
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def _hub_visible(self):
+        """True, если окно хаба не скрыто под окном модуля/редактора."""
+        if self._closed or self._finished or getattr(self, "_hub_withdrawn", False):
+            return False
+        try:
+            return self.root.state() != "withdrawn"
+        except tk.TclError:
+            return False
+
+    def _flush_update_toast(self):
+        """Показывает отложенный тост «Вышла <версия>», если хаб виден."""
+        version = self._deferred_update_toast
+        if not version or not self._hub_visible():
+            return False
+        self._deferred_update_toast = None
+        try:
+            self.toasts.show(f"Вышла {version}", kind="info", duration=5200)
+            self._track("update_toast", version=version)
+        except Exception as exc:              # окно уже закрывается — не падаем
+            print(f"[hub] тост об обновлении не показан: {exc!r}")
+        return True
 
     def _track(self, event, **data):
         if self.session is not None:
@@ -674,11 +982,7 @@ class HubScreen:
     # ---------------------------------------------------------------- отрисовка
     def _build(self):
         p, cv, s = self.p, self.cv, self.s
-        family = system_font_family()
-
-        def font(pt, weight=None):
-            size = max(7, int(round(pt * 96 / 72 * s)))
-            return (family, -size) if weight is None else (family, -size, weight)
+        font = self._font
 
         self._logo = ImageTk.PhotoImage(
             icons.logo_pil(max(16, int(round(36 * s))), p["accent"], "P", 1.0))
@@ -688,6 +992,20 @@ class HubScreen:
         cv.create_text(int(94 * s), int(62 * s), text="Меню приложений",
                        anchor="w", fill=p["text_dim"], font=font(10), tags="hub")
 
+        # Переключатель темы в шапке: солнце — «станет светлее», луна — наоборот.
+        # Клик мгновенно перерисовывает хаб и сохраняет выбор в конфиг.
+        size = max(24, int(round(30 * s)))
+        ty = int(round(50 * s))
+        tx = self.W - int(round(20 * s)) - size // 2
+        kind = "sun" if self.theme == "dark" else "moon"
+        caption = "Светлая тема" if self.theme == "dark" else "Тёмная тема"
+        self.btn_theme = _ServiceButton(
+            self.frame, p, kind, size,
+            self._hue("orange" if self.theme == "dark" else "cyan"),
+            self._toggle_theme, f"Тема\n{caption}",
+            row_bg=self._backdrop_color_at(ty))
+        cv.create_window(tx, ty, window=self.btn_theme, tags="hub")
+
         s_ = self.session
         self.btn_logout = None
         self.license_item = None
@@ -696,17 +1014,19 @@ class HubScreen:
             lic = ("бессрочная лицензия" if days is None and s_.license_active
                    else f"лицензия: осталось {days} дн." if s_.license_active else "лицензия не активна")
             chip = f"{s_.username}  ·  {lic}" + ("  ·  без сети" if s_.offline else "")
-            self.license_item = cv.create_text(
-                self.W - int(150 * s), int(50 * s), text=chip,
-                anchor="e", fill=p["text_dim"], font=font(10), tags="hub")
             self.btn_logout = tk.Button(
                 self.frame, text="Выйти", command=self._logout, bd=0, relief="flat",
                 cursor="hand2", bg=p["surface_alt"], fg=p["text"],
                 activebackground=p["surface_hi"], activeforeground=p["text"],
                 font=font(10), padx=int(round(14 * s)), pady=int(round(6 * s)),
                 highlightthickness=0, takefocus=0)
-            cv.create_window(self.W - int(70 * s), int(50 * s),
-                             window=self.btn_logout, tags="hub")
+            self.btn_logout.update_idletasks()
+            lw = max(1, self.btn_logout.winfo_reqwidth())
+            lx = tx - size // 2 - int(round(14 * s)) - lw // 2
+            cv.create_window(lx, ty, window=self.btn_logout, tags="hub")
+            self.license_item = cv.create_text(
+                lx - lw // 2 - int(round(14 * s)), ty, text=chip,
+                anchor="e", fill=p["text_dim"], font=font(10), tags="hub")
 
         cv.create_text(self.W // 2, int(142 * s), text="Что запустим?",
                        fill=p["text"], font=font(30, "bold"), tags="hub")
@@ -764,6 +1084,7 @@ class HubScreen:
         self.action_buttons = {}
         try:
             self.cv.delete("hub_actions")
+            self.cv.configure(cursor="")   # подпись обновления исчезла — сброс
         except tk.TclError:
             pass
 
@@ -772,7 +1093,9 @@ class HubScreen:
 
         Координаты считаются от фактического размера окна (W x H) и масштаба,
         поэтому при 100/150 % ряд остаётся в резервной строке FOOTER_H и не
-        пересекается ни с карточками, ни с «Выйти»/лицензией в шапке.
+        пересекается ни с карточками, ни с «Выйти»/лицензией в шапке. Если
+        есть обновление — слева от иконки появляется подпись «Доступна 1.3.3 —
+        что нового»; она ведёт в тот же диалог, что и иконка.
         """
         self._clear_actions()
         entries = self._service_entries()
@@ -783,14 +1106,56 @@ class HubScreen:
         total = len(entries) * size + (len(entries) - 1) * gap
         y = self.H - int(round(FOOTER_H / 2 * s))
         x = self.W - margin - total + size // 2
+        icons_left = x - size // 2
         for key, kind, hue, tooltip in entries:
             btn = _ServiceButton(
-                self.frame, self.p, kind, size, icons.NEON[hue],
+                self.frame, self.p, kind, size, self._hue(hue),
                 command=lambda k=key: self._service_action(k),
-                tooltip=tooltip, badge=(key == "update"))
+                tooltip=tooltip, badge=(key == "update"),
+                row_bg=self._backdrop_color_at(y))
             self.cv.create_window(x, y, window=btn, tags="hub_actions")
             self.action_buttons[key] = btn
             x += size + gap
+        if self._update_info is not None:
+            self._draw_update_line(icons_left - gap, y)
+
+    def _draw_update_line(self, x_right, y):
+        """Подпись «Доступна <версия> — что нового» слева от иконок.
+
+        Ширина ограничена: подпись не должна наезжать на «версия …» в центре
+        нижней строки. Если места совсем нет — показываем короткий вариант,
+        при этом бейдж на иконке остаётся в любом случае.
+        """
+        version = self._update_info.get("remote") or ""
+        text = (f"Доступна {version} — что нового" if version
+                else "Доступно обновление — что нового")
+        try:
+            item = self.cv.create_text(
+                x_right, y, text=text, anchor="e", fill=self._hue("lime"),
+                font=self._font(9, "bold"),
+                tags=("hub_actions", "hub_update_line"))
+            bbox = self.cv.bbox(item)
+            limit = self.W // 2 + int(round(30 * self.s))
+            if bbox and bbox[0] < limit:
+                self.cv.itemconfigure(item, text="Обновление — что нового")
+                bbox = self.cv.bbox(item)
+                if bbox and bbox[0] < limit:
+                    self.cv.delete(item)
+                    return
+            self.cv.tag_bind("hub_update_line", "<Button-1>",
+                             lambda e: self._service_action("update"))
+            self.cv.tag_bind("hub_update_line", "<Enter>",
+                             lambda e: self._set_cursor("hand2"))
+            self.cv.tag_bind("hub_update_line", "<Leave>",
+                             lambda e: self._set_cursor(""))
+        except tk.TclError:
+            pass
+
+    def _set_cursor(self, cursor):
+        try:
+            self.cv.configure(cursor=cursor)
+        except tk.TclError:
+            pass
 
     def _build_cards(self):
         """Раскладывает карточки сеткой: 1–2 в ряд, 3–6 — в два ряда."""
@@ -837,24 +1202,28 @@ class HubScreen:
         self._done.set(True)
 
     def _toggle_theme(self):
-        """Переключает тему редактора и сохраняет выбор в конфиг.
+        """Переключает светлую/тёмную тему хаба и сразу её применяет.
 
-        Само меню всегда тёмное (как экран входа), поэтому здесь только
-        сохраняем настройку и подтверждаем её тостом — палитра применится при
-        открытии редактора.
+        Выбор сохраняется в конфиг (``theme``), поэтому его видят и редактор,
+        и «Настройки». Хаб перерисовывается на месте: окно не пересоздаётся,
+        размер, позиция и состояние (карточки, бейдж обновления) сохраняются.
         """
+        if self._closed or self._finished:
+            return
         try:
             config = Config()
-            config["theme"] = "light" if config["theme"] == "dark" else "dark"
+            new_theme = "light" if config["theme"] == "dark" else "dark"
+            config["theme"] = new_theme
             config.save()
         except Exception as exc:
             print(f"[hub] не удалось переключить тему: {exc!r}")
             return
-        level = "светлая" if config["theme"] == "light" else "тёмная"
-        self.action = "theme"          # для единообразия с остальными действиями
-        self._track("theme_toggle", theme=config["theme"])
+        self._track("theme_toggle", theme=new_theme)
+        self._render_theme(new_theme)
+        # тост уже после перерисовки: палитра тоста тоже новая
+        level = "светлая" if new_theme == "light" else "тёмная"
         try:
-            self.toasts.show(f"Тема редактора: {level}", kind="info")
+            self.toasts.show(f"Тема: {level}", kind="info", duration=1800)
         except Exception:
             pass
 
@@ -1033,6 +1402,7 @@ class HubScreen:
                 self.root.lift()
                 self.root.focus_force()
                 self._hub_withdrawn = False
+                self._flush_update_toast()   # показать тост, отложенный модулем
         except tk.TclError:
             pass
 
@@ -1138,14 +1508,40 @@ class HubScreen:
         if self._finished or self._exit_requested:
             return
         self._exit_requested = True
+        self._cancel_update_jobs()      # таймеры не должны пережить выход
         self.result = None
         self._done.set(True)
+
+    def _cancel_update_jobs(self):
+        """Снимает все отложенные вызовы обновлений и привязку <FocusIn>.
+
+        Вызывается при закрытии хаба и при выходе на установку обновления:
+        висящий ``after`` после уничтожения окна — это TclError в консоли и
+        лишний фоновый запрос в сеть.
+        """
+        for attr in ("_update_timer_job", "_update_poll_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self._focus_bind_id is not None:
+            try:
+                self.root.unbind("<FocusIn>", self._focus_bind_id)
+            except Exception:
+                pass
+            self._focus_bind_id = None
+        self._update_checking = False
 
     def _finish(self):
         if getattr(self, "_finished", False):
             return
         self._finished = True
         self._closed = True
+        # сначала таймеры/привязки: окно ещё живо, after_cancel отработает
+        self._cancel_update_jobs()
         # если меню было спрятано под окном модуля — вернуть его, иначе окно
         # приложения «зависнет» невидимым
         if getattr(self, "_hub_withdrawn", False):
@@ -1158,7 +1554,8 @@ class HubScreen:
             self.toasts.clear()
         except Exception:
             pass
-        self.backdrop.stop()
+        if self.backdrop is not None:
+            self.backdrop.stop()
         try:
             self._cancel_titlebar()            # снять отложенные вызовы DWM
         except Exception:

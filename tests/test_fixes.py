@@ -645,3 +645,70 @@ def test_batch_collect_jobs(tmp_path):
     jobs = batch._collect_jobs({"recursive": Var(False)}, str(tmp_path / "few"),
                                str(tmp_path / "x"), 1, logs.append)
     assert len(jobs) == 2
+
+
+# ------------------------------------------------ целостность: сборка/старт
+def test_build_files_index_schema_and_exclusions(tmp_path):
+    """build.py пишет files.json рядом с exe: размеры, sha256, без логов/tmp."""
+    import hashlib
+    import json
+
+    import build
+    from photogrid.version import __version__
+
+    app_dir = tmp_path / "EcoBuroSystem"
+    (app_dir / "_internal" / "nested").mkdir(parents=True)
+    (app_dir / "EcoBuroSystem.exe").write_bytes(b"exe-bytes")
+    (app_dir / "_internal" / "python313.dll").write_bytes(b"dll-bytes")
+    (app_dir / "_internal" / "nested" / "data.bin").write_bytes(b"data")
+    (app_dir / "run.log").write_bytes(b"log")
+    (app_dir / "update.tmp").write_bytes(b"tmp")
+    (app_dir / "files.json").write_text("{}", encoding="utf-8")   # старый индекс
+
+    target = build.write_files_index(app_dir)
+    assert target == app_dir / "files.json"
+    payload = json.loads(target.read_text(encoding="utf-8"))
+
+    assert payload["version"] == __version__
+    assert payload["generated"].endswith("Z")
+    files = payload["files"]
+    assert set(files) == {
+        "EcoBuroSystem.exe",
+        "_internal/python313.dll",
+        "_internal/nested/data.bin",
+    }
+    for rel, meta in files.items():
+        data = (app_dir / rel).read_bytes()
+        assert meta["size"] == len(data)
+        assert meta["sha256"] == hashlib.sha256(data).hexdigest()
+    assert all("\\" not in rel for rel in files)      # POSIX-разделители
+
+
+def test_build_files_index_missing_dir_returns_none(tmp_path):
+    import build
+    assert build.write_files_index(tmp_path / "nope") is None
+
+
+def test_startup_integrity_skips_silently_without_files_json(tmp_path, monkeypatch):
+    """Dev/старая сборка: нет files.json — ни сплэша с ошибкой, ни исключения."""
+    from photogrid import integrity
+    from photogrid import app as app_module
+
+    integrity.clear_cache()
+    monkeypatch.setattr(integrity, "find_exe_dir", lambda: tmp_path)
+    monkeypatch.setattr(sys, "argv", ["PhotoEnjoyer", "--no-splash"])
+    splash, index = app_module._startup_integrity(None)   # root не нужен
+    assert splash is None and index is None
+    assert integrity.check_fast(tmp_path)["skipped"] is True
+
+
+def test_updater_startup_status_text(monkeypatch):
+    from photogrid import updater
+
+    updater.set_pending(None)
+    assert updater.startup_status_text() is None
+    updater.set_pending({"available": True, "remote": "1.3.3"})
+    assert updater.startup_status_text() == "✓ 1.3.3 — доступна"
+    updater.set_pending({"available": False, "remote": "1.3.3"})
+    assert updater.startup_status_text() == "✓ актуальна"
+    updater.set_pending(None)

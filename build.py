@@ -18,7 +18,8 @@ import json
 import re
 import shutil
 import subprocess
-from datetime import date
+import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -384,6 +385,74 @@ def _sha256(p: Path) -> str:
     return h.hexdigest()
 
 
+def write_files_index(app_dir: Path | None = None) -> Path | None:
+    """Сгенерировать ``files.json`` рядом с EXE для проверки целостности.
+
+    Индексируются все файлы ``dist/<AppExeName>/**`` (включая сам EXE и
+    ``_internal``), кроме изменяемых ``*.log``/``*.tmp``. Хэши считаются
+    потоково, поэтому 120+ МБ сборки не поднимают память.
+
+    Вызывать ПОСЛЕ подписи кода: подпись меняет байты EXE, и хэш, снятый до
+    неё, ругался бы на каждой установке. Пути в индексе — POSIX-строки
+    относительно папки приложения, чтобы ``photogrid.integrity`` одинаково
+    работал на Windows и в тестах.
+    """
+    target_dir = Path(app_dir) if app_dir is not None else DIST / branding.APP_EXE_NAME
+    if not target_dir.is_dir():
+        print(f"✗ files.json: нет папки {target_dir}")
+        return None
+
+    started = time.perf_counter()
+    files: dict[str, dict] = {}
+    total_bytes = 0
+    skipped = 0
+    for path in sorted(target_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.name == "files.json" or path.name.lower().endswith((".log", ".tmp")):
+            skipped += 1
+            continue
+        rel = path.relative_to(target_dir).as_posix()
+        try:
+            size = path.stat().st_size
+            digest = _sha256(path)
+        except OSError as exc:
+            print(f"✗ files.json: не прочитать {rel}: {exc}")
+            return None
+        files[rel] = {"size": size, "sha256": digest}
+        total_bytes += size
+
+    payload = {
+        "version": __version__,
+        "generated": datetime.now(timezone.utc).isoformat(
+            timespec="seconds").replace("+00:00", "Z"),
+        "files": files,
+    }
+    target = target_dir / "files.json"
+    # Пишем через *.tmp и подменяем: оборванная генерация не оставит
+    # полувалидный JSON, который потом «молча» пропустит проверку.
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False,
+                                  separators=(",", ":")),
+                       encoding="utf-8")
+        tmp.replace(target)
+    except OSError as exc:
+        print(f"✗ files.json не записан: {exc}")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+
+    elapsed = time.perf_counter() - started
+    size_kb = target.stat().st_size / 1024
+    print(f"✓ files.json: {len(files)} файлов, {total_bytes / 1024 / 1024:.1f} МБ, "
+          f"{size_kb:.0f} КБ индекс, {elapsed:.1f} с"
+          + (f" (пропущено {skipped})" if skipped else ""))
+    return target
+
+
 def print_manifest_snippet(has_installer):
     if not has_installer:
         return
@@ -471,6 +540,11 @@ def main():
     cleanup_build_dir()
     # сначала подписываем сам exe (он упаковывается в установщик), затем установщик
     codesign.sign_files([DIST / EXE_NAME], description=branding.APP_NAME)
+    # Индекс целостности — после подписи EXE и до Inno: иначе хэш exe устареет
+    # от подписи, а файл должен попасть в установщик вместе с остальными.
+    if write_files_index() is None:
+        print("✗ сборка без files.json не имеет смысла — остановлено")
+        sys.exit(1)
     has_installer = build_installer(dsh_ready)
     if has_installer:
         codesign.sign_files([INSTALLER / f"{branding.APP_EXE_NAME}-Setup-{__version__}.exe"],
