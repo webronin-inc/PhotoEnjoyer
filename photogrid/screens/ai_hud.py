@@ -36,6 +36,13 @@ GRID = "#111A24"      # сетка ленты
 SCAN_A = "#0A0F16"
 SCAN_B = "#0B1119"
 SCAN_STEP = 3
+# Поиск по ленте (пункт 4): жёлтая подложка совпадений и янтарная — текущего.
+# На тёмном фоне чистый жёлтый режет глаз, поэтому берём приглушённые
+# оттенки: подложка читается как маркер, но текст остаётся контрастным.
+SEARCH_HIT_BG = "#4A3A0E"
+SEARCH_HIT_FG = "#FDE68A"
+SEARCH_CUR_BG = "#F59E0B"
+SEARCH_CUR_FG = "#140E00"
 
 # Семантические имена + совместимость с прежними ключами темы (surface/accent…):
 # старые места окна (баннер, диалоги пополнения) читают их через panel.p.
@@ -45,6 +52,8 @@ HUD = {
     "text": TEXT, "muted": MUTED, "dim": DIM,
     "cyan": CYAN, "magenta": MAGENTA, "lime": LIME, "amber": AMBER,
     "red": RED, "grid": GRID,
+    "search_hit": SEARCH_HIT_BG, "search_hit_fg": SEARCH_HIT_FG,
+    "search_cur": SEARCH_CUR_BG, "search_cur_fg": SEARCH_CUR_FG,
     # ---- совместимость со старой палитрой DARK
     "surface": PANEL, "surface_alt": PANEL2, "surface_hi": BORDER,
     "text_dim": MUTED, "text_faint": DIM,

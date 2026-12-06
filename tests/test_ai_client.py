@@ -2511,6 +2511,12 @@ def test_chat_context_menu_closes_on_escape_and_outside_click(root, tmp_path):
               if isinstance(child, tk.Label)]
     assert "Переименовать" in labels and "Удалить" in labels
     assert "Закрепить" in labels
+    # Показываем корень и отдаём фокус панели: без этого на Windows
+    # синтетическое событие Esc может не дойти до привязки окна (в реальном
+    # приложении окно всегда видимо и в фокусе).
+    root.deiconify()
+    panel.focus_force()
+    panel.update_idletasks()
     panel.event_generate("<Escape>")
     pump(root, 0.1)
     assert panel._chat_menu is None
@@ -3426,3 +3432,399 @@ def test_activity_warns_when_steps_over_twenty(root, tmp_path):
     assert "больше 20" in panel.activity_warning.cget("text")
     assert panel.activity_counter.cget("fg") == panel.p["amber"]
     panel.destroy()
+
+
+# ======================================== п. 3: экспорт переписки (MD/TXT/PDF)
+def _seed_export_chat(path):
+    """Чат с вложением и markdown-ответом — общий сценарий для экспорта."""
+    data = ai_store.empty_data()
+    chat = ai_store.new_chat(data, "agent", "Экспертиза конструкции")
+    chat["dsh_session_id"] = "sess-export-1"
+    now = time.time()
+    ai_store.append_message(data, chat["id"], {
+        "role": "user", "text": "Нужно КП по экспертизе конструкций.",
+        "ts": now - 60,
+        "attachments": [{"name": "смета.txt", "size": 4096, "kind": "text"}],
+    })
+    ai_store.append_message(data, chat["id"], {
+        "role": "assistant", "text": "**Готово**: срок — 10 рабочих дней.",
+        "ts": now,
+    })
+    ai_store.save("anna", data, path=path)
+    return data
+
+
+def test_export_chat_markdown_and_txt_content(root, tmp_path):
+    """Markdown: шапка/дата/режим/сообщения/вложения; TXT — без разметки."""
+    path = tmp_path / "anna.json"
+    _seed_export_chat(path)
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_AGENT)
+    pump(root, 0.2)
+
+    md_path = tmp_path / "переписка.md"
+    assert panel.export_chat("md", md_path) == md_path
+    text = md_path.read_text(encoding="utf-8")
+    assert text.startswith("# Экспертиза конструкции")
+    assert "**Дата:**" in text
+    assert "**Режим:** Агент" in text
+    assert "**Сессия DSH:** `sess-export-1`" in text
+    assert "## ВЫ ·" in text and "## АГЕНТ ·" in text
+    assert "Нужно КП по экспертизе конструкций." in text
+    # Markdown-исходник ответа не должен терять разметку.
+    assert "**Готово**: срок — 10 рабочих дней." in text
+    assert "**Вложения:**" in text and "смета.txt — 4,0 КБ (text)" in text
+    assert "Сохранено: переписка.md" in panel.notice.cget("text")
+    assert panel._last_export == md_path
+
+    txt_path = tmp_path / "переписка.txt"
+    assert panel.export_chat("txt", txt_path) == txt_path
+    plain = txt_path.read_text(encoding="utf-8")
+    assert "ЭКСПЕРТИЗА КОНСТРУКЦИИ" in plain
+    assert "Режим: Агент" in plain
+    assert "ВЫ ·" in plain and "АГЕНТ ·" in plain
+    assert "**Готово**" not in plain
+    assert "Готово: срок — 10 рабочих дней." in plain
+    assert "Вложения:" in plain and "  - смета.txt — 4,0 КБ (text)" in plain
+    panel.destroy()
+
+
+def test_export_menu_hides_pdf_without_word_and_saves_with_it(
+        root, tmp_path, monkeypatch):
+    """PDF-пункт неактивен без Word с подсказкой; с Word — сохраняет файл."""
+    path = tmp_path / "anna.json"
+    _seed_export_chat(path)
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna",
+                   mode=MODE_AGENT)
+    pump(root, 0.2)
+
+    monkeypatch.setattr(ai_chat, "pdf_available", lambda: False)
+    menu = panel._show_export_menu()
+    pump(root, 0.1)
+    assert menu is not None and menu.winfo_exists()
+    assert panel._export_menu_items["md"]["enabled"] is True
+    assert panel._export_menu_items["txt"]["enabled"] is True
+    pdf_item = panel._export_menu_items["pdf"]
+    assert pdf_item["enabled"] is False
+    assert "Word" in pdf_item["hint"]
+    assert pdf_item["label"].cget("text") == "PDF (.pdf)"
+    # Прямой экспорт в PDF тоже честно отказывает, файла не появляется.
+    target = tmp_path / "переписка.pdf"
+    assert panel.export_chat("pdf", target) is None
+    assert not target.exists()
+    assert "PDF" in panel.notice.cget("text")
+    panel._close_export_menu()
+
+    # Word «появился»: пункт активен, конвертер подставной.
+    monkeypatch.setattr(ai_chat, "pdf_available", lambda: True)
+    monkeypatch.setattr(
+        ai_chat, "export_chat_pdf",
+        lambda chat, out: (Path(out).write_bytes(b"%PDF-1.4\n"),
+                           Path(out))[1])
+    menu = panel._show_export_menu()
+    pump(root, 0.1)
+    assert panel._export_menu_items["pdf"]["enabled"] is True
+    assert panel.export_chat("pdf", target) == target
+    assert target.exists() and target.read_bytes().startswith(b"%PDF")
+    assert "Сохранено: переписка.pdf" in panel.notice.cget("text")
+    panel._close_export_menu()
+    panel.destroy()
+
+
+# ================================================= п. 4: поиск (Ctrl+F)
+def test_search_highlights_navigates_and_esc_clears(root, tmp_path):
+    """Поиск находит сообщения и заголовки, листает и снимает подсветку."""
+    path = tmp_path / "anna.json"
+    data = _seed_store(path, [
+        ("Смета по объекту", "chat",
+         [("user", "Посчитай смету."),
+          ("assistant", "Смета готова: 85 000 ₽. Вторая смета ниже.")], ""),
+        ("Письмо заказчику", "chat", [("user", "Напиши письмо.")], ""),
+    ])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    pump(root, 0.3)
+    # Активным после сева становится последний чат — открываем нужный.
+    assert panel.activate_chat(data["chats"][0]["id"])
+    pump(root, 0.2)
+
+    assert panel.open_search() is not None
+    panel.search_input.insert(0, "смет")
+    panel._search_refresh()
+    pump(root, 0.2)
+    results = panel._search_results
+    messages = [item for item in results if item["kind"] == "message"]
+    titles = [item for item in results if item["kind"] == "title"]
+    assert len(messages) == 3               # 1 в вопросе + 2 в ответе
+    assert len(titles) == 1                 # заголовок первого чата
+    assert panel.search_counter.cget("text") == f"1 из {len(results)}"
+    widget = messages[0]["widget"]
+    assert widget.tag_ranges(ai_chat.SEARCH_TAG)
+    assert widget.tag_ranges(ai_chat.SEARCH_CURRENT_TAG)
+    assert str(widget.tag_cget(ai_chat.SEARCH_TAG, "background")) == \
+        HUD["search_hit"]
+
+    # Enter: следующее совпадение, Shift+Enter (search_prev) — назад.
+    assert panel.search_next() == "break"
+    pump(root, 0.1)
+    assert panel._search_index == 1
+    assert panel.search_counter.cget("text") == f"2 из {len(results)}"
+    assert panel.search_prev() == "break"
+    pump(root, 0.1)
+    assert panel._search_index == 0
+
+    # Последний результат — заголовок: строка рейла подсвечена янтарным.
+    panel._search_goto(len(results) - 1)
+    pump(root, 0.1)
+    row = next(item for item in panel._chat_rows
+               if item["id"] == panel._store["active"])
+    assert row["title"].cget("fg") == HUD["amber"]
+
+    # Esc: закрывает поиск и снимает подсветку со всех сообщений.
+    assert panel._on_escape_hotkey() == "break"
+    pump(root, 0.1)
+    assert panel._search_open is False
+    assert panel._search_results == []
+    assert panel.search_counter.cget("text") == ai_chat.SEARCH_EMPTY_TEXT
+    for bubble in panel._bubble_objects:
+        assert bubble.text_widget.tag_ranges(ai_chat.SEARCH_TAG) == ()
+    assert row["title"].cget("fg") != HUD["amber"]
+    panel.destroy()
+
+
+def test_search_finds_other_chat_titles_only(root, tmp_path):
+    """Заголовок неактивного чата — тоже результат поиска."""
+    path = tmp_path / "anna.json"
+    data = _seed_store(path, [
+        ("Обычный чат", "chat", [("user", "Ничего особенного.")], ""),
+        ("Договор подряда", "chat", [("user", "Проверь договор.")], ""),
+    ])
+    panel = _panel(root, FakeAiClient(STATE), store_path=path, login="anna")
+    pump(root, 0.3)
+    assert panel.activate_chat(data["chats"][0]["id"])
+    pump(root, 0.2)
+    panel.open_search()
+    panel.search_input.insert(0, "подряда")
+    assert panel._search_refresh() == 1
+    item = panel._search_results[0]
+    assert item["kind"] == "title"
+    other = next(chat for chat in panel._store["chats"]
+                 if chat["title"] == "Договор подряда")
+    assert item["chat_id"] == other["id"]
+    assert item["chat_id"] != panel._store["active"]
+    panel.close_search()
+    panel.destroy()
+
+
+# ========================================== п. 7: превью картинок в сообщении
+def test_image_attachment_shows_thumbnail_and_click_opens_file(
+        root, tmp_path, monkeypatch):
+    """Картинка — миниатюра до 220×160 с открытием файла по клику."""
+    image_path = _make_png(tmp_path / "план.png")
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.2)
+    added, errors = panel.add_attachments([str(image_path)])
+    assert added and not errors
+    panel.input.insert("1.0", "Приложил план")
+    panel.send()
+    assert pump_until(
+        root, lambda: any(bubble.image_labels for bubble in panel._bubble_objects))
+
+    bubble = next(b for b in panel._bubble_objects if b.image_labels)
+    label = bubble.image_labels[0]
+    assert label.image.width() <= panel._px(ai_chat.THUMB_SIZE[0])
+    assert label.image.height() <= panel._px(ai_chat.THUMB_SIZE[1])
+    assert str(image_path.resolve()) in panel._thumb_cache
+    # Превью — вместо строки-чипа, а не вместе с ней.
+    assert not bubble.attachment_labels
+
+    opened = []
+    monkeypatch.setattr(ai_chat.os, "startfile",
+                        lambda path: opened.append(str(path)), raising=False)
+    label.event_generate("<Button-1>")
+    pump(root, 0.1)
+    assert opened and opened[0].endswith("план.png")
+
+    # Текстовые вложения остаются чипами — превью их не ломает.
+    text_path = _write_text(tmp_path / "смета.txt", "Итого: 85 000 ₽")
+    added, _errors = panel.add_attachments([str(text_path)])
+    assert added
+    panel._add_bubble("user", "Файл", attachments=list(panel._pending_attachments))
+    pump(root, 0.2)
+    chip_bubble = panel._bubble_objects[-1]
+    assert chip_bubble.attachment_labels and not chip_bubble.image_labels
+    assert "смета.txt" in chip_bubble.attachment_labels[0].cget("text")
+    panel.destroy()
+
+
+# ======================================== п. 11: копирование ответа кнопками
+def test_copy_buttons_copy_plain_text_and_markdown(root):
+    """«КОПИРОВАТЬ» — без разметки, «КОПИРОВАТЬ MD» — исходник в буфер."""
+    panel = _panel(root, FakeAiClient(STATE))
+    pump(root, 0.2)
+    raw = "**Готово**: срок — 10 дней.\n- пункт `код`"
+    panel._add_bubble("assistant", raw, who="Агент")
+    pump(root, 0.3)
+    bubble = panel._bubble_objects[-1]
+    assert bubble.btn_copy is not None
+    assert bubble.btn_copy.cget("text") == "КОПИРОВАТЬ"
+    assert bubble.btn_copy_md.cget("text") == "КОПИРОВАТЬ MD"
+
+    bubble.btn_copy.invoke()
+    pump(root, 0.1)
+    assert panel.clipboard_get() == "Готово: срок — 10 дней.\n- пункт код"
+    assert "Скопировано" in panel.notice.cget("text")
+
+    bubble.btn_copy_md.invoke()
+    pump(root, 0.1)
+    assert panel.clipboard_get() == raw
+
+    # У сообщения пользователя кнопок копирования нет.
+    panel._add_bubble("user", "Вопрос")
+    pump(root, 0.2)
+    assert panel._bubble_objects[-1].btn_copy is None
+    panel.destroy()
+
+
+# ============================================ п. 12: регенерация последнего
+def test_regenerate_chat_resends_last_question_and_keeps_old_answer(
+        root, tmp_path):
+    """Повтор не дублирует вопрос, старый ответ остаётся с пометкой «(повтор)»."""
+    path = tmp_path / "anna.json"
+    _seed_store(path, [
+        ("Диалог", "chat",
+         [("user", "Первый вопрос"), ("assistant", "Первый ответ")], ""),
+    ])
+    client = FakeAiClient(STATE, reply="Второй ответ")
+    panel = _panel(root, client, store_path=path, login="anna")
+    pump(root, 0.3)
+    before = len(panel._bubble_objects)
+
+    assert panel.regenerate() is not None
+    assert pump_until(root, lambda: not panel.busy
+                      and len(panel._bubble_objects) == before + 1)
+    # В модель ушёл только вопрос: собственный ответ не подмешивается.
+    assert client.sent == [{"role": "user", "content": "Первый вопрос"}]
+    texts = _bubble_texts(panel)
+    assert "Первый ответ" in texts and "Второй ответ" in texts
+    old = next(bubble for bubble in panel._bubble_objects
+               if bubble.get_text() == "Первый ответ")
+    assert old.repeat_marked is True
+    assert old.repeat_note.cget("text") == "(повтор)"
+    # В истории: вопрос + два ответа, без второго вопроса.
+    roles = [m["role"] for m in panel._active_chat()["messages"]]
+    assert roles == ["user", "assistant", "assistant"]
+    # «ПОВТОРИТЬ» теперь у нового ответа.
+    assert panel._bubble_objects[-1].btn_repeat.winfo_manager() == "pack"
+    panel.destroy()
+
+
+def test_regenerate_agent_reruns_engine_without_new_user_bubble(root, tmp_path):
+    """Повтор в режиме агента: engine.run с тем же запросом, без нового пузыря."""
+    engine = FakeAgentEngine(
+        lambda e: e.on_done({"text": "Ответ агента"}))
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Проверь папку проекта")
+    panel.send()
+    assert pump_until(root, lambda: not panel._agent_busy
+                      and len(engine.runs) == 1)
+    user_bubbles = len([b for b in panel._bubble_objects if b.role == "user"])
+
+    assert panel.regenerate() is not None
+    assert pump_until(root, lambda: not panel._agent_busy
+                      and len(engine.runs) == 2)
+    assert engine.runs[1] == engine.runs[0]
+    assert len([b for b in panel._bubble_objects
+                if b.role == "user"]) == user_bubbles
+    old = next(b for b in panel._bubble_objects
+               if b.get_text() == "Ответ агента" and b.repeat_marked)
+    assert old.repeat_note.cget("text") == "(повтор)"
+    panel.destroy()
+
+
+# ===================================== п. 10: горячие клавиши и справка «?»
+def test_hotkeys_search_inspector_settings_stub_and_help(root, tmp_path):
+    """Ctrl+F, Esc, Ctrl+Shift+P, Ctrl+, и справка «?» со списком сочетаний."""
+    panel = _panel(root, FakeAiClient(STATE),
+                   mode_file=tmp_path / "ai_mode.json")
+    pump(root, 0.3)
+    assert "Ctrl+F" in panel.status_hint.cget("text")
+
+    # Ctrl+F открывает поиск, Esc — закрывает его, а не окно.
+    assert panel._on_search_hotkey() == "break"
+    pump(root, 0.1)
+    assert panel._search_open is True
+    assert panel._on_escape_hotkey() == "break"
+    pump(root, 0.1)
+    assert panel._search_open is False
+
+    # Ctrl+Shift+P сворачивает/разворачивает «Пульт».
+    before = panel._inspector_open
+    assert panel._on_inspector_hotkey() == "break"
+    pump(root, 0.2)
+    assert panel._inspector_open is (not before)
+
+    # Ctrl+, — заглушка с тостом про «Пульт».
+    assert panel._on_settings_hotkey() == "break"
+    pump(root, 0.1)
+    assert "Пульт" in panel.notice.cget("text")
+
+    # «?» — HUD-справка со всеми сочетаниями.
+    dialog = panel.open_hotkeys()
+    pump(root, 0.2)
+    assert dialog is not None and dialog.winfo_exists()
+    keys = [row["key"] for row in dialog.rows]
+    for sequence, _action in ai_chat.HOTKEYS:
+        assert sequence in keys, sequence
+    assert dialog.heading.cget("text") == ai_chat.HOTKEYS_TITLE
+    assert dialog.bind("<Escape>")
+    assert panel._on_escape_hotkey() == "break"
+    pump(root, 0.1)
+    assert panel._hotkeys_dialog is None
+    assert not dialog.winfo_exists()
+    panel.destroy()
+
+
+def test_ctrl_enter_sends_message(root):
+    """Ctrl+Enter отправляет из поля ввода (клавиша Enter работает как раньше)."""
+    client = FakeAiClient(STATE)
+    panel = _panel(root, client)
+    pump(root, 0.2)
+    panel.input.insert("1.0", "Через горячую клавишу")
+    assert panel._on_send_hotkey() == "break"
+    assert pump_until(root, lambda: "Ответ модели" in _bubble_texts(panel))
+    assert client.sent[-1]["content"] == "Через горячую клавишу"
+    panel.destroy()
+
+
+def test_escape_closes_search_before_stopping_agent(root, tmp_path):
+    """Esc сначала закрывает поиск и только потом останавливает ход агента."""
+    release = threading.Event()
+
+    def run(engine):
+        release.wait(5)
+        engine.on_done({"text": "Готово"})
+
+    engine = FakeAgentEngine(run)
+    panel = agent_panel(root, engine, tmp_path)
+    assert pump_until(root, lambda: panel.balance == 42000)
+    panel.input.insert("1.0", "Долгий ход")
+    panel.send()
+    assert pump_until(root, lambda: panel._agent_busy)
+
+    panel.open_search()
+    pump(root, 0.1)
+    assert panel._search_open is True
+    assert panel._on_escape_hotkey() == "break"
+    pump(root, 0.1)
+    assert panel._search_open is False
+    assert panel._agent_busy is True          # поиск закрыт, ход не тронут
+
+    assert panel._on_escape_hotkey() == "break"
+    assert pump_until(root, lambda: not panel._agent_busy)
+    assert pump_until(root, lambda: engine.stops >= 1)
+    assert "Остановлено" in panel.agent_status.cget("text")
+    release.set()
+    pump(root, 0.2)
+    panel.destroy()
+

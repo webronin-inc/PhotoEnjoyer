@@ -41,19 +41,30 @@
 системная строка «Продолжить?». Под композером — черновая оценка стоимости
 запроса (символы/4, тариф из ``/ai/state``, множитель мышления 2,5).
 
+Дополнительные функции (пункты 3, 4, 7, 10–12 плана): экспорт переписки в
+Markdown/TXT/PDF (PDF — только при доступном Word), поиск по заголовкам чатов
+и ленте с подсветкой (Ctrl+F), превью картинок-вложений (Pillow, до 220×160),
+копирование ответа и Markdown-исходника, регенерация последнего ответа с
+пометкой «(повтор)», горячие клавиши и HUD-справка «?».
+
 Конструктор: ``AiChatPanel(parent, p, session, on_back, client=None, *,
 config=None, engine_factory=None, mode=None, mode_file=None, workspace=None,
-home_dir=None, store_dir=None, store_path=None, login=None)``.
+home_dir=None, store_dir=None, store_path=None, login=None,
+settings_opener=None)``.
 ``client``/``engine_factory`` нужны тестам и скриншотам: подставные объекты
 не ходят в сеть. ``mode`` жёстко задаёт стартовый режим (иначе он читается
 из чата/конфига/``ai_mode.json``), ``mode_file``/``workspace``/``home_dir``/
-``store_dir``/``store_path``/``login`` переопределяют пути.
+``store_dir``/``store_path``/``login`` переопределяют пути. ``settings_opener``
+— необязательный колбэк «открыть настройки AI»: без него Ctrl+, показывает
+тост-заглушку и разворачивает «Пульт».
 """
 import json
 import math
 import os
 import queue
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -80,9 +91,58 @@ from .ai_hud import HUD
 GREETING = ("Здравствуйте! Я AI-ассистент Eco Buro System. Спрошу по экспертизе, "
             "помогу с текстом, письмом или расчётом. Чем займёмся?")
 HINT = "Enter — отправить · Shift+Enter — новая строка"
-STATUS_HINT = ("Enter — отправить  ·  Shift+Enter — строка  ·  "
-               "Ctrl+K — новый чат")
+STATUS_HINT = ("Ctrl+K — чат  ·  Ctrl+F — поиск  ·  Ctrl+Enter — отправить  ·  "
+               "? — клавиши")
 NO_DETAILS = "Реквизиты уточняйте у администратора"
+
+# --------------------------------------------------------------- горячие клавиши
+# Справка и подсказки. Список — единый источник правды: его показывают
+# и HUD-оверлей «?», и справка в статус-строке (пункт 10 плана).
+HOTKEYS = (
+    ("Ctrl+K", "Новый чат"),
+    ("Ctrl+F", "Поиск по чатам и сообщениям"),
+    ("Ctrl+Enter", "Отправить сообщение"),
+    ("Esc", "Стоп · закрыть поиск · закрыть меню"),
+    ("Ctrl+Shift+P", "Свернуть/развернуть «Пульт»"),
+    ("Ctrl+,", "Настройки AI"),
+    ("Enter", "Отправить (в поле ввода)"),
+    ("Shift+Enter", "Новая строка"),
+    ("PageUp / PageDown", "Листать ленту"),
+    ("Home / End", "Начало / конец ленты"),
+)
+HOTKEYS_TITLE = "ГОРЯЧИЕ КЛАВИШИ"
+HOTKEYS_HINT = "Esc — закрыть справку"
+SETTINGS_STUB_TEXT = ("Отдельного окна настроек AI пока нет: мышление, модель, "
+                      "скан-линии и шаги — в «Пульте» справа.")
+
+# --------------------------------------------------------------- экспорт (п. 3)
+# Форматы: расширение → (подпись диалога, шаблон файла). PDF появляется
+# только при доступном Word/LibreOffice (photogrid.documents.pdf_export).
+EXPORT_FORMATS = {
+    "md": ("Markdown", "*.md"),
+    "txt": ("Текст", "*.txt"),
+    "pdf": ("PDF", "*.pdf"),
+}
+EXPORT_MODE_NAMES = {"chat": "Чат", "agent": "Агент"}
+EXPORT_ROLE_NAMES = {"user": "ВЫ", "assistant": "AI-АССИСТЕНТ"}
+EXPORT_AGENT_ROLE = "АГЕНТ"
+EXPORT_PDF_HINT = "нужен Word или LibreOffice"
+PNG_JPG_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+# --------------------------------------------------------------- поиск (п. 4)
+# Теги Text для подсветки: ``search_hit`` — все совпадения, ``search_cur`` —
+# текущее (янтарное). Имена постоянные: их же снимает Esc.
+SEARCH_TAG = "ai_search_hit"
+SEARCH_CURRENT_TAG = "ai_search_cur"
+SEARCH_EMPTY_TEXT = "0 из 0"
+SEARCH_NONE_TEXT = "нет совпадений"
+SEARCH_HINT = "Enter — далее · Shift+Enter — назад · Esc — закрыть"
+
+# ---------------------------------------------------------- превью картинок (п. 7)
+# Миниатюра не больше 220×160 (в логических пикселях, до умножения на DPI):
+# в ленте она не должна занимать пол-экрана. Кэш — по абсолютному пути.
+THUMB_SIZE = (220, 160)
+
 
 # ------------------------------------------------------------------ режимы
 MODE_CHAT = "chat"
@@ -877,6 +937,220 @@ def _duration_text(seconds):
     return f"{total // 60}:{total % 60:02d}"
 
 
+# ==================================================== экспорт переписки (п. 3)
+# Форматирование вынесено в чистые функции: их легко проверить тестом без
+# Tk, а панель отвечает только за диалог сохранения и тост.
+def strip_markdown(text) -> str:
+    """Markdown → обычный текст для «КОПИРОВАТЬ» и .txt.
+
+    Убираем только разметку: заборы ``` , обратные кавычки вокруг кода, ** и
+    __ , одиночные *курсивы*, решётки заголовков и «>» цитат. Содержимое
+    строк не меняется — это важно для писем и КП, которые копируют из ответа.
+    """
+    lines = []
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            continue                       # строка-забор, не текст сообщения
+        line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
+        line = re.sub(r"^\s{0,3}>\s?", "", line)
+        line = re.sub(r"(\*\*|__)(.+?)\1", r"\2", line)
+        line = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", line)
+        line = line.replace("`", "")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _export_datetime(value) -> str:
+    """Дата и время для шапки экспорта: «06.12.2026 02:41»."""
+    try:
+        stamp = float(value) if value else time.time()
+        return time.strftime("%d.%m.%Y %H:%M", time.localtime(stamp))
+    except (TypeError, ValueError, OSError):
+        return time.strftime("%d.%m.%Y %H:%M")
+
+
+def _export_role_name(chat, role) -> str:
+    """Подпись роли в экспорте: ВЫ / AI-АССИСТЕНТ / АГЕНТ."""
+    if role == "user":
+        return EXPORT_ROLE_NAMES["user"]
+    if str((chat or {}).get("mode") or MODE_CHAT) == MODE_AGENT:
+        return EXPORT_AGENT_ROLE
+    return EXPORT_ROLE_NAMES["assistant"]
+
+
+def _export_attachment_list(attachments) -> list:
+    """Подписи вложений для экспорта: «имя — размер (тип)»."""
+    out = []
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        name = str(att.get("name") or "файл")
+        kind = str(att.get("kind") or "file")
+        out.append(f"{name} — {format_size(att.get('size'))} ({kind})")
+    return out
+
+
+def _export_messages(chat):
+    """Сообщения чата в безопасном виде (без None и лишних типов)."""
+    out = []
+    for message in (chat or {}).get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "assistant")
+        text = str(message.get("text") or "")
+        if not text.strip() and not message.get("attachments"):
+            continue
+        out.append({"role": role, "text": text,
+                    "ts": message.get("ts"),
+                    "attachments": message.get("attachments") or []})
+    return out
+
+
+def format_chat_markdown(chat) -> str:
+    """Переписка чата в Markdown: заголовок, дата, режим, сообщения, файлы."""
+    chat = chat if isinstance(chat, dict) else {}
+    title = str(chat.get("title") or ai_store.DEFAULT_TITLE).strip()
+    mode = str(chat.get("mode") or MODE_CHAT)
+    messages = _export_messages(chat)
+    lines = [f"# {title}", ""]
+    lines.append(f"- **Дата:** {_export_datetime(chat.get('created'))}")
+    lines.append(f"- **Режим:** {EXPORT_MODE_NAMES.get(mode, mode)}")
+    lines.append(f"- **Сообщений:** {len(messages)}")
+    session_id = str(chat.get("dsh_session_id") or "").strip()
+    if session_id:
+        lines.append(f"- **Сессия DSH:** `{session_id}`")
+    lines.append("")
+    for message in messages:
+        role = _export_role_name(chat, message["role"])
+        stamp = _bubble_clock(message.get("ts"))
+        lines.append("---")
+        lines.append("")
+        lines.append(f"## {role} · {stamp}")
+        lines.append("")
+        text = message["text"].strip()
+        lines.append(text if text else "_сообщение без текста_")
+        lines.append("")
+        attachments = _export_attachment_list(message["attachments"])
+        if attachments:
+            lines.append("**Вложения:**")
+            lines.append("")
+            for item in attachments:
+                lines.append(f"- `{item}`")
+            lines.append("")
+    if not messages:
+        lines.append("_Сообщений пока нет._")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_chat_text(chat) -> str:
+    """Та же переписка обычным текстом для .txt (markdown-разметка снята)."""
+    chat = chat if isinstance(chat, dict) else {}
+    title = str(chat.get("title") or ai_store.DEFAULT_TITLE).strip()
+    mode = str(chat.get("mode") or MODE_CHAT)
+    messages = _export_messages(chat)
+    lines = [title.upper(), "=" * len(title), ""]
+    lines.append(f"Дата: {_export_datetime(chat.get('created'))}")
+    lines.append(f"Режим: {EXPORT_MODE_NAMES.get(mode, mode)}")
+    lines.append(f"Сообщений: {len(messages)}")
+    session_id = str(chat.get("dsh_session_id") or "").strip()
+    if session_id:
+        lines.append(f"Сессия DSH: {session_id}")
+    lines.append("")
+    for message in messages:
+        role = _export_role_name(chat, message["role"])
+        stamp = _bubble_clock(message.get("ts"))
+        lines.append("-" * 46)
+        lines.append(f"{role} · {stamp}")
+        lines.append("")
+        text = strip_markdown(message["text"]).strip()
+        lines.append(text if text else "(сообщение без текста)")
+        lines.append("")
+        attachments = _export_attachment_list(message["attachments"])
+        if attachments:
+            lines.append("Вложения:")
+            for item in attachments:
+                lines.append(f"  - {item}")
+            lines.append("")
+    if not messages:
+        lines.append("Сообщений пока нет.")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def safe_export_filename(chat, fmt) -> str:
+    """Имя файла по умолчанию: заголовок чата без запрещённых символов."""
+    chat = chat if isinstance(chat, dict) else {}
+    title = str(chat.get("title") or ai_store.DEFAULT_TITLE)
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title)
+    title = " ".join(title.split())[:60].strip(" .") or "chat"
+    stamp = time.strftime("%Y-%m-%d")
+    return f"{title} {stamp}.{fmt}"
+
+
+def pdf_available() -> bool:
+    """Есть ли чем сделать PDF (Word/LibreOffice через pdf_export).
+
+    Импорт ленивый: без Word модуль pdf_export тянет win32com и лишний раз
+    трогает реестр, а окно чата должно открываться быстро.
+    """
+    try:
+        from ..documents.pdf_export import word_available
+        return bool(word_available())
+    except Exception:
+        return False
+
+
+def _write_chat_docx(chat, target) -> Path:
+    """Сохранить переписку в .docx — промежуточный шаг для PDF через Word."""
+    from docx import Document
+    chat = chat if isinstance(chat, dict) else {}
+    document = Document()
+    document.add_heading(str(chat.get("title") or ai_store.DEFAULT_TITLE), level=0)
+    mode = str(chat.get("mode") or MODE_CHAT)
+    document.add_paragraph(f"Дата: {_export_datetime(chat.get('created'))}")
+    document.add_paragraph(f"Режим: {EXPORT_MODE_NAMES.get(mode, mode)}")
+    for message in _export_messages(chat):
+        document.add_paragraph("")
+        role = _export_role_name(chat, message["role"])
+        run = document.add_paragraph().add_run(
+            f"{role} · {_bubble_clock(message.get('ts'))}")
+        run.bold = True
+        text = strip_markdown(message["text"]).strip()
+        if text:
+            document.add_paragraph(text)
+        for item in _export_attachment_list(message["attachments"]):
+            document.add_paragraph(f"Вложение: {item}")
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    document.save(str(target))
+    return target
+
+
+def export_chat_pdf(chat, path) -> Path:
+    """Переписка → PDF через Word. Бросает исключение, если Word недоступен."""
+    from ..documents import pdf_export
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="ai-export-"))
+    try:
+        docx_path = _write_chat_docx(chat, workdir / "chat.docx")
+        result = pdf_export.docx_to_pdf(docx_path, path)
+        return Path(result or path)
+    finally:
+        # Временный DOCX не нужен пользователю: PDF уже готов (или ошибка).
+        for item in workdir.glob("*"):
+            try:
+                item.unlink()
+            except OSError:
+                pass
+        try:
+            workdir.rmdir()
+        except OSError:
+            pass
+
+
 class _Bubble:
     """Одно сообщение ленты: шапка роли, Text с markdown и подвал метрик.
 
@@ -895,11 +1169,19 @@ class _Bubble:
         self.ts = ts
         self.text_widget = None
         self.attachment_labels = []
+        self.image_labels = []
         self.metrics = {}
         self.header_label = None
         self.header_time = None
         self.footer = None
         self.footer_label = None
+        # Подвал ответа: копирование и повтор (пункты 11–12 плана).
+        self.copy_row = None
+        self.btn_copy = None
+        self.btn_copy_md = None
+        self.btn_repeat = None
+        self.repeat_note = None
+        self.repeat_marked = False
         user = role == "user"
         error = kind == "error"
         # Ошибки и разрешения — служебные строки ленты (тонкая линия с
@@ -1000,8 +1282,69 @@ class _Bubble:
         panel._prime_bubble_height(widget, role, text)
         if attachments:
             self.add_attachments(attachments)
+        if not user:
+            # Кнопки «КОПИРОВАТЬ»/«КОПИРОВАТЬ MD» и «ПОВТОРИТЬ» живут в
+            # подвале ответа. Для служебных строк (system/error) их нет.
+            self._build_footer()
 
-    # ------------------------------------------------------------ системная строка
+    # ------------------------------------------------------------ подвал ответа
+    def _build_footer(self):
+        """Подвал ответа: копирование одной кнопкой и «повтор» последнего.
+
+        Кнопка «ПОВТОРИТЬ» показана только у последнего ответа — панель
+        управляет этим через ``_update_repeat_buttons``. Метрики хода делят
+        тот же подвал и выравниваются вправо, чтобы не спорить с кнопками.
+        """
+        panel = self.panel
+        p = panel.p
+        self.footer = tk.Frame(self.bubble, bg=self.bg)
+        self.footer.pack(fill=tk.X, padx=panel._px(9),
+                         pady=(0, panel._px(5)))
+        self.copy_row = tk.Frame(self.footer, bg=self.bg)
+        self.copy_row.pack(side=tk.LEFT)
+        self.btn_copy = ai_hud.HudButton(
+            self.copy_row, panel._scale, "КОПИРОВАТЬ", self.copy_plain,
+            variant="subtle", height=panel._px(18), padx=4,
+            font=ai_hud.font_mono(7, True), fg=p["dim"], bg=self.bg)
+        self.btn_copy.pack(side=tk.LEFT)
+        self.btn_copy_md = ai_hud.HudButton(
+            self.copy_row, panel._scale, "КОПИРОВАТЬ MD", self.copy_markdown,
+            variant="subtle", height=panel._px(18), padx=4,
+            font=ai_hud.font_mono(7, True), fg=p["dim"], bg=self.bg)
+        self.btn_copy_md.pack(side=tk.LEFT, padx=(panel._px(2), 0))
+        # «ПОВТОРИТЬ» у последнего ответа: пакуется по требованию панели.
+        self.btn_repeat = ai_hud.HudButton(
+            self.copy_row, panel._scale, "ПОВТОРИТЬ", panel.regenerate,
+            variant="subtle", height=panel._px(18), padx=4,
+            font=ai_hud.font_mono(7, True), fg=p["amber"], bg=self.bg)
+        self.footer_label = tk.Label(
+            self.footer, text="", bg=self.bg,
+            fg=p["dim"], font=ai_hud.font_mono(7))
+        self.footer_label.pack(side=tk.RIGHT)
+
+    def copy_plain(self):
+        """«КОПИРОВАТЬ»: текст ответа без markdown-разметки."""
+        return self.panel._copy_text(strip_markdown(self.get_text()))
+
+    def copy_markdown(self):
+        """«КОПИРОВАТЬ MD»: исходный markdown ответа."""
+        return self.panel._copy_text(self.get_text())
+
+    def mark_repeat(self):
+        """Пометить старый ответ как «(повтор)» — его не удаляем при повторе."""
+        if self.repeat_marked or self.footer is None:
+            return False
+        try:
+            self.repeat_note = tk.Label(
+                self.footer, text="(повтор)", bg=self.bg,
+                fg=self.panel.p["amber"], font=ai_hud.font_mono(7))
+            self.repeat_note.pack(side=tk.LEFT, padx=(self.panel._px(6), 0))
+            self.repeat_marked = True
+        except tk.TclError:
+            return False
+        return True
+
+    # ------------------------------------------------------- вложения (п. 7)
     def _build_system(self, panel, text, attachments, error=False):
         """Тонкая служебная строка: иконка, dim/красный текст, без панели."""
         p = panel.p
@@ -1044,10 +1387,22 @@ class _Bubble:
         panel._bind_wheel(widget, "feed")
 
     def add_attachments(self, attachments):
-        """Чипы «📎 имя (размер)» под текстом уже отправленного сообщения."""
+        """Вложения сообщения: миниатюра для картинок, чип — для остальных.
+
+        Пункт 7: картинка показывается превью до 220×160 (Pillow), клик
+        открывает файл системным просмотрщиком. DOCX/PDF/текст остаются
+        прежней строкой «📎 имя (размер)» — их содержимое и так уходит в
+        контекст модели.
+        """
         p = self.panel.p
         for att in attachments or []:
             if not isinstance(att, dict):
+                continue
+            photo = None
+            if str(att.get("kind") or "").lower() == "image":
+                photo = self.panel._attachment_thumbnail(att)
+            if photo is not None:
+                self._add_image_preview(att, photo)
                 continue
             label = tk.Label(
                 self.bubble, text=attachment_chip_text(att, 44),
@@ -1057,6 +1412,40 @@ class _Bubble:
                        padx=self.panel._px(11),
                        pady=(0, self.panel._px(3)))
             self.attachment_labels.append(label)
+
+    def _add_image_preview(self, att, photo):
+        """Миниатюра вложения-картинки с подписью; клик — открыть файл."""
+        panel = self.panel
+        p = panel.p
+        anchor = "e" if self.role == "user" else "w"
+        wrap = tk.Frame(self.bubble, bg=self.bg)
+        wrap.pack(anchor=anchor, padx=panel._px(11),
+                  pady=(0, panel._px(4)))
+        holder = tk.Frame(
+            wrap, bg=p["panel2"], highlightthickness=1,
+            highlightbackground=ai_hud.mix(p["cyan"], p["border"], 0.55),
+            cursor="hand2")
+        holder.pack(anchor=anchor)
+        label = tk.Label(holder, image=photo, bd=0, bg=p["panel2"],
+                         cursor="hand2", takefocus=0)
+        label.image = photo                # держим ссылку: иначе Tk сотрёт
+        label.pack(padx=1, pady=1)
+        caption = tk.Label(
+            wrap, text=f"🖼 {str(att.get('name') or 'картинка')} · "
+                       f"{format_size(att.get('size'))}",
+            bg=self.bg, fg=p["dim"], font=ai_hud.font_mono(7),
+            anchor=anchor, cursor="hand2")
+        caption.pack(anchor=anchor, pady=(panel._px(1), 0))
+        for widget in (holder, label, caption):
+            widget.bind("<Button-1>",
+                        lambda _event, a=dict(att): panel._open_attachment(a),
+                        add="+")
+            widget.bind("<Enter>", lambda _e, w=holder: w.configure(
+                highlightbackground=p["cyan"]), add="+")
+            widget.bind("<Leave>", lambda _e, w=holder: w.configure(
+                highlightbackground=ai_hud.mix(p["cyan"], p["border"], 0.55)),
+                add="+")
+        self.image_labels.append(label)
 
     def set_metrics(self, tokens=None, seconds=None):
         """Подвал агентского пузыря: «1 230 t · 0:12» после хода."""
@@ -1071,14 +1460,10 @@ class _Bubble:
             return
         try:
             if self.footer is None:
-                self.footer = tk.Frame(self.bubble, bg=self.bg)
-                self.footer_label = tk.Label(
-                    self.footer, text="", bg=self.bg,
-                    fg=self.panel.p["dim"], font=ai_hud.font_mono(7))
-                self.footer_label.pack(side=tk.RIGHT)
+                self._build_footer()
             self.footer_label.configure(text="  ·  ".join(parts))
-            self.footer.pack(fill=tk.X, padx=self.panel._px(11),
-                             pady=(0, self.panel._px(6)))
+            self.footer.pack(fill=tk.X, padx=self.panel._px(9),
+                             pady=(0, self.panel._px(5)))
             self.metrics = {"tokens": tokens, "seconds": seconds}
         except tk.TclError:
             pass
@@ -1649,7 +2034,7 @@ class AiChatPanel(tk.Frame):
     def __init__(self, parent, p, session, on_back, client=None, *,
                  config=None, engine_factory=None, mode=None, mode_file=None,
                  workspace=None, home_dir=None, store_dir=None,
-                 store_path=None, login=None):
+                 store_path=None, login=None, settings_opener=None):
         # Окно живёт в собственной фиксированной HUD-палитре: p приходит из
         # темы приложения, но киберпанк-стиль не должен зависеть от темы.
         super().__init__(parent, bg=HUD["bg"], highlightthickness=0, bd=0)
@@ -1832,6 +2217,22 @@ class AiChatPanel(tk.Frame):
         self._chat_rows = []
         self._inflight_chat_id = None
         self._store = {}
+        # ---- превью картинок (п. 7): кэш PhotoImage по пути и карта
+        # «имя файла → путь» для сообщений, отправленных в этой сессии.
+        # В историю путь не пишется (приватность), поэтому после перезапуска
+        # окна картинка снова показывается строкой-чипом.
+        self._thumb_cache = {}
+        self._attachment_paths = {}
+        # ---- поиск (п. 4) и меню экспорта (п. 3)
+        self._search_open = False
+        self._search_results = []
+        self._search_index = -1
+        self._export_menu = None
+        self._export_menu_items = {}
+        self._export_bindings = []
+        self._hotkeys_dialog = None
+        self._settings_opener = settings_opener
+        self._last_export = None
         # Прокрутка: отложенное сохранение позиции ленты, точечные привязки
         # колеса и скроллбар списка чатов, который виден только при
         # переполнении.
@@ -1913,35 +2314,162 @@ class AiChatPanel(tk.Frame):
         self._render_pending_attachments()
         self._apply_mode(self._initial_mode, save=False)
         self.bind("<Destroy>", self._on_destroy, add="+")
-        # Ctrl+K — новый чат: подсказка в статус-строке не должна врать.
-        # bind_all не годится: у Text уже есть <Control-k> (удалить строку),
-        # поэтому поле перехватывает клавишу первым, а окно — всё остальное.
-        self._hotkey_window = self.winfo_toplevel()
-        self._hotkey_ids = []
-        for sequence in ("<Control-k>", "<Control-K>"):
-            try:
-                funcid = self._hotkey_window.bind(
-                    sequence, self._on_new_chat_hotkey, add="+")
-                self._hotkey_ids.append((sequence, funcid))
-            except tk.TclError:
-                pass
-            try:
-                self.input.bind(sequence, self._on_new_chat_hotkey)
-            except (tk.TclError, AttributeError):
-                pass
+        self._install_hotkeys()
         # Хаб тоже вызывает start(); повторный вызов безопасен.
         self.start()
 
-    def _on_new_chat_hotkey(self, event=None):
-        """Ctrl+K: новый чат в активном режиме (только в своём окне)."""
+    # ------------------------------------------------------- горячие клавиши
+    def _install_hotkeys(self):
+        """Развесить сочетания на окно и поле ввода (пункт 10 плана).
+
+        ``bind_all`` не годится: у Text уже есть свои <Control-k>/<Control-f>
+        (удалить строку, сдвинуть курсор), поэтому поле перехватывает клавишу
+        первым, а окно — всё остальное. Обработчики возвращают ``"break"``,
+        чтобы классовая привязка Text не сработала второй раз.
+        """
+        self._hotkey_window = self.winfo_toplevel()
+        self._hotkey_ids = []
+        bindings = (
+            (("<Control-k>", "<Control-K>"), self._on_new_chat_hotkey),
+            (("<Control-f>", "<Control-F>"), self._on_search_hotkey),
+            (("<Control-Return>", "<Control-KP_Enter>"), self._on_send_hotkey),
+            (("<Escape>",), self._on_escape_hotkey),
+            (("<Control-Shift-P>", "<Control-Shift-p>"),
+             self._on_inspector_hotkey),
+            (("<Control-comma>",), self._on_settings_hotkey),
+        )
+        for sequences, handler in bindings:
+            for sequence in sequences:
+                for widget in (self._hotkey_window, self.input):
+                    try:
+                        funcid = widget.bind(sequence, handler, add="+")
+                    except (tk.TclError, AttributeError):
+                        continue
+                    self._hotkey_ids.append((widget, sequence, funcid))
+
+    def _own_window_event(self, event):
+        """Событие пришло из этого окна, а не из диалога пополнения/справки."""
         try:
             widget = getattr(event, "widget", None)
-            if widget is not None and widget.winfo_toplevel() is not self.winfo_toplevel():
-                return None
+            if widget is not None:
+                return widget.winfo_toplevel() is self.winfo_toplevel()
         except (tk.TclError, AttributeError):
             pass
+        return True
+
+    def _on_new_chat_hotkey(self, event=None):
+        """Ctrl+K: новый чат в активном режиме (только в своём окне)."""
+        if not self._own_window_event(event):
+            return None
         self.new_chat()
         return "break"
+
+    def _on_search_hotkey(self, event=None):
+        """Ctrl+F: открыть (или закрыть) строку поиска по чатам и ленте."""
+        if not self._own_window_event(event):
+            return None
+        if self._search_open:
+            self._close_search()
+        else:
+            self.open_search()
+        return "break"
+
+    def _on_send_hotkey(self, event=None):
+        """Ctrl+Enter: отправить, не дожидаясь Enter (в поле ввода тоже)."""
+        if not self._own_window_event(event):
+            return None
+        if self._closed or self._agent_busy or self.busy or self.blocked:
+            return "break"
+        self.send()
+        return "break"
+
+    def _on_escape_hotkey(self, event=None):
+        """Esc: стоп → закрыть поиск → закрыть меню (в этом порядке).
+
+        Меню и поиск закрываются раньше остановки: если человек что-то
+        искал во время хода, Esc должен сначала убрать подсказку, а не
+        прервать ответ. Диалоги (подтверждение, справка) сюда не попадают:
+        у них своя привязка Esc и своё окно.
+        """
+        if not self._own_window_event(event):
+            return None
+        if self._chat_menu is not None:
+            self._close_chat_menu()
+            return "break"
+        if self._export_menu is not None:
+            self._close_export_menu()
+            return "break"
+        if self._search_open:
+            self._close_search()
+            return "break"
+        if self._agent_busy:
+            self.stop_agent()
+            return "break"
+        if self._hotkeys_dialog is not None:
+            self._close_hotkeys()
+            return "break"
+        return None
+
+    def _on_inspector_hotkey(self, event=None):
+        """Ctrl+Shift+P: свернуть/развернуть «Пульт»."""
+        if not self._own_window_event(event):
+            return None
+        self.toggle_inspector()
+        return "break"
+
+    def _on_settings_hotkey(self, event=None):
+        """Ctrl+,: настройки AI (или заглушка с тостом, если их ещё нет)."""
+        if not self._own_window_event(event):
+            return None
+        self.open_ai_settings()
+        return "break"
+
+    def open_ai_settings(self):
+        """Открыть настройки AI или честно сказать, что их пока нет.
+
+        Хаб не передаёт окно настроек в панель, поэтому по умолчанию это
+        заглушка: тост и развёрнутый «Пульт» — там живут все настройки AI.
+        Тесты/будущие экраны могут передать ``settings_opener``.
+        """
+        opener = getattr(self, "_settings_opener", None)
+        if callable(opener):
+            try:
+                opener()
+                return True
+            except Exception:
+                pass
+        self.set_inspector_open(True)
+        self._flash_notice(SETTINGS_STUB_TEXT, self.p["amber"])
+        return False
+
+    # --------------------------------------------------- справка «?» (п. 10)
+    def open_hotkeys(self):
+        """Открыть HUD-справку со всеми горячими клавишами."""
+        if self._closed:
+            return None
+        dialog = getattr(self, "_hotkeys_dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.lift()
+                    dialog.focus_force()
+                    return dialog
+            except tk.TclError:
+                pass
+            self._hotkeys_dialog = None
+        self._hotkeys_dialog = _HotkeysDialog(self)
+        return self._hotkeys_dialog
+
+    def _close_hotkeys(self):
+        """Закрыть справку (Esc, крестик, закрытие окна чата)."""
+        dialog, self._hotkeys_dialog = getattr(self, "_hotkeys_dialog", None), None
+        if dialog is None:
+            return None
+        try:
+            dialog.close()
+        except Exception:              # noqa: BLE001 - закрытие не должно падать
+            pass
+        return None
 
     # ------------------------------------------------------------- размеры
     def _px(self, value):
@@ -1993,6 +2521,9 @@ class AiChatPanel(tk.Frame):
         self._build_banner(center)
         self._build_fallback_banner(center)
         self._build_feed(center)
+        # Строка поиска — оверлей поверх ленты (п. 4): кладём её в holder,
+        # чтобы она не отнимала высоту у сообщений и не ломала раскладку.
+        self._build_search()
 
         # Строка «Отпустите, чтобы прикрепить» — только пока файл тащат над
         # окном; в обычном состоянии скрыта и места не занимает.
@@ -2080,6 +2611,20 @@ class AiChatPanel(tk.Frame):
             variant="subtle", height=self._px(26),
             font=self._mono(7, True), fg=p["muted"], bg=p["panel"])
         self.btn_inspector.pack(side=tk.RIGHT, padx=(self._px(6), 0))
+
+        # Экспорт переписки (п. 3): меню форматов прямо из шапки.
+        self.btn_export = ai_hud.HudButton(
+            right, self._scale, "ЭКСПОРТ", self._show_export_menu,
+            variant="subtle", height=self._px(26),
+            font=self._mono(7, True), fg=p["cyan"], bg=p["panel"])
+        self.btn_export.pack(side=tk.RIGHT, padx=(self._px(6), 0))
+
+        # «?» — справка по горячим клавишам (п. 10).
+        self.btn_help = ai_hud.HudButton(
+            right, self._scale, "?", self.open_hotkeys,
+            variant="subtle", width=self._px(24), height=self._px(26),
+            font=self._head(9), fg=p["muted"], bg=p["panel"])
+        self.btn_help.pack(side=tk.RIGHT, padx=(self._px(4), 0))
 
         self.btn_topup = ai_hud.HudButton(
             right, self._scale, "ПОПОЛНИТЬ", self.open_topup,
@@ -2288,6 +2833,327 @@ class AiChatPanel(tk.Frame):
             self.feed_canvas.bind(sequence, self._on_feed_key)
         self.feed_canvas.bind("<Button-1>", self._focus_feed, add="+")
         self.feed_inner.bind("<Button-1>", self._focus_feed, add="+")
+
+    # --------------------------------------------------- поиск по чатам (п. 4)
+    def _build_search(self):
+        """Строка поиска — HUD-оверлей в правом верхнем углу ленты.
+
+        Отдельная строка в раскладке отнимала бы высоту у сообщений, поэтому
+        панель кладётся поверх ``feed_holder`` через ``place``. Скрытая
+        панель не занимает места и не мешает прокрутке.
+        """
+        p = self.p
+        bar = ai_hud.HudPanel(
+            self.feed_holder, self._scale, bg=p["panel2"],
+            border=p["amber"], brackets=True)
+        self.search_bar = bar
+        self._search_place = {"relx": 1.0, "x": -self._px(12),
+                              "y": self._px(10), "anchor": "ne"}
+        inner = tk.Frame(bar.content, bg=p["panel2"])
+        inner.pack(fill=tk.BOTH, expand=True,
+                   padx=self._px(9), pady=self._px(7))
+        top = tk.Frame(inner, bg=p["panel2"])
+        top.pack(fill=tk.X)
+        tk.Label(top, text="ПОИСК", bg=p["panel2"], fg=p["amber"],
+                 font=self._mono(7, True)).pack(side=tk.LEFT)
+        self.search_counter = tk.Label(
+            top, text=SEARCH_EMPTY_TEXT, bg=p["panel2"], fg=p["muted"],
+            font=self._mono(8, True), anchor="w")
+        self.search_counter.pack(side=tk.LEFT, padx=(self._px(8), 0))
+        self.btn_search_close = ai_hud.HudButton(
+            top, self._scale, "✕", self._close_search, variant="subtle",
+            width=self._px(20), height=self._px(20),
+            font=self._mono(8, True), fg=p["muted"], bg=p["panel2"])
+        self.btn_search_close.pack(side=tk.RIGHT)
+        self.btn_search_next = ai_hud.HudButton(
+            top, self._scale, "↓", self.search_next, variant="subtle",
+            width=self._px(20), height=self._px(20),
+            font=self._mono(8, True), fg=p["cyan"], bg=p["panel2"])
+        self.btn_search_next.pack(side=tk.RIGHT, padx=(0, self._px(2)))
+        self.btn_search_prev = ai_hud.HudButton(
+            top, self._scale, "↑", self.search_prev, variant="subtle",
+            width=self._px(20), height=self._px(20),
+            font=self._mono(8, True), fg=p["cyan"], bg=p["panel2"])
+        self.btn_search_prev.pack(side=tk.RIGHT, padx=(0, self._px(2)))
+
+        self.search_input = tk.Entry(
+            inner, width=24, bd=0, relief="flat", bg=p["panel"],
+            fg=p["text"], insertbackground=p["amber"], highlightthickness=1,
+            highlightbackground=p["border"], highlightcolor=p["amber"],
+            font=ai_hud.font_mono(9), takefocus=True)
+        self.search_input.pack(fill=tk.X, pady=(self._px(5), 0))
+        self.search_hint = tk.Label(
+            inner, text=SEARCH_HINT, bg=p["panel2"], fg=p["dim"],
+            font=self._mono(7), anchor="w")
+        self.search_hint.pack(fill=tk.X, pady=(self._px(3), 0))
+        # Пустая панель не должна висеть над лентой.
+        bar.place_forget()
+
+        self.search_input.bind("<KeyRelease>", self._on_search_key, add="+")
+        self.search_input.bind("<Return>", self.search_next)
+        self.search_input.bind("<Shift-Return>", self.search_prev)
+        self.search_input.bind("<Down>", self.search_next)
+        self.search_input.bind("<Up>", self.search_prev)
+        self.search_input.bind("<Escape>", self._on_search_escape)
+
+    def open_search(self):
+        """Открыть поиск (Ctrl+F) и поставить фокус в поле."""
+        if self._closed:
+            return None
+        self._close_chat_menu()
+        self._close_export_menu()
+        self._search_open = True
+        try:
+            self.search_bar.place(**self._search_place)
+            self.search_bar.lift()
+            self.search_input.focus_set()
+            self.search_input.select_range(0, tk.END)
+        except (tk.TclError, AttributeError):
+            self._search_open = False
+            return None
+        self._search_refresh()
+        return self.search_bar
+
+    # Публичный алиас: так проще вызывать из тестов и будущих клавиш.
+    def close_search(self):
+        """Закрыть поиск и снять подсветку (Esc)."""
+        return self._close_search()
+
+    def _on_search_escape(self, event=None):
+        """Esc в строке поиска: закрыть только поиск, не трогая ход агента."""
+        self._close_search()
+        return "break"
+
+    def _close_search(self):
+        self._search_open = False
+        self._clear_search_marks()
+        self._search_results = []
+        self._search_index = -1
+        try:
+            self.search_bar.place_forget()
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.search_counter.configure(text=SEARCH_EMPTY_TEXT)
+        except (tk.TclError, AttributeError):
+            pass
+        return True
+
+    def _on_search_key(self, event=None):
+        """Ввод в строке поиска: пересчитать совпадения на каждый символ."""
+        keysym = str(getattr(event, "keysym", "") or "")
+        if keysym in ("Return", "KP_Enter", "Escape", "Up", "Down"):
+            return None
+        self._search_refresh()
+        return None
+
+    def _search_text_widgets(self):
+        """Text-виджеты ленты, в которых ищем (живые и существующие)."""
+        out = []
+        for bubble in list(self._bubble_objects):
+            widget = getattr(bubble, "text_widget", None)
+            if widget is None:
+                continue
+            try:
+                if widget.winfo_exists():
+                    out.append(widget)
+            except tk.TclError:
+                continue
+        return out
+
+    def _configure_search_tags(self, widget):
+        """Жёлтая подложка совпадений и янтарная — текущего (теги Text)."""
+        p = self.p
+        try:
+            widget.tag_configure(SEARCH_TAG, background=p["search_hit"],
+                                 foreground=p["search_hit_fg"])
+            widget.tag_configure(SEARCH_CURRENT_TAG,
+                                 background=p["search_cur"],
+                                 foreground=p["search_cur_fg"])
+        except tk.TclError:
+            pass
+
+    def _clear_search_marks(self):
+        """Снять подсветку со всех сообщений и строк списка чатов."""
+        for widget in self._search_text_widgets():
+            try:
+                widget.tag_remove(SEARCH_TAG, "1.0", "end")
+                widget.tag_remove(SEARCH_CURRENT_TAG, "1.0", "end")
+            except tk.TclError:
+                continue
+        for row in getattr(self, "_chat_rows", []):
+            self._highlight_search_row(row, False)
+        return None
+
+    def _highlight_search_row(self, row, on):
+        """Подсветить строку списка чатов, где совпал заголовок."""
+        if row is None:
+            return
+        frame = row.get("row")
+        title = row.get("title")
+        if frame is None or title is None:
+            return
+        try:
+            if on:
+                if "search_saved" not in row:
+                    row["search_saved"] = (frame.cget("highlightbackground"),
+                                           title.cget("fg"))
+                frame.configure(highlightbackground=self.p["amber"])
+                title.configure(fg=self.p["amber"])
+            else:
+                saved = row.pop("search_saved", None)
+                if saved:
+                    frame.configure(highlightbackground=saved[0])
+                    title.configure(fg=saved[1])
+        except tk.TclError:
+            pass
+
+    def _search_refresh(self):
+        """Пересчитать совпадения: заголовки чатов + текст текущей ленты."""
+        self._clear_search_marks()
+        self._search_results = []
+        self._search_index = -1
+        try:
+            query = self.search_input.get().strip()
+        except (tk.TclError, AttributeError):
+            query = ""
+        if not self._search_open or not query:
+            self._set_search_counter()
+            return 0
+        needle = query.lower()
+        # 1) Текст сообщений текущей ленты: все вхождения, включая повторы.
+        for bubble in list(self._bubble_objects):
+            widget = getattr(bubble, "text_widget", None)
+            if widget is None:
+                continue
+            try:
+                if not widget.winfo_exists():
+                    continue
+                text = widget.get("1.0", "end-1c")
+            except tk.TclError:
+                continue
+            low = text.lower()
+            if len(low) != len(text):
+                # Регистр изменил длину (редкие Unicode-случаи): ищем через
+                # регулярное выражение, чтобы индексы остались верными.
+                positions = [m.start() for m in re.finditer(re.escape(needle),
+                                                            low, re.IGNORECASE)]
+            else:
+                positions, start = [], 0
+                while True:
+                    found = low.find(needle, start)
+                    if found < 0:
+                        break
+                    positions.append(found)
+                    start = found + max(1, len(needle))
+            if not positions:
+                continue
+            self._configure_search_tags(widget)
+            for pos in positions:
+                begin = f"1.0 + {pos} chars"
+                end = f"1.0 + {pos + len(query)} chars"
+                try:
+                    widget.tag_add(SEARCH_TAG, begin, end)
+                    widget.tag_raise(SEARCH_TAG)
+                except tk.TclError:
+                    continue
+                self._search_results.append({
+                    "kind": "message", "widget": widget,
+                    "start": begin, "end": end,
+                    "bubble": bubble,
+                })
+        # 2) Заголовки чатов: подсвечиваем строку в рейле и запоминаем её.
+        for chat in ai_store.sorted_chats(self._store):
+            title = str(chat.get("title") or "")
+            if needle in title.lower():
+                self._search_results.append({
+                    "kind": "title", "chat_id": chat.get("id"),
+                    "title": title,
+                })
+        if self._search_results:
+            self._search_goto(0)
+        else:
+            self._set_search_counter()
+        return len(self._search_results)
+
+    def _set_search_counter(self, text=None):
+        text = text if text is not None else SEARCH_EMPTY_TEXT
+        try:
+            self.search_counter.configure(
+                text=text,
+                fg=(self.p["dim"] if not self._search_results
+                    else self.p["amber"]))
+        except (tk.TclError, AttributeError):
+            pass
+        return text
+
+    def search_next(self, event=None):
+        """Следующее совпадение (Enter в строке поиска, кнопка «↓»)."""
+        if not self._search_open:
+            return "break"
+        if not self._search_results:
+            self._search_refresh()
+        elif self._search_index >= 0:
+            self._search_goto(self._search_index + 1)
+        return "break"
+
+    def search_prev(self, event=None):
+        """Предыдущее совпадение (Shift+Enter, кнопка «↑»)."""
+        if not self._search_open:
+            return "break"
+        if not self._search_results:
+            self._search_refresh()
+        elif self._search_index >= 0:
+            self._search_goto(self._search_index - 1)
+        return "break"
+
+    def _search_goto(self, index):
+        """Перейти к совпадению: подсветить, прокрутить, обновить счётчик."""
+        total = len(self._search_results)
+        if not total:
+            self._set_search_counter()
+            return -1
+        index = int(index) % total
+        self._search_index = index
+        for widget in self._search_text_widgets():
+            try:
+                widget.tag_remove(SEARCH_CURRENT_TAG, "1.0", "end")
+            except tk.TclError:
+                continue
+        for row in getattr(self, "_chat_rows", []):
+            self._highlight_search_row(row, False)
+        result = self._search_results[index]
+        if result.get("kind") == "message":
+            widget = result.get("widget")
+            try:
+                widget.tag_add(SEARCH_CURRENT_TAG, result["start"], result["end"])
+                widget.tag_raise(SEARCH_CURRENT_TAG)
+                widget.see(result["start"])
+            except tk.TclError:
+                pass
+            self._scroll_widget_into_feed(widget)
+        else:
+            row = next((item for item in self._chat_rows
+                        if item.get("id") == result.get("chat_id")), None)
+            if row is not None:
+                self._highlight_search_row(row, True)
+                self._scroll_row_into_view(row)
+        self._set_search_counter(f"{index + 1} из {total}")
+        return index
+
+    def _scroll_widget_into_feed(self, widget):
+        """Прокрутить ленту так, чтобы совпадение было видно (примерно треть)."""
+        try:
+            if widget is None or not widget.winfo_exists():
+                return
+            self.feed_inner.update_idletasks()
+            offset = widget.winfo_rooty() - self.feed_inner.winfo_rooty()
+            total = max(1, int(self.feed_inner.winfo_height()))
+            view = max(1, int(self.feed_canvas.winfo_height()))
+            target = (offset - view * 0.3) / float(total)
+            self.feed_canvas.yview_moveto(max(0.0, min(1.0, target)))
+        except (tk.TclError, AttributeError):
+            pass
 
     def _schedule_feed_grid(self, _event=None):
         """Перерисовать сетку ленты не чаще, чем раз в 60 мс."""
@@ -3726,10 +4592,17 @@ class AiChatPanel(tk.Frame):
         """Свернуть/развернуть правый инспектор кнопкой «ПУЛЬТ»."""
         if self._closed:
             return self._inspector_open
-        self._inspector_open = not self._inspector_open
+        return self.set_inspector_open(not self._inspector_open)
+
+    def set_inspector_open(self, opened, *, save=True):
+        """Задать состояние «Пульта» (развернуть/свернуть) и применить его."""
+        if self._closed:
+            return self._inspector_open
+        self._inspector_open = bool(opened)
         self._apply_inspector_open()
         # Состояние «Пульта» запоминается вместе с режимом.
-        self._save_mode_state()
+        if save:
+            self._save_mode_state()
         return self._inspector_open
 
     def _apply_inspector_open(self):
@@ -4507,6 +5380,8 @@ class AiChatPanel(tk.Frame):
              lambda cid=chat_id: self.rename_chat_dialog(cid)),
             ("Открепить" if pinned else "Закрепить",
              lambda cid=chat_id: self.toggle_chat_pin(cid)),
+            ("Экспорт…",
+             lambda cid=chat_id: self.export_chat_dialog("md", chat_id=cid)),
             None,
             ("Удалить", lambda cid=chat_id: self.delete_chat_dialog(cid)),
         )
@@ -4541,15 +5416,26 @@ class AiChatPanel(tk.Frame):
             row.bind("<Enter>", hover, add="+")
             row.bind("<Leave>", lambda _e, w=row: hover(w, on=False),
                      add="+")
-        # Esc и клик вне меню закрывают оверлей.
+        # Esc и клик вне меню закрывают оверлей. Esc вешаем и на само окно,
+        # и на панель: синтетическое событие (тесты, некоторые оболочки) может
+        # прийти прямо на панель, не поднимаясь до привязки Toplevel.
         try:
             top = self.winfo_toplevel()
-            funcid = top.bind("<Escape>",
-                              lambda _e: self._close_chat_menu(), add="+")
-            self._menu_bindings.append((top, "<Escape>", funcid))
-            funcid = top.bind("<Button-1>",
-                              lambda e: self._on_menu_click_outside(e), add="+")
-            self._menu_bindings.append((top, "<Button-1>", funcid))
+            for widget in (top, self):
+                try:
+                    funcid = widget.bind(
+                        "<Escape>", lambda _e: self._close_chat_menu(), add="+")
+                except tk.TclError:
+                    continue
+                self._menu_bindings.append((widget, "<Escape>", funcid))
+            for widget in (top, self):
+                try:
+                    funcid = widget.bind(
+                        "<Button-1>",
+                        lambda e: self._on_menu_click_outside(e), add="+")
+                except tk.TclError:
+                    continue
+                self._menu_bindings.append((widget, "<Button-1>", funcid))
         except (tk.TclError, AttributeError):
             pass
         # Раскладываем и поднимаем меню над остальными виджетами панели.
@@ -4615,6 +5501,211 @@ class AiChatPanel(tk.Frame):
                 pass
         return None
 
+    # ------------------------------------------------ меню экспорта (п. 3)
+    def _show_export_menu(self, event=None):
+        """HUD-меню форматов экспорта: Markdown / Текст / PDF.
+
+        PDF-пункт неактивен и несёт подсказку, если Word/LibreOffice не
+        найден: скрывать пункт целиком хуже — человек не понимает, почему
+        формата нет. Ошибки — тостом, без модальных окон.
+        """
+        if self._closed:
+            return None
+        self._close_chat_menu()
+        self._close_export_menu()
+        p = self.p
+        try:
+            menu = tk.Frame(self, bg=p["panel2"], highlightthickness=1,
+                            highlightbackground=p["borderHi"], bd=0)
+        except tk.TclError:
+            return None
+        self._export_menu = menu
+        self._export_menu_items = {}
+        pdf_ok = pdf_available()
+
+        def add_item(key, title, hint, enabled, command):
+            row = tk.Frame(menu, bg=p["panel2"],
+                           cursor=("hand2" if enabled else "arrow"))
+            row.pack(fill=tk.X)
+            label = tk.Label(
+                row, text=title, bg=p["panel2"],
+                fg=(p["text"] if enabled else p["dim"]),
+                font=self._mono(8), anchor="w",
+                padx=self._px(12), pady=self._px(5),
+                cursor=("hand2" if enabled else "arrow"))
+            label.pack(fill=tk.X)
+            detail = tk.Label(
+                row, text=hint, bg=p["panel2"], fg=p["dim"],
+                font=self._mono(7), anchor="w",
+                padx=self._px(12), cursor=("hand2" if enabled else "arrow"))
+            if hint:
+                detail.pack(fill=tk.X, padx=0, pady=(0, self._px(4)))
+
+            def invoke(_event=None, cmd=command, ok=enabled):
+                self._close_export_menu()
+                if ok:
+                    cmd()
+                else:
+                    self._flash_notice("PDF недоступен: " + EXPORT_PDF_HINT + ".",
+                                       self.p["amber"])
+                return "break"
+
+            for widget in (row, label, detail):
+                widget.bind("<Button-1>", invoke, add="+")
+                widget.bind("<Enter>", lambda _e, w=row: w.configure(
+                    bg=ai_hud.tint(p["cyan"], 0.14)), add="+")
+                widget.bind("<Leave>", lambda _e, w=row: w.configure(
+                    bg=p["panel2"]), add="+")
+            self._export_menu_items[key] = {
+                "row": row, "label": label, "detail": detail,
+                "enabled": bool(enabled), "title": title, "hint": hint}
+
+        add_item("md", "Markdown (.md)", "заголовок, дата, режим, сообщения, вложения",
+                 True, lambda: self.export_chat_dialog("md"))
+        add_item("txt", "Текст (.txt)", "то же без markdown-разметки",
+                 True, lambda: self.export_chat_dialog("txt"))
+        add_item("pdf", "PDF (.pdf)",
+                 "" if pdf_ok else EXPORT_PDF_HINT,
+                 pdf_ok, lambda: self.export_chat_dialog("pdf"))
+
+        # Esc и клик вне меню закрывают оверлей (и на окне, и на панели —
+        # синтетическое событие может не дойти до привязки Toplevel).
+        try:
+            top = self.winfo_toplevel()
+            for widget in (top, self):
+                for sequence, handler in (
+                        ("<Escape>", lambda _e: self._close_export_menu()),
+                        ("<Button-1>", self._on_export_click_outside)):
+                    try:
+                        funcid = widget.bind(sequence, handler, add="+")
+                    except tk.TclError:
+                        continue
+                    self._export_bindings.append((widget, sequence, funcid))
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            menu.update_idletasks()
+            width = max(1, int(menu.winfo_reqwidth()))
+            height = max(1, int(menu.winfo_reqheight()))
+            anchor = getattr(self, "btn_export", None)
+            try:
+                x = (anchor.winfo_rootx() - self.winfo_rootx()
+                     if anchor is not None else 0)
+                y = (anchor.winfo_rooty() - self.winfo_rooty()
+                     + anchor.winfo_height() + self._px(2)
+                     if anchor is not None else 0)
+            except (tk.TclError, AttributeError, TypeError):
+                x = y = 0
+            x, y = self._fit_menu_position(
+                x, y, width, height,
+                max(1, int(self.winfo_width())), max(1, int(self.winfo_height())))
+            menu.place(x=x, y=y)
+            menu.lift()
+        except tk.TclError:
+            self._close_export_menu()
+            return None
+        return menu
+
+    def _on_export_click_outside(self, event):
+        """Клик мимо меню экспорта закрывает его (внутри — не закрывает)."""
+        menu = getattr(self, "_export_menu", None)
+        if menu is None:
+            return None
+        try:
+            window = str(event.widget)
+            root = str(menu)
+        except (AttributeError, tk.TclError):
+            return None
+        if window == root or window.startswith(root + "."):
+            return None
+        self._close_export_menu()
+        return None
+
+    def _close_export_menu(self):
+        """Закрыть меню экспорта и снять его временные привязки."""
+        menu, self._export_menu = getattr(self, "_export_menu", None), None
+        self._export_menu_items = {}
+        for widget, sequence, funcid in getattr(self, "_export_bindings", []):
+            try:
+                widget.unbind(sequence, funcid)
+            except (tk.TclError, AttributeError):
+                pass
+        self._export_bindings = []
+        if menu is not None:
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
+        return None
+
+    def export_chat_dialog(self, fmt="md", chat_id=None):
+        """Спросить путь и сохранить переписку в выбранном формате."""
+        if self._closed:
+            return None
+        fmt = str(fmt or "md").strip().lower()
+        if fmt not in EXPORT_FORMATS:
+            fmt = "md"
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
+        if chat is None:
+            return None
+        if fmt == "pdf" and not pdf_available():
+            self._flash_notice("PDF недоступен: " + EXPORT_PDF_HINT + ".",
+                               self.p["amber"])
+            return None
+        label, pattern = EXPORT_FORMATS[fmt]
+        try:
+            path = filedialog.asksaveasfilename(
+                parent=self.winfo_toplevel(),
+                title="Экспорт переписки",
+                initialfile=safe_export_filename(chat, fmt),
+                defaultextension="." + fmt,
+                filetypes=[(label, pattern), ("Все файлы", "*.*")])
+        except tk.TclError:
+            return None
+        if not path:
+            return None
+        return self.export_chat(fmt, path, chat_id=chat_id)
+
+    def export_chat(self, fmt="md", path=None, chat_id=None):
+        """Сохранить переписку в файл (``path`` — без диалога, для тестов).
+
+        Возвращает путь или None. Тост «Сохранено» — единственное
+        уведомление об успехе: модальных окон на успешные операции нет.
+        """
+        if self._closed:
+            return None
+        fmt = str(fmt or "md").strip().lower()
+        chat = (ai_store.get_chat(self._store, chat_id) if chat_id
+                else self._active_chat())
+        if chat is None:
+            return None
+        if fmt == "pdf":
+            if not pdf_available():
+                self._flash_notice("PDF недоступен: " + EXPORT_PDF_HINT + ".",
+                                   self.p["amber"])
+                return None
+        elif fmt not in ("md", "txt"):
+            self._flash_notice("Неизвестный формат экспорта.", self.p["amber"])
+            return None
+        if path is None:
+            return self.export_chat_dialog(fmt, chat_id=chat_id)
+        target = Path(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if fmt == "md":
+                target.write_text(format_chat_markdown(chat), encoding="utf-8")
+            elif fmt == "txt":
+                target.write_text(format_chat_text(chat), encoding="utf-8")
+            else:
+                export_chat_pdf(chat, target)
+        except Exception as exc:                # noqa: BLE001 - ошибка в тост
+            self._flash_notice(f"Не удалось сохранить: {exc}", self.p["amber"])
+            return None
+        self._last_export = target
+        self._flash_notice(f"Сохранено: {target.name}", self.p["lime"])
+        return target
+
     def toggle_chat_pin(self, chat_id):
         """Закрепить/открепить чат (пункт контекстного меню)."""
         pinned = ai_store.toggle_pinned(self._store, chat_id)
@@ -4678,6 +5769,9 @@ class AiChatPanel(tk.Frame):
 
     def _clear_feed(self):
         """Очистить ленту перед показом другого чата (сетка остаётся)."""
+        # Поиск держит ссылки на Text-виджеты ленты: их нельзя оставлять
+        # после перерисовки, иначе подсветка уйдёт в мёртвые виджеты.
+        self._close_search()
         try:
             for child in self.feed_inner.winfo_children():
                 if child is getattr(self, "feed_grid", None):
@@ -4697,6 +5791,7 @@ class AiChatPanel(tk.Frame):
         except (tk.TclError, AttributeError):
             pass
         self._schedule_feed_geometry()
+        self._update_repeat_buttons()
 
     def _render_active_chat(self):
         """Показать сообщения активного чата (или приветствие пустого)."""
@@ -4721,7 +5816,9 @@ class AiChatPanel(tk.Frame):
             if mode == MODE_AGENT:
                 self._agent_greet()
             else:
-                self._add_bubble("assistant", GREETING)
+                self._mark_greeting(self._add_bubble("assistant", GREETING))
+        # «ПОВТОРИТЬ» — только у последнего ответа (п. 12).
+        self._update_repeat_buttons()
         # Ширина ленты окончательно определяется после раскладки окна:
         # пересчитываем пузыри ещё раз, иначе последняя строка может обрезаться.
         try:
@@ -4929,17 +6026,117 @@ class AiChatPanel(tk.Frame):
         added, errors = [], []
         for path in paths or []:
             try:
-                added.append(append_attachment(self._pending_attachments, path))
+                attachment = append_attachment(self._pending_attachments, path)
             except AttachmentError as exc:
                 errors.append(str(exc))
+                continue
             except Exception as exc:
                 errors.append(f"Не удалось прикрепить «{Path(path).name}»: {exc}")
+                continue
+            added.append(attachment)
+            # Картинка: запоминаем путь, чтобы превью работало и после
+            # перерисовки ленты (в историю путь не пишется — приватность).
+            self._remember_attachment_path(attachment)
         self._render_pending_attachments()
         if errors:
             self._flash_notice(" ".join(errors[:2]))
         elif added:
             self._flash_notice(f"Прикреплено файлов: {len(added)}.")
         return added, errors
+
+    # ------------------------------------------------ превью картинок (п. 7)
+    def _remember_attachment_path(self, attachment):
+        """Запомнить путь к файлу по имени (только в памяти этой сессии)."""
+        if not isinstance(attachment, dict):
+            return None
+        path = str(attachment.get("path") or "").strip()
+        name = str(attachment.get("name") or "").strip()
+        if not path or not name:
+            return None
+        self._attachment_paths[name] = path
+        return path
+
+    def _attachment_path(self, attachment):
+        """Путь к файлу вложения: из самого словаря или из карты сессии."""
+        if not isinstance(attachment, dict):
+            return ""
+        path = str(attachment.get("path") or "").strip()
+        if path and os.path.isfile(path):
+            return path
+        name = str(attachment.get("name") or "").strip()
+        if name:
+            cached = str(self._attachment_paths.get(name) or "")
+            if cached and os.path.isfile(cached):
+                return cached
+        return ""
+
+    def _attachment_thumbnail(self, attachment):
+        """Pillow-миниатюра до 220×160; кэш по абсолютному пути.
+
+        Возвращает ``PhotoImage`` или None (файла нет/битый/нет Pillow) —
+        тогда сообщение покажет обычную строку-чип, а не пустую рамку.
+        """
+        path = self._attachment_path(attachment)
+        if not path:
+            return None
+        cached = self._thumb_cache.get(path)
+        if cached is not None:
+            return cached
+        try:
+            from PIL import Image, ImageTk
+        except Exception:
+            return None
+        try:
+            image = Image.open(path)
+            image.load()
+            # До 220×160 в логических пикселях; на 150 % DPI масштабируем,
+            # чтобы миниатюра не выглядела крошечной.
+            limit = (self._px(THUMB_SIZE[0]), self._px(THUMB_SIZE[1]))
+            image.thumbnail(limit)
+            photo = ImageTk.PhotoImage(image, master=self)
+        except Exception:
+            return None
+        self._thumb_cache[path] = photo
+        return photo
+
+    def _open_attachment(self, attachment):
+        """Клик по превью: открыть файл системным просмотрщиком."""
+        path = self._attachment_path(attachment)
+        if not path:
+            self._flash_notice("Файл недоступен: путь не сохранён в истории.",
+                               self.p["amber"])
+            return False
+        return self._open_path(path)
+
+    def _open_path(self, path):
+        """Открыть файл средствами ОС; ошибка — тостом, не исключением."""
+        target = str(path or "")
+        if not target or not os.path.isfile(target):
+            self._flash_notice("Файл не найден на диске.", self.p["amber"])
+            return False
+        try:
+            if os.name == "nt":
+                os.startfile(target)          # noqa: S606 - Windows shell open
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", target])
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except Exception as exc:              # noqa: BLE001 - показываем тостом
+            self._flash_notice(f"Не удалось открыть файл: {exc}", self.p["amber"])
+            return False
+        return True
+
+    # ------------------------------------------------ копирование (п. 11)
+    def _copy_text(self, text, toast="Скопировано"):
+        """Положить текст в буфер обмена и показать тост."""
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(str(text or ""))
+            self.update_idletasks()
+        except tk.TclError:
+            return False
+        self._flash_notice(toast, self.p["lime"])
+        return True
 
     def remove_attachment(self, index):
         """Убрать вложение по номеру (крестик на чипе)."""
@@ -5137,8 +6334,20 @@ class AiChatPanel(tk.Frame):
     def _agent_greet(self):
         self._agent_greeted = True
         folder = _short_path(self._workspace, 52)
-        self._add_bubble("assistant", AGENT_GREETING.format(folder=folder),
-                         who="Агент")
+        self._mark_greeting(self._add_bubble(
+            "assistant", AGENT_GREETING.format(folder=folder), who="Агент"))
+
+    def _mark_greeting(self, widget):
+        """Пометить приветствие: у него не должно быть «ПОВТОРИТЬ».
+
+        Приветствие — не ответ на запрос: повторять нечего, поэтому кнопка
+        повтора у него скрыта, а копирование остаётся.
+        """
+        bubble = self._bubble_for(widget) if widget is not None else None
+        if bubble is not None:
+            bubble.is_greeting = True
+            self._update_repeat_buttons()
+        return bubble
 
     # ------------------------------------------------------------ папка
     def _update_workspace_label(self):
@@ -6088,6 +7297,86 @@ class AiChatPanel(tk.Frame):
         self._hide_retry()
         self._start_agent_job(prompt)
 
+    # -------------------------------------------------- регенерация (п. 12)
+    def _last_user_message(self, chat=None):
+        """Последнее сообщение пользователя в чате (или None)."""
+        chat = chat if chat is not None else self._active_chat()
+        if chat is None:
+            return None
+        for message in reversed(chat.get("messages") or []):
+            if str(message.get("role") or "") == "user":
+                return message
+        return None
+
+    def regenerate(self):
+        """«ПОВТОРИТЬ»: заново отправить последний запрос пользователя.
+
+        Новое сообщение пользователя в историю не пишется — запрос тот же.
+        Старый ответ остаётся в ленте с пометкой «(повтор)». Для агента
+        повторяем сохранённый ``_last_prompt`` (сессия DSH помнит контекст),
+        для чата — обрезаем историю до последнего вопроса, чтобы модель не
+        продолжала собственный ответ.
+        """
+        if self._closed:
+            return None
+        if self._agent_busy or self.busy or self.blocked:
+            self._flash_notice("Дождитесь ответа или нажмите «Стоп».")
+            return None
+        chat = self._active_chat()
+        if chat is None:
+            return None
+        last_user = self._last_user_message(chat)
+        if last_user is None:
+            self._flash_notice("Нет запроса, который можно повторить.")
+            return None
+        # Помечаем именно предыдущий ответ: он остаётся в истории.
+        old_answer = None
+        for bubble in reversed(getattr(self, "_bubble_objects", [])):
+            if (getattr(bubble, "role", "") == "assistant"
+                    and getattr(bubble, "kind", "normal") not in ("system", "error")):
+                old_answer = bubble
+                break
+        if old_answer is not None:
+            old_answer.mark_repeat()
+        if self._mode == MODE_AGENT:
+            prompt = str(self._last_prompt or "").strip()
+            if not prompt:
+                prompt = agent_prompt(str(last_user.get("text") or ""),
+                                      last_user.get("attachments") or [])
+            if not prompt:
+                self._flash_notice("Нет запроса, который можно повторить.")
+                return None
+            self._hide_retry()
+            self._inflight_chat_id = chat["id"]
+            self._start_agent_job(prompt)
+            self._flash_notice("Повторяю последний запрос…", self.p["cyan"])
+            return prompt
+        # Серверный чат: история до последнего вопроса включительно.
+        prefix = []
+        for message in chat.get("messages") or []:
+            prefix.append({"role": message.get("role"),
+                           "content": str(message.get("text") or "")})
+            if message is last_user:
+                break
+        prefix = trim_history([item for item in prefix
+                               if str(item.get("content") or "").strip()])
+        if not prefix:
+            self._flash_notice("Нет запроса, который можно повторить.")
+            return None
+        self._inflight_chat_id = chat["id"]
+        self._history = prefix
+        self._last_chat_messages = list(prefix)
+        self._awaiting_user = True
+        self._hide_fallback_banner()
+        self._begin_turn()
+        self._set_busy(True)
+        client = self.client
+        self._submit(
+            lambda: client.chat(list(prefix),
+                                on_fallback=self._on_chat_fallback), "chat")
+        self._flash_notice("Повторяю последний запрос…", self.p["cyan"])
+        return prefix
+
     # ------------------------------------------------------ подтверждения
     def _queue_approval(self, item):
         if not isinstance(item, dict):
@@ -6482,7 +7771,30 @@ class AiChatPanel(tk.Frame):
             self._register_drop_target(getattr(bubble, "frame", None))
         self.after_idle(self._scroll_to_bottom)
         self._schedule_feed_geometry()
+        # «ПОВТОРИТЬ» переезжает к последнему ответу.
+        self._update_repeat_buttons()
         return bubble.text_widget
+
+    def _update_repeat_buttons(self):
+        """Показать «ПОВТОРИТЬ» только у последнего ответа ассистента."""
+        last = None
+        for bubble in getattr(self, "_bubble_objects", []):
+            if (getattr(bubble, "role", "") == "assistant"
+                    and getattr(bubble, "kind", "normal") not in ("system", "error")
+                    and not getattr(bubble, "is_greeting", False)):
+                last = bubble
+        for bubble in getattr(self, "_bubble_objects", []):
+            button = getattr(bubble, "btn_repeat", None)
+            if button is None:
+                continue
+            try:
+                if bubble is last:
+                    button.pack(side=tk.LEFT, padx=(self._px(6), 0))
+                else:
+                    button.pack_forget()
+            except tk.TclError:
+                continue
+        return last
 
     def _measure_font(self, spec):
         """Кэш tkfont.Font: измерение ширины не должно создавать шрифт каждый раз."""
@@ -7345,11 +8657,19 @@ class AiChatPanel(tk.Frame):
             self._save_active_scroll()
         except Exception:               # noqa: BLE001 - закрытие не должно падать
             pass
-        for sequence, funcid in getattr(self, "_hotkey_ids", []):
+        for widget, sequence, funcid in getattr(self, "_hotkey_ids", []):
             try:
-                self._hotkey_window.unbind(sequence, funcid)
+                widget.unbind(sequence, funcid)
             except (tk.TclError, AttributeError):
                 pass
+        self._hotkey_ids = []
+        # Поиск/меню/справка держат временные привязки — снимаем их тоже.
+        try:
+            self._close_search()
+            self._close_export_menu()
+            self._close_hotkeys()
+        except Exception:               # noqa: BLE001 - закрытие не должно падать
+            pass
         for attr in ("_job", "_typing_job", "_resize_job", "_notice_job",
                      "_agent_job", "_agent_ui_job", "_agent_tick_job",
                      "_grid_job", "_geometry_job", "_inspector_job",
@@ -7376,6 +8696,132 @@ class AiChatPanel(tk.Frame):
         if engine is not None:
             threading.Thread(target=self._shutdown_engine, args=(engine,),
                              daemon=True, name="ai-agent-close").start()
+
+
+class _HotkeysDialog(tk.Toplevel):
+    """HUD-оверлей «ГОРЯЧИЕ КЛАВИШИ»: сочетание → действие.
+
+    Маленькое немодальное окно поверх чата: список берётся из ``HOTKEYS``,
+    поэтому статус-строка, справка и обработчики не расходятся. Esc и
+    крестик закрывают; фокус на кнопке «ЗАКРЫТЬ», чтобы Enter тоже работал.
+    """
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel = panel
+        self.p = panel.p
+        self._scale = panel._scale
+        self._closed = False
+        self.rows = []
+        self.withdraw()
+        try:
+            self.title("Горячие клавиши — AI-ассистент")
+        except tk.TclError:
+            pass
+        self.configure(bg=self.p["bg"])
+        try:
+            self.transient(panel.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _e: self.close())
+        self._build()
+        self.update_idletasks()
+        try:
+            width = max(self._px(420), int(self.winfo_reqwidth()))
+            height = max(self._px(300), int(self.winfo_reqheight()))
+            x = max(0, panel.winfo_rootx()
+                    + (panel.winfo_width() - width) // 2)
+            y = max(0, panel.winfo_rooty()
+                    + (panel.winfo_height() - height) // 3)
+            self.geometry(f"{width}x{height}+{x}+{y}")
+        except tk.TclError:
+            pass
+        # Тёмный титул: светлая полоса над HUD-панелью выглядела бы чужой.
+        try:
+            schedule_dark_titlebar(
+                self, dark=True, caption_color=self.p["panel"],
+                text_color=self.p["text"], border_color=self.p["border"])
+        except Exception:
+            pass
+        self.deiconify()
+        try:
+            self.lift()
+            self.btn_close.focus_set()
+        except tk.TclError:
+            pass
+
+    def _px(self, value):
+        return max(1, int(round(value * self._scale)))
+
+    def _build(self):
+        p = self.p
+        outer = tk.Frame(self, bg=p["bg"])
+        outer.pack(fill=tk.BOTH, expand=True, padx=self._px(12),
+                   pady=self._px(12))
+        card = ai_hud.HudPanel(
+            outer, self._scale, bg=p["panel"], border=p["borderHi"],
+            brackets=True)
+        card.pack(fill=tk.BOTH, expand=True)
+        inner = tk.Frame(card.content, bg=p["panel"])
+        inner.pack(fill=tk.BOTH, expand=True,
+                   padx=self._px(16), pady=self._px(12))
+
+        head = tk.Frame(inner, bg=p["panel"])
+        head.pack(fill=tk.X)
+        tk.Label(head, text=HOTKEYS_TITLE, bg=p["panel"], fg=p["text"],
+                 font=ai_hud.font_head(12)).pack(side=tk.LEFT)
+        ai_hud.Chip(head, self._scale, "DSH · AI", fg=p["cyan"],
+                    bg=p["panel2"], border=p["border"],
+                    font=ai_hud.font_mono(7, True)).pack(side=tk.RIGHT)
+        self.heading = head.winfo_children()[0]
+        tk.Label(inner, text="Сочетания работают в окне AI-ассистента.",
+                 bg=p["panel"], fg=p["dim"],
+                 font=ai_hud.font_mono(8), anchor="w").pack(
+            fill=tk.X, pady=(self._px(2), self._px(8)))
+
+        for key, action in HOTKEYS:
+            row = tk.Frame(inner, bg=p["panel"])
+            row.pack(fill=tk.X, pady=self._px(2))
+            chip = ai_hud.Chip(
+                row, self._scale, key, fg=p["cyan"], bg=p["panel2"],
+                border=p["border"], font=ai_hud.font_mono(8, True),
+                padx=8, pady=2)
+            chip.pack(side=tk.LEFT)
+            label = tk.Label(row, text=action, bg=p["panel"], fg=p["text"],
+                             font=ai_hud.font_mono(8), anchor="w")
+            label.pack(side=tk.LEFT, padx=(self._px(12), 0))
+            self.rows.append({"key": key, "action": action,
+                              "chip": chip, "label": label})
+
+        tk.Frame(inner, bg=p["border"], height=1).pack(
+            fill=tk.X, pady=self._px(8))
+        foot = tk.Frame(inner, bg=p["panel"])
+        foot.pack(fill=tk.X)
+        tk.Label(foot, text=HOTKEYS_HINT, bg=p["panel"], fg=p["dim"],
+                 font=ai_hud.font_mono(7), anchor="w").pack(side=tk.LEFT)
+        self.btn_close = ai_hud.HudButton(
+            foot, self._scale, "ЗАКРЫТЬ", self.close, variant="ghost",
+            height=self._px(24), padx=10,
+            font=ai_hud.font_mono(8, True), fg=p["cyan"], bg=p["panel"])
+        self.btn_close.pack(side=tk.RIGHT)
+
+    def close(self, _event=None):
+        """Закрыть справку и отпустить ссылку в панели."""
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            if getattr(self.panel, "_hotkeys_dialog", None) is self:
+                self.panel._hotkeys_dialog = None
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        return None
 
 
 class _TopupDialog(tk.Toplevel):
