@@ -94,3 +94,36 @@ def test_build_script_imports():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert hasattr(mod, "main")
+
+
+def test_hud_editor_imports():
+    """HUD-каркас редактора (раздел 12) импортируется без Tk-окна."""
+    from photogrid.screens import ai_hud
+    from photogrid.app import HUD_PALETTE, _collect_image_paths
+    from photogrid.ui_widgets import HudProgressBar, SmoothScrollFrame, Slot
+
+    assert ai_hud.HUD["bg"] == HUD_PALETTE["bg"]
+    assert HUD_PALETTE["scheme"] == "dark"
+    for name in ("HudPanel", "HudButton", "Chip", "Section"):
+        assert hasattr(ai_hud, name)
+    assert SmoothScrollFrame and HudProgressBar and Slot
+    assert _collect_image_paths([]) == []
+
+
+def test_drop_collects_images_and_folders_without_tk(tmp_path):
+    """Файлы/папки из Проводника: только картинки, папка — по именам."""
+    from photogrid.app import _collect_image_paths
+
+    a = tmp_path / "a.jpg"
+    b = tmp_path / "b.txt"
+    c = tmp_path / "c.PNG"
+    for path in (a, b, c):
+        path.write_bytes(b"x")
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    (folder / "nested.webp").write_bytes(b"x")
+    (folder / "notes.md").write_bytes(b"x")
+
+    got = _collect_image_paths([str(b), str(folder), str(a), str(c)])
+    assert got == [str(folder / "nested.webp"), str(a), str(c)]
+    assert _collect_image_paths([str(b), str(tmp_path / "nope")]) == []

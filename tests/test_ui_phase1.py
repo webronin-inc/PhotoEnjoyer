@@ -89,8 +89,9 @@ def test_slot_context_menu_opens(app):
     class E:
         x_root, y_root = 400, 300
     app.on_slot_context_menu(E, 0)
-    pump(app.root, 0.2)
+    # меню создаётся синхронно; pump нужен только чтобы окно успело отрисоваться
     assert popup._current is not None
+    pump(app.root, 0.2)
     popup.close_current()
 
 
@@ -197,3 +198,264 @@ def _walk(w):
     yield w
     for c in w.winfo_children():
         yield from _walk(c)
+
+
+# ======================================================================
+#  Раздел 12 плана: HUD-каркас редактора фото, сетка, зум, прогресс
+# ======================================================================
+def _labels(widget):
+    return [w.cget("text") for w in _walk(widget)
+            if w.winfo_class() == "Label"]
+
+
+def _reset_photos(app):
+    """Вернуть пустой редактор и убрать тосты — чтобы тесты не влияли друг на друга."""
+    try:
+        app.clear_marks()
+    except Exception:
+        pass
+    if any(app.photos):
+        app.photos = [None] * len(app.photos)
+        app.captions = [""] * len(app.photos)
+        app.selected_slot = None
+        app._build_slots()
+        app.update_status()
+    try:
+        app.toasts.clear()
+    except Exception:
+        pass
+
+
+def test_editor_uses_ai_hud_shell(app):
+    """Шапка «ФОТО», три панели, магентовый активный инструмент, статус."""
+    from photogrid.screens import ai_hud as hud
+
+    app._set_section("collage")
+    app._set_active_tool("grid")
+    pump(app.root, 0.3)
+
+    # палитра редактора — тёмный ai_hud, а не тема хаба
+    assert app.palette["bg"] == hud.BG
+    assert app.palette["panel"] == hud.PANEL
+    assert "ФОТО" in _labels(app.header_panel)
+    assert app.header_back_btn.is_enabled()
+    assert app.tools_panel.winfo_ismapped()
+    assert app.grid_panel.winfo_ismapped()
+    assert app.right_panel.winfo_ismapped()
+
+    # активный инструмент — сетка, сегмент и рамка панели магентовые
+    assert app.active_tool == "grid"
+    assert app.tool_segment.get() == "grid"
+    assert app.grid_panel.cget("highlightbackground") == hud.MAGENTA
+
+    app.update_status()
+    assert any(key == "готовность" for key, _ in app.status_bar._metrics)
+    assert any(key == "фото" for key in _status_texts(app)) or \
+        "фото" in app.status_bar._text
+
+
+def _status_texts(app):
+    """Ключи и подписи, которые реально нарисованы в статус-строке."""
+    keys = [key for key, _ in app.status_bar._metrics]
+    keys.append(app.status_bar._text)
+    return keys
+
+
+def test_editor_keeps_mode_layout_and_quality_settings(app):
+    """Режим fit/fill, раскладка и качество по-прежнему пишутся в config."""
+    app._set_section("collage")
+    old_mode = app.config["mode"]
+    old_layout = app.config["layout"]
+    old_quality = app.config["quality"]
+    try:
+        app.mode_var.set("fill")
+        pump(app.root, 0.1)
+        assert app.config["mode"] == "fill"
+        app.mode_var.set(old_mode)
+        assert app.config["mode"] == old_mode
+
+        app.layout_var.set("1×1 — одно фото")
+        pump(app.root, 0.3)
+        assert app.config["layout"] == "1×1 — одно фото"
+        assert len(app.photos) == 1 and len(app.slot_widgets) == 1
+
+        app._on_quality_slider(85)
+        assert app.config["quality"] == 85
+        assert "85" in app.quality_label.cget("text")
+    finally:
+        app._on_quality_slider(old_quality)
+        app.layout_var.set(old_layout)
+        pump(app.root, 0.4)
+        _reset_photos(app)
+
+
+def test_grid_drop_highlights_and_places_files(app, tmp_path):
+    """DnD прямо в сетку: подсветка ячеек/баннер и раскладка по слотам."""
+    from PIL import Image
+
+    paths = []
+    for i in range(2):
+        path = tmp_path / f"drop_{i}.png"
+        Image.new("RGB", (48, 48), (i * 80 + 40, 90, 150)).save(path)
+        paths.append(str(path))
+
+    app._set_section("collage")
+    app._set_grid_zoom(168)
+    _reset_photos(app)
+    pump(app.root, 0.2)
+
+    app._on_grid_drop_enter(None)
+    assert app._drop_active
+    assert all(slot.drop_hint for slot in app.slot_widgets)
+    assert app._drop_banner.winfo_manager() == "pack"
+    assert app.grid_panel.cget("highlightbackground") == app.palette["magenta"]
+
+    class E:
+        data = "{" + paths[0] + "}"
+
+    result = app._on_grid_drop(E())
+    pump(app.root, 0.2)
+    assert result.lower() == "copy"
+    assert app.photos[0] == paths[0]
+    assert not app._drop_active
+    assert not any(slot.drop_hint for slot in app.slot_widgets)
+    assert app._drop_banner.winfo_manager() == ""
+
+    # второй файл — в свободную ячейку (сетка принимает и несколько файлов)
+    app.fill_slots([paths[1]], start=None)
+    assert paths[1] in app.photos
+    _reset_photos(app)
+
+
+def test_grid_zoom_changes_cell_size_and_label(app):
+    """Кнопки «−/+» меняют размер миниатюр и подписи зума."""
+    app._set_section("collage")
+    app._set_grid_zoom(168)
+    assert app.grid_thumb == 168
+    assert app.slot_widgets[0].size_px == 168
+    assert app.zoom_label.cget("text") == "168 px"
+
+    app._step_zoom(1)
+    pump(app.root, 0.15)
+    assert app.grid_thumb == 184
+    assert app.slot_widgets[0].size_px == 184
+    assert app.zoom_chip.label.cget("text") == "184 px"
+
+    for _ in range(20):
+        app._step_zoom(-1)
+    assert app.grid_thumb == 112                # нижний предел
+    for _ in range(20):
+        app._step_zoom(1)
+    assert app.grid_thumb == 240                # верхний предел
+    app._set_grid_zoom(168)
+    pump(app.root, 0.2)
+
+
+def test_export_progress_percent_time_and_open_folder(app, tmp_path, monkeypatch):
+    """Индикатор экспорта: проценты, время, «Открыть папку» после финиша."""
+    app._set_section("collage")
+    out = tmp_path / "collage.jpg"
+    app._export_start("Сборка коллажа…")
+    assert app._export_active
+    app._export_set(40, "Запись файла…")
+    assert app.export_percent.cget("text") == "40%"
+    assert abs(app.export_bar.get() - 0.4) < 0.01
+    assert ":" in app.export_time.cget("text")
+    assert not app.open_folder_btn.is_enabled()
+
+    app._export_finish(str(out), "Сохранено: collage.jpg")
+    assert app.export_percent.cget("text") == "100%"
+    assert app.open_folder_btn.is_enabled()
+    assert not app._export_active
+
+    opened = []
+    import sys
+    import photogrid.app as appmod
+    if sys.platform == "win32":
+        monkeypatch.setattr(appmod.os, "startfile", opened.append,
+                            raising=False)
+    else:
+        monkeypatch.setattr(appmod.subprocess, "Popen",
+                            lambda args, **kw: opened.append(args[1]))
+    app.open_export_folder()
+    assert opened and opened[0] == str(tmp_path)
+    app._export_reset()
+
+
+def test_selection_counter_and_readiness(app, tmp_path):
+    """Чип «выделено N из M» и готовность в статус-строке."""
+    from PIL import Image
+
+    app._set_section("collage")
+    _reset_photos(app)
+    paths = []
+    for i in range(len(app.photos)):
+        path = tmp_path / f"sel_{i}.png"
+        Image.new("RGB", (40, 40), (50, 60 + i * 20, 120)).save(path)
+        paths.append(str(path))
+    app.photos = list(paths)
+    app.captions = [""] * len(paths)
+    app._build_slots()
+    app.update_status()
+
+    assert app.grid_count_chip.label.cget("text") == \
+        f"{len(paths)} / {len(paths)}"
+    assert app.readiness_chip.label.cget("text") == "ГОТОВО"
+    assert "готовность" in [k for k, _ in app.status_bar._metrics]
+
+    app._mark_click(0)
+    assert "выделено 1 из" in app.selection_chip.label.cget("text")
+    app._mark_click(1)
+    assert "выделено 2 из" in app.selection_chip.label.cget("text")
+    app.clear_marks()
+    assert "выделено 0 из" in app.selection_chip.label.cget("text")
+    _reset_photos(app)
+
+
+def test_grid_scroll_is_smooth_and_scrollbar_autohides(app):
+    """Колесо/клавиши двигают сетку, полоса появляется только при переполнении."""
+    app._set_section("collage")
+    old_layout = app.config["layout"]
+    try:
+        app.layout_var.set("3×3 — сетка")
+        pump(app.root, 0.4)
+        app.root.update_idletasks()
+        canvas = app.grid_scroll.canvas
+        first, last = canvas.yview()
+        assert last - first < 0.999          # 9 ячеек не влезают в высоту
+        assert app.grid_scroll.vbar.winfo_ismapped()
+
+        app.grid_scroll.scroll_units(4)
+        pump(app.root, 0.3)
+        assert canvas.yview()[0] > first     # плавный сдвиг вниз
+
+        app.grid_scroll.scroll_end()
+        pump(app.root, 0.2)
+        assert canvas.yview()[1] > 0.98
+        app.grid_scroll.scroll_home()
+        pump(app.root, 0.2)
+        assert canvas.yview()[0] < 0.01
+    finally:
+        app.layout_var.set(old_layout)
+        pump(app.root, 0.4)
+        _reset_photos(app)
+
+
+def test_editor_stays_dark_hud_when_hub_theme_is_light(app):
+    """Светлая тема хаба не перекрашивает редактор — он всегда ai_hud."""
+    from photogrid.screens import ai_hud as hud
+
+    old_theme = app.config["theme"]
+    try:
+        app.config["theme"] = "light"
+        app.reload_ui()
+        pump(app.root, 0.5)
+        assert app.palette["bg"] == hud.BG
+        assert app.palette["surface"] == hud.PANEL
+        assert app.header_panel.winfo_exists()
+        assert app.grid_panel.winfo_exists() and app.slot_widgets
+        assert app.grid_panel.cget("highlightbackground") == hud.MAGENTA
+    finally:
+        app.config["theme"] = old_theme
+        app.reload_ui()
+        pump(app.root, 0.4)

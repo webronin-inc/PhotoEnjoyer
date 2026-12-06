@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import tkinter as tk
 from tkinter import filedialog, messagebox, colorchooser
@@ -20,12 +21,46 @@ from .theme import apply_theme, DARK, LIGHT
 from .window_chrome import (apply_dark_titlebar,
                             apply_dark_titlebar_to_toplevels,
                             schedule_dark_titlebar)
+# HUD-язык редактора — тот же, что у окна AI: тёмная палитра и компоненты
+# (HudPanel/HudButton/Chip) не зависят от темы хаба.
+from .screens import ai_hud as hud
 from .ui_widgets import (
     HoverButton, Slot, LogoMark, IconButton, ColorSwatch,
     SegmentedControl, CaptionEntry, neon_color, NEON_LEVELS,
     RailButton, GradientButton, GradientSlider, Tooltip, style_dropdown,
-    AnimatedStatusBar,
+    AnimatedStatusBar, SmoothScrollFrame, HudProgressBar,
 )
+
+# Палитра редактора: всегда тёмный ai_hud (в хаб-теме может быть светлая).
+# «scheme»/«accent2» добавлены для кода, который ожидает ключи палитры темы.
+HUD_PALETTE = dict(hud.HUD)
+HUD_PALETTE.update({"scheme": "dark", "accent2": hud.MAGENTA})
+
+
+def _collect_image_paths(items):
+    """Отфильтровать перетащенные элементы: файлы картинок + содержимое папок.
+
+    Чистая функция без Tk — её удобно проверять тестом. Порядок файлов в
+    папках фиксированный (сортировка), чтобы коллаж собирался предсказуемо.
+    """
+    files = []
+    for item in items:
+        try:
+            path = os.fspath(item)
+        except TypeError:
+            path = str(item)
+        if os.path.isdir(path):
+            try:
+                for name in sorted(os.listdir(path)):
+                    full = os.path.join(path, name)
+                    if (os.path.splitext(name)[1].lower() in IMAGE_EXTS
+                            and os.path.isfile(full)):
+                        files.append(full)
+            except OSError:
+                continue
+        elif os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+            files.append(path)
+    return files
 
 # UTF-8 stdout
 for _s in (sys.stdout, sys.stderr):
@@ -65,20 +100,22 @@ class App:
         self._torn_down = False
         self._exit_for_update = False   # выход уже запрошен установщиком обновления
         self.config = Config()
-        self.palette = DARK if self.config["theme"] == "dark" else LIGHT
+        # Редактор фото всегда использует тёмный HUD ai_hud — независимо от
+        # светлой/тёмной темы хаба (план 12.1: единый язык с окном AI).
+        self.palette = HUD_PALETTE
 
         self.root.title(branding.window_title())
         self.root.geometry("1320x840")
         self.root.minsize(1120, 720)
         self._set_window_icon()
-        # системная полоса заголовка — в тон выбранной теме (DWM, только Windows)
-        schedule_dark_titlebar(self.root, dark=self.palette is DARK,
+        # системная полоса заголовка — тёмная, в тон HUD (DWM, только Windows)
+        schedule_dark_titlebar(self.root, dark=True,
                                caption_color=self.palette["bg"],
                                text_color=self.palette["text"],
                                border_color=self.palette["border"])
         # все диалоги/Toplevel редактора получают тот же титул автоматически
         apply_dark_titlebar_to_toplevels(
-            self.root, dark=self.palette is DARK,
+            self.root, dark=True,
             caption_color=self.palette["bg"],
             text_color=self.palette["text"],
             border_color=self.palette["border"])
@@ -122,6 +159,24 @@ class App:
         self._task_queue = queue.Queue()
         self._task_poll = None
         self._tasks_running = 0
+
+        # --- HUD редактора: сетка с зумом, инструменты, прогресс экспорта ---
+        self.active_tool = "grid"
+        self.grid_thumb = self._clamp_zoom(
+            self.config.get("grid_zoom", 168))
+        self._slot_cells = []           # рамки «ячейка + поле подписи»
+        self.caption_entries = []       # CaptionEntry по слотам
+        self._grid_columns = 0          # текущее число колонок сетки
+        self._grid_resize_job = None
+        self._drop_active = False       # над сеткой тащат файлы
+        self.dnd_ready = False          # tkinterdnd2 зарегистрирован в сетке
+        self._export_active = False
+        self._export_t0 = None
+        self._export_job = None
+        self._export_path = None
+        self._caption_dialog = None
+        self._preview_resize_job = None
+
         # необработанные ошибки интерфейса — в консоль и (если вошли) в журнал сервера
         self.root.report_callback_exception = self._on_tk_error
 
@@ -133,7 +188,9 @@ class App:
         self.border_var  = tk.IntVar(value=self.config["border"])
         self.quality_var = tk.DoubleVar(value=self.config["quality"])
 
-        self.ttk = apply_theme(self.root, self.config["theme"])
+        self.ttk = apply_theme(self.root, "dark")
+        self.root.configure(bg=self.palette["bg"])
+        self._apply_hud_ttk()
         self.toasts = ToastManager(self.root, self.palette)
 
         self._build_layout()
@@ -148,6 +205,9 @@ class App:
         from .plugins import loader
         loader.load_all(self)
         self._plugins_loaded = True
+        # плагин drag_drop вешает свои <<DropEnter>>/<<DropLeave>> без add —
+        # наши обработчики подсветки должны встать после него (иначе заменятся)
+        self._install_slot_dnd_hook()
 
         self.update_preview()
         self.update_status()
@@ -512,222 +572,611 @@ class App:
     # ==================================================================
     #  BODY
     # ==================================================================
+    def _apply_hud_ttk(self):
+        """Подкрасить стандартные ttk-поля в тон HUD (тема хаба не важна)."""
+        from tkinter import ttk
+        p = self.palette
+        try:
+            style = ttk.Style(self.root)
+            for name in ("TCombobox", "TSpinbox", "TEntry"):
+                style.configure(
+                    name, fieldbackground=p["surface_alt"],
+                    background=p["surface_alt"], foreground=p["text"],
+                    arrowcolor=p["text_dim"], bordercolor=p["border"],
+                    lightcolor=p["surface_alt"], darkcolor=p["surface_alt"],
+                    insertcolor=p["text"], selectbackground=p["accent"],
+                    selectforeground="#04141A")
+                style.map(
+                    name,
+                    fieldbackground=[("readonly", p["surface_alt"]),
+                                     ("active", p["surface_hi"]),
+                                     ("focus", p["surface_hi"])],
+                    background=[("readonly", p["surface_alt"]),
+                                ("active", p["surface_hi"])],
+                    foreground=[("readonly", p["text"])],
+                    bordercolor=[("focus", p["accent"])])
+            for orient in ("Vertical", "Horizontal"):
+                style.configure(
+                    f"{orient}.TScrollbar",
+                    background=p["surface_hi"], troughcolor=p["panel"],
+                    bordercolor=p["panel"], lightcolor=p["surface_hi"],
+                    darkcolor=p["surface_hi"], arrowcolor=p["text_dim"],
+                    relief="flat", gripcount=0, arrowsize=12)
+            style.map(f"{'Vertical'}.TScrollbar",
+                      background=[("active", p["border"]),
+                                  ("pressed", p["accent"])])
+        except Exception:
+            pass
+
+    def _chip(self, parent, text="", color=None):
+        """Компактный HUD-чип в палитре редактора."""
+        p = self.palette
+        color = color or p["text_dim"]
+        return hud.Chip(
+            parent, 1.0, text, fg=color, bg=p["surface_alt"],
+            border=hud.mix(color, p["surface_alt"], 0.35),
+            font=hud.font_mono(8, True), padx=7, pady=1)
+
+    def _hud_button(self, parent, text, command, *, variant="ghost",
+                    accent=None, height=28, padx=10, width=None):
+        p = self.palette
+        return hud.HudButton(
+            parent, 1.0, text=text, command=command, variant=variant,
+            height=height, padx=padx, width=width,
+            accent=accent or p["cyan"], bg=p["panel"])
+
+    def _magenta_palette(self):
+        """Палитра для сегментов: активный инструмент — магента (план 12.1)."""
+        p = dict(self.palette)
+        p.update({
+            "accent": hud.MAGENTA,
+            "accent_hi": hud.mix(hud.MAGENTA, "#ffffff", 0.28),
+            "accent_lo": hud.mix(hud.MAGENTA, "#000000", 0.35),
+            "accent_soft": hud.mix(hud.PANEL2, hud.MAGENTA, 0.18),
+        })
+        return p
+
     def _build_body(self):
         import tkinter.ttk as ttk
         p = self.palette
         body = tk.Frame(self.content, bg=p["bg"])
         body.pack(fill=tk.BOTH, expand=True, padx=(0, 14), pady=(14, 0))
 
-        # ---------- ЛЕВАЯ: слоты ----------
-        left_outer, left = self._panel(body, p)
-        left_outer.pack(side=tk.LEFT, fill=tk.Y)
+        self._build_header(body)
 
-        head = tk.Frame(left, bg=p["surface"])
-        head.pack(fill=tk.X, padx=18, pady=(16, 4))
-        tk.Label(head, text="ФОТОГРАФИИ",
-                 bg=p["surface"], fg=p["text_faint"],
-                 font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        IconButton(head, p, kind="caption", size=30,
-                   command=self.open_captions_dialog,
-                   tooltip="Подписи: стиль, шрифт, быстрые действия"
-                   ).pack(side=tk.RIGHT)
+        work = tk.Frame(body, bg=p["bg"])
+        work.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
 
-        hint_text = ("Клик — выбрать · два клика подряд — поменять местами\n"
-                     "Двойной клик — заменить · ПКМ — меню слота\n"
-                     "Ctrl+клик — отметить · перетащите фото прямо сюда")
-        tk.Label(left, text=hint_text, bg=p["surface"], fg=p["text_dim"],
-                 font=("Segoe UI", 8), justify="left"
-                 ).pack(fill=tk.X, padx=18, pady=(0, 8))
+        self._build_tools_panel(work)
+        self._build_right_panel(work)
+        self._build_grid_panel(work)
 
-        bulk = tk.Frame(left, bg=p["surface"])
-        bulk.pack(fill=tk.X, padx=18, pady=(0, 10))
-        self.mark_all_btn = self._small_button(
-            bulk, "Выбрать все", self.toggle_mark_all)
-        self.mark_all_btn.pack(side=tk.LEFT)
-        self.bulk_delete_btn = self._small_button(
-            bulk, "Удалить (0)", self.delete_marked, danger=True)
-        self.bulk_delete_btn.pack(side=tk.LEFT, padx=(6, 0))
-        self.clear_all_btn = self._small_button(
-            bulk, "Очистить всё", self.clear_all)
-        self.clear_all_btn.pack(side=tk.RIGHT)
+        self._set_active_tool(self.active_tool)
+        self.views["collage"] = body
+        fx.stagger_rise([self.tools_panel, self.grid_panel, self.right_panel])
 
-        self.slots_grid = tk.Frame(left, bg=p["surface"])
-        self.slots_grid.pack(padx=18, pady=(0, 18))
+    # ------------------------------------------------------------------
+    #  ШАПКА: «ФОТО» + действия
+    # ------------------------------------------------------------------
+    def _build_header(self, parent):
+        p = self.palette
+        header = hud.HudPanel(parent, 1.0, bg=p["panel"], border=p["border"],
+                              brackets=True, pad=0)
+        header.pack(fill=tk.X)
+        self.header_panel = header
+        inner = header.content
+
+        left = tk.Frame(inner, bg=p["panel"])
+        left.pack(side=tk.LEFT, padx=(14, 0), pady=8)
+        # магентовая полоса — визуальный якорь названия редактора
+        tk.Frame(left, bg=p["magenta"], width=3).pack(side=tk.LEFT, fill=tk.Y,
+                                                      padx=(0, 12))
+        words = tk.Frame(left, bg=p["panel"])
+        words.pack(side=tk.LEFT)
+        line = tk.Frame(words, bg=p["panel"])
+        line.pack(anchor="w")
+        tk.Label(line, text="ФОТО", bg=p["panel"], fg=p["text"],
+                 font=hud.font_head(20)).pack(side=tk.LEFT)
+        tk.Label(line, text=" / КОЛЛАЖ", bg=p["panel"], fg=p["cyan"],
+                 font=hud.font_mono(9, True)).pack(side=tk.LEFT,
+                                                   padx=(8, 0), pady=(5, 0))
+        tk.Label(words, text="ECO BURO · РЕДАКТОР ФОТО",
+                 bg=p["panel"], fg=p["text_dim"],
+                 font=hud.font_mono(8)).pack(anchor="w")
+
+        actions = tk.Frame(inner, bg=p["panel"])
+        actions.pack(side=tk.RIGHT, padx=12, pady=8)
+        self.header_open_btn = self._hud_button(
+            actions, "ОТКРЫТЬ", self.choose_photos_dialog,
+            variant="primary", height=30, padx=12)
+        self.header_open_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.header_folder_btn = self._hud_button(
+            actions, "ПАПКА", self.load_from_folder, height=30, padx=9)
+        self.header_folder_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.header_captions_btn = self._hud_button(
+            actions, "ПОДПИСИ", self.open_captions_dialog,
+            height=30, padx=9, accent=p["magenta"])
+        self.header_captions_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.header_refresh_btn = self._hud_button(
+            actions, "F5", self.update_preview, height=30, padx=9)
+        self.header_refresh_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.header_back_btn = self._hud_button(
+            actions, "В МЕНЮ", self.back_to_hub, height=30, padx=9,
+            accent=p["cyan"])
+        self.header_back_btn.pack(side=tk.LEFT)
+
+    # ------------------------------------------------------------------
+    #  ЛЕВАЯ ПАНЕЛЬ: инструменты
+    # ------------------------------------------------------------------
+    def _build_tools_panel(self, parent):
+        import tkinter.ttk as ttk
+        p = self.palette
+        panel = hud.HudPanel(parent, 1.0, bg=p["panel"], border=p["border"],
+                             brackets=True, pad=0)
+        panel.pack(side=tk.LEFT, fill=tk.Y)
+        panel.configure(width=252)
+        panel.pack_propagate(False)
+        self.tools_panel = panel
+
+        # Панель инструментов может не поместиться при 150 % DPI — прокрутка.
+        scroll = SmoothScrollFrame(panel.content, p, bg=p["panel"], step=0.08)
+        scroll.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+        self.tools_scroll = scroll
+        body = scroll.inner
+
+        def section(title, color=None):
+            sec = hud.Section(body, 1.0, title, color=color or p["cyan"],
+                              bg=p["panel"], pad=0)
+            sec.pack(fill=tk.X, padx=12, pady=(8, 1))
+            return sec.body
+
+        # --- инструмент (активный — магента) ---
+        tools = section("ИНСТРУМЕНТ", p["magenta"])
+        self.tool_segment = SegmentedControl(
+            tools, self._magenta_palette(),
+            [("grid", "СЕТКА"), ("captions", "ПОДПИСИ"),
+             ("export", "ЭКСПОРТ")],
+            value=self.active_tool, command=self._on_tool_change,
+            font_size=7, padx=5, pady=4)
+        self.tool_segment.pack(anchor="w")
+
+        # --- раскладка и режим ---
+        layout = section("РАСКЛАДКА")
+        ttk.Combobox(layout, textvariable=self.layout_var,
+                     values=list(LAYOUTS.keys()),
+                     state="readonly").pack(fill=tk.X)
+        mode_row = tk.Frame(layout, bg=p["panel"])
+        mode_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(mode_row, text="Режим", bg=p["panel"], fg=p["text_dim"],
+                 font=hud.font_mono(8)).pack(side=tk.LEFT)
+        self.mode_segment = SegmentedControl(
+            mode_row, self._magenta_palette(),
+            [("fit", "Вписать"), ("fill", "Заполнить")],
+            variable=self.mode_var, font_size=7, padx=6, pady=3)
+        self.mode_segment.pack(side=tk.RIGHT)
+
+        # --- зум сетки ---
+        grid = section("СЕТКА")
+        zoom_row = tk.Frame(grid, bg=p["panel"])
+        zoom_row.pack(fill=tk.X)
+        self.zoom_minus_btn = self._hud_button(
+            zoom_row, "−", lambda: self._step_zoom(-1), height=26, padx=8,
+            accent=p["magenta"])
+        self.zoom_minus_btn.pack(side=tk.LEFT)
+        self.zoom_label = tk.Label(
+            zoom_row, text=f"{self.grid_thumb} px", bg=p["panel"],
+            fg=p["text"], font=hud.font_mono(9, True))
+        self.zoom_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.zoom_plus_btn = self._hud_button(
+            zoom_row, "+", lambda: self._step_zoom(1), height=26, padx=8,
+            accent=p["magenta"])
+        self.zoom_plus_btn.pack(side=tk.LEFT)
+        tk.Label(grid, text="колесо · −/+ зум",
+                 bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(7)).pack(anchor="w", pady=(4, 0))
+
+        # --- ячейка: размер, рамка, цвета ---
+        cell = section("ЯЧЕЙКА")
+        fields = tk.Frame(cell, bg=p["panel"])
+        fields.pack(fill=tk.X)
+        fields.columnconfigure(1, weight=1)
+
+        def field_label(text, row):
+            tk.Label(fields, text=text, bg=p["panel"], fg=p["text_dim"],
+                     font=hud.font_mono(8)).grid(
+                row=row, column=0, sticky="w", pady=3)
+
+        field_label("Размер", 0)
+        size_row = tk.Frame(fields, bg=p["panel"])
+        size_row.grid(row=0, column=1, sticky="e", pady=3)
+        ttk.Spinbox(size_row, from_=50, to=4000, increment=50,
+                    textvariable=self.cell_var, width=6).pack(side=tk.LEFT)
+        tk.Label(size_row, text="px", bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(7)).pack(side=tk.LEFT, padx=(5, 0))
+
+        field_label("Рамка", 1)
+        border_row = tk.Frame(fields, bg=p["panel"])
+        border_row.grid(row=1, column=1, sticky="e", pady=3)
+        ttk.Spinbox(border_row, from_=0, to=300, increment=5,
+                    textvariable=self.border_var, width=6).pack(side=tk.LEFT)
+        tk.Label(border_row, text="px", bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(7)).pack(side=tk.LEFT, padx=(5, 0))
+
+        field_label("Цвет рамки", 2)
+        self.border_color_btn = ColorSwatch(
+            fields, p, color=self.config["border_color"], size=30,
+            command=self._choose_border_color)
+        self.border_color_btn.grid(row=2, column=1, sticky="e", pady=3)
+
+        field_label("Фон ячейки", 3)
+        self.bg_color_btn = ColorSwatch(
+            fields, p, color=self.config["bg_color"], size=30,
+            command=self._choose_bg_color)
+        self.bg_color_btn.grid(row=3, column=1, sticky="e", pady=3)
+
+        # --- фото: загрузка/очистка ---
+        photos = section("ФОТО")
+        self.tools_open_btn = self._hud_button(
+            photos, "ЗАГРУЗИТЬ ФОТО", self.choose_photos_dialog,
+            variant="primary", height=30)
+        self.tools_open_btn.pack(fill=tk.X, pady=(0, 5))
+        self.folder_btn = self._hud_button(
+            photos, "ИЗ ПАПКИ", self.load_from_folder, height=28)
+        self.folder_btn.pack(fill=tk.X, pady=(0, 5))
+        self.clear_all_btn = self._hud_button(
+            photos, "ОЧИСТИТЬ ВСЁ", self.clear_all, variant="danger",
+            height=28)
+        self.clear_all_btn.pack(fill=tk.X)
+
+        # --- массовый выбор ---
+        bulk = section("ВЫДЕЛЕНО", p["amber"])
+        self.mark_all_btn = self._hud_button(
+            bulk, "ВЫБРАТЬ ВСЕ", self.toggle_mark_all, height=28)
+        self.mark_all_btn.pack(fill=tk.X, pady=(0, 5))
+        self.bulk_delete_btn = self._hud_button(
+            bulk, "УДАЛИТЬ (0)", self.delete_marked, variant="danger",
+            height=28)
+        self.bulk_delete_btn.pack(fill=tk.X)
+        tk.Label(bulk, text="Ctrl+клик — отметить",
+                 bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(7)).pack(anchor="w", pady=(6, 0))
+
+        scroll.bind_wheel_tree()
+
+    # ------------------------------------------------------------------
+    #  ЦЕНТР: сетка фото
+    # ------------------------------------------------------------------
+    def _build_grid_panel(self, parent):
+        p = self.palette
+        panel = hud.HudPanel(parent, 1.0, bg=p["panel"], border=p["border"],
+                             brackets=True, pad=0)
+        panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
+        self.grid_panel = panel
+        content = panel.content
+
+        head = tk.Frame(content, bg=p["panel"])
+        head.pack(fill=tk.X, padx=14, pady=(12, 4))
+        tk.Label(head, text="СЕТКА ФОТО", bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(8, True)).pack(side=tk.LEFT)
+        self.grid_count_chip = self._chip(head, "0 / 0", p["cyan"])
+        self.grid_count_chip.pack(side=tk.LEFT, padx=(10, 0))
+        self.selection_chip = self._chip(head, "выделено 0 из 0", p["text_dim"])
+        self.selection_chip.pack(side=tk.LEFT, padx=(6, 0))
+        self.zoom_chip = self._chip(head, f"{self.grid_thumb} px", p["magenta"])
+        self.zoom_chip.pack(side=tk.RIGHT)
+        self.readiness_chip = self._chip(head, "ГОТОВО", p["lime"])
+        self.readiness_chip.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.grid_scroll = SmoothScrollFrame(content, p, bg=p["panel"],
+                                             step=0.08)
+        self.grid_scroll.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 4))
+        self.slots_grid = self.grid_scroll.inner
+        self.slots_grid.configure(bg=p["panel"])
+        self._cells_wrap = tk.Frame(self.slots_grid, bg=p["panel"])
+        self._cells_wrap.pack(anchor="n", expand=True, pady=10)
+
         self.slot_widgets = []
         self._build_slots()
 
-        # ---------- ЦЕНТР: настройки ----------
-        mid_outer, mid = self._panel(body, p)
-        mid_outer.pack(side=tk.LEFT, fill=tk.Y, padx=(14, 0))
-        mid.configure(width=350)
-        mid.pack_propagate(False)
+        foot = tk.Frame(content, bg=p["panel"])
+        foot.pack(fill=tk.X, padx=14, pady=(0, 10))
+        self._grid_hint_label = tk.Label(
+            foot, text="Перетащите фото в ячейку · Ctrl+клик — отметить",
+            bg=p["panel"], fg=p["text_faint"], font=hud.font_mono(7))
+        self._grid_hint_label.pack(side=tk.LEFT)
+        self.dnd_chip = self._chip(foot, "DND", p["text_faint"])
+        self.dnd_chip.pack(side=tk.RIGHT)
 
-        head = tk.Frame(mid, bg=p["surface"])
-        head.pack(fill=tk.X, padx=20, pady=(16, 8))
+        # баннер «отпустите» в нижней полосе: не закрывает миниатюры
+        self._drop_banner = tk.Label(
+            foot, text="ОТПУСТИТЕ, ЧТОБЫ ДОБАВИТЬ ФОТО",
+            bg=hud.mix(p["panel"], p["magenta"], 0.18),
+            fg=p["magenta"], font=hud.font_mono(8, True),
+            padx=10, pady=2, bd=0)
+        self.grid_scroll.canvas.bind("<Configure>", self._on_grid_resize,
+                                     add="+")
+        self._setup_grid_dnd()
 
-        tk.Label(head, text="НАСТРОЙКИ",
-                 bg=p["surface"], fg=p["text_faint"],
-                 font=("Segoe UI", 9, "bold"),
-                 anchor="w").pack(side=tk.LEFT)
+    # ------------------------------------------------------------------
+    #  ПРАВАЯ ПАНЕЛЬ: предпросмотр, подписи, экспорт
+    # ------------------------------------------------------------------
+    def _build_right_panel(self, parent):
+        p = self.palette
+        panel = hud.HudPanel(parent, 1.0, bg=p["panel"], border=p["border"],
+                             brackets=True, pad=0)
+        panel.pack(side=tk.RIGHT, fill=tk.Y)
+        panel.configure(width=336)
+        panel.pack_propagate(False)
+        self.right_panel = panel
+        content = panel.content
 
-        IconButton(head, p, kind="refresh", size=30,
-                   command=self.update_preview,
-                   tooltip="Обновить предпросмотр (F5)"
-                   ).pack(side=tk.RIGHT)
+        head = tk.Frame(content, bg=p["panel"])
+        head.pack(fill=tk.X, padx=14, pady=(12, 4))
+        tk.Label(head, text="ПРЕДПРОСМОТР", bg=p["panel"],
+                 fg=p["text_faint"],
+                 font=hud.font_mono(8, True)).pack(side=tk.LEFT)
+        self.preview_size_chip = self._chip(head, "—", p["cyan"])
+        self.preview_size_chip.pack(side=tk.RIGHT)
 
-        # Раскладка
-        self._section_title(mid, "Раскладка", p)
-        sec1 = tk.Frame(mid, bg=p["surface"])
-        sec1.pack(fill=tk.X, padx=20)
-        sec1.columnconfigure(1, weight=1)
+        bottom = tk.Frame(content, bg=p["panel"])
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(2, 10))
 
-        self._setting_label(sec1, "Формат", 0, p)
-        ttk.Combobox(sec1, textvariable=self.layout_var,
-                     values=list(LAYOUTS.keys()),
-                     state="readonly").grid(
-            row=0, column=1, sticky="ew", padx=(16, 0), pady=6)
+        stage = tk.Frame(content, bg=p["bg"], bd=0, highlightthickness=1,
+                         highlightbackground=p["border"])
+        stage.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 8))
+        self.preview_stage = stage
+        self.preview_label = tk.Label(
+            stage,
+            text="Здесь появится коллаж\n\nВыберите фото\n"
+                 "или перетащите их в ячейки",
+            bg=p["bg"], fg=p["text_dim"],
+            font=hud.font_text(10), justify="center", wraplength=250)
+        self.preview_label.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        stage.bind("<Configure>", self._on_preview_stage_resize, add="+")
 
-        self._setting_label(sec1, "Режим", 1, p)
-        SegmentedControl(
-            sec1, p, [("fit", "Вписать"), ("fill", "Заполнить")],
-            variable=self.mode_var,
-        ).grid(row=1, column=1, sticky="w", padx=(16, 0), pady=6)
+        self._build_caption_block(bottom)
+        self._build_export_block(bottom)
 
-        self._section_divider(mid, p)
+    def _build_caption_block(self, parent):
+        p = self.palette
+        box = tk.Frame(parent, bg=p["panel"])
+        box.pack(fill=tk.X, pady=(0, 6))
+        self._caption_accent = tk.Frame(box, bg=p["border"], height=2)
+        self._caption_accent.pack(fill=tk.X)
+        row = tk.Frame(box, bg=p["panel"])
+        row.pack(fill=tk.X, pady=(5, 2))
+        tk.Label(row, text="ПОДПИСЬ", bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(8, True)).pack(side=tk.LEFT)
+        self.caption_slot_chip = self._chip(row, "ЯЧЕЙКА 1", p["text_dim"])
+        self.caption_slot_chip.pack(side=tk.RIGHT)
+        self.caption_count_chip = self._chip(row, "0 / 0", p["cyan"])
+        self.caption_count_chip.pack(side=tk.RIGHT, padx=(0, 6))
 
-        # Оформление
-        self._section_title(mid, "Оформление", p)
-        sec2 = tk.Frame(mid, bg=p["surface"])
-        sec2.pack(fill=tk.X, padx=20)
-        sec2.columnconfigure(1, weight=1)
+        self.caption_preview = tk.Label(
+            box, text="Подпись не задана", bg=p["surface_alt"],
+            fg=p["text_faint"], font=hud.font_text(9), justify="left",
+            anchor="w", wraplength=284, padx=10, pady=5)
+        self.caption_preview.pack(fill=tk.X, pady=(3, 5))
+        self.caption_btn = self._hud_button(
+            box, "НАСТРОИТЬ ПОДПИСИ", self.open_captions_dialog,
+            height=26, accent=p["magenta"])
+        self.caption_btn.pack(fill=tk.X)
 
-        self._setting_label(sec2, "Размер ячейки", 0, p)
-        row_f = tk.Frame(sec2, bg=p["surface"])
-        row_f.grid(row=0, column=1, sticky="w", padx=(16, 0), pady=6)
-        ttk.Spinbox(row_f, from_=50, to=4000, increment=50,
-                    textvariable=self.cell_var, width=7).pack(side=tk.LEFT)
-        tk.Label(row_f, text="px", bg=p["surface"], fg=p["text_faint"],
-                 font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(6, 0))
-
-        self._setting_label(sec2, "Рамка", 1, p)
-        row_f = tk.Frame(sec2, bg=p["surface"])
-        row_f.grid(row=1, column=1, sticky="w", padx=(16, 0), pady=6)
-        ttk.Spinbox(row_f, from_=0, to=300, increment=5,
-                    textvariable=self.border_var, width=7).pack(side=tk.LEFT)
-        tk.Label(row_f, text="px", bg=p["surface"], fg=p["text_faint"],
-                 font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(6, 0))
-
-        self._setting_label(sec2, "Цвет рамки", 2, p)
-        self.border_color_btn = ColorSwatch(
-            sec2, p, color=self.config["border_color"], size=40,
-            command=self._choose_border_color,
-        )
-        self.border_color_btn.grid(row=2, column=1, sticky="w",
-                                    padx=(16, 0), pady=6)
-
-        self._setting_label(sec2, "Фон ячейки", 3, p)
-        self.bg_color_btn = ColorSwatch(
-            sec2, p, color=self.config["bg_color"], size=40,
-            command=self._choose_bg_color,
-        )
-        self.bg_color_btn.grid(row=3, column=1, sticky="w",
-                                padx=(16, 0), pady=6)
-
-        self._section_divider(mid, p)
-
-        # Экспорт
-        self._section_title(mid, "Экспорт", p)
-        sec3 = tk.Frame(mid, bg=p["surface"])
-        sec3.pack(fill=tk.X, padx=20)
-        sec3.columnconfigure(0, weight=1)
-
-        q_head = tk.Frame(sec3, bg=p["surface"])
-        q_head.pack(fill=tk.X, pady=(0, 4))
-        tk.Label(q_head, text="Качество JPEG", bg=p["surface"], fg=p["text"],
-                 font=("Segoe UI", 10)).pack(side=tk.LEFT)
+    def _build_export_block(self, parent):
+        p = self.palette
+        box = tk.Frame(parent, bg=p["panel"])
+        box.pack(fill=tk.X)
+        self._export_accent = tk.Frame(box, bg=p["border"], height=2)
+        self._export_accent.pack(fill=tk.X)
+        row = tk.Frame(box, bg=p["panel"])
+        row.pack(fill=tk.X, pady=(5, 2))
+        tk.Label(row, text="ЭКСПОРТ", bg=p["panel"], fg=p["text_faint"],
+                 font=hud.font_mono(8, True)).pack(side=tk.LEFT)
         self.quality_label = tk.Label(
-            q_head, text=f"{int(self.config['quality'])}%",
-            bg=p["surface"], fg=p["text"],
-            font=("Segoe UI", 10, "bold"))
+            row, text=f"JPEG {int(self.config['quality'])}%",
+            bg=p["panel"], fg=p["text"],
+            font=hud.font_mono(8, True))
         self.quality_label.pack(side=tk.RIGHT)
 
         self.quality_slider = GradientSlider(
-            sec3, p, from_=60, to=100,
+            box, p, from_=60, to=100,
             value=float(self.config["quality"]),
-            command=self._on_quality_slider, height=22,
-        )
-        self.quality_slider.pack(fill=tk.X, pady=(2, 6))
+            command=self._on_quality_slider, height=20)
+        self.quality_slider.pack(fill=tk.X, pady=(0, 2))
+        self.quality_slider.bind("<Button-1>",
+                                 lambda e: self._set_active_tool("export"),
+                                 add="+")
 
-        # Кнопки
-        btnbox = tk.Frame(mid, bg=p["surface"])
-        btnbox.pack(fill=tk.X, padx=20, pady=(16, 20), side=tk.BOTTOM)
+        size_row = tk.Frame(box, bg=p["panel"])
+        size_row.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(size_row, text="Выход", bg=p["panel"],
+                 fg=p["text_dim"], font=hud.font_mono(8)).pack(side=tk.LEFT)
+        self.output_size_label = tk.Label(
+            size_row, text="—", bg=p["panel"], fg=p["cyan"],
+            font=hud.font_mono(8, True))
+        self.output_size_label.pack(side=tk.RIGHT)
+
+        # --- прогресс экспорта: проценты, время, «открыть папку» ---
+        prog = tk.Frame(box, bg=p["surface_alt"], highlightthickness=1,
+                        highlightbackground=p["border"])
+        prog.pack(fill=tk.X, pady=(2, 6))
+        prow = tk.Frame(prog, bg=p["surface_alt"])
+        prow.pack(fill=tk.X, padx=8, pady=(5, 2))
+        tk.Label(prow, text="ПРОГРЕСС", bg=p["surface_alt"],
+                 fg=p["text_faint"], font=hud.font_mono(7, True)).pack(
+            side=tk.LEFT)
+        self.export_percent = tk.Label(
+            prow, text="0%", bg=p["surface_alt"], fg=p["cyan"],
+            font=hud.font_mono(9, True))
+        self.export_percent.pack(side=tk.RIGHT)
+        self.export_time = tk.Label(
+            prow, text="0:00", bg=p["surface_alt"], fg=p["text_dim"],
+            font=hud.font_mono(8))
+        self.export_time.pack(side=tk.RIGHT, padx=(0, 8))
+        self.export_bar = HudProgressBar(prog, p, height=6,
+                                         color=p["cyan"])
+        self.export_bar.pack(fill=tk.X, padx=8, pady=(0, 3))
+        erow = tk.Frame(prog, bg=p["surface_alt"])
+        erow.pack(fill=tk.X, padx=8, pady=(0, 5))
+        self.export_note = tk.Label(
+            erow, text="Готов к сохранению", bg=p["surface_alt"],
+            fg=p["text_dim"], font=hud.font_mono(7, True), anchor="w")
+        self.export_note.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.open_folder_btn = self._hud_button(
+            erow, "ОТКРЫТЬ ПАПКУ", self.open_export_folder,
+            height=22, padx=6, accent=p["cyan"])
+        self.open_folder_btn.pack(side=tk.RIGHT)
+        self.open_folder_btn.set_enabled(False)
 
         self.save_btn = GradientButton(
-            btnbox, p, text="Сохранить как…", icon="save", height=44,
-            command=lambda: self.combine_and_save(force_dialog=True),
-        )
-        self.save_btn.pack(fill=tk.X, pady=(0, 8))
+            box, p, text="Сохранить как…", icon="save", height=40,
+            command=lambda: self.combine_and_save(force_dialog=True))
+        self.save_btn.pack(fill=tk.X, pady=(0, 5))
+        self.save_btn.bind("<Button-1>",
+                           lambda e: self._set_active_tool("export"),
+                           add="+")
+        self.copy_btn = self._hud_button(
+            box, "КОПИРОВАТЬ В БУФЕР",
+            self.copy_collage_to_clipboard_with_ui, height=28)
+        self.copy_btn.pack(fill=tk.X)
 
-        copy_btn = tk.Button(btnbox, text="Копировать в буфер",
-                             image=icons.tk_icon("copy", 18, p["text_dim"], 10),
-                             compound="left",
-                             bg=p["surface_alt"], fg=p["text"],
-                             activebackground=p["surface_hi"],
-                             activeforeground=p["text"],
-                             bd=0, relief="flat", cursor="hand2",
-                             font=("Segoe UI", 10), anchor="w",
-                             highlightthickness=0, takefocus=0,
-                       padx=14, pady=10,
-                             command=self.copy_collage_to_clipboard_with_ui)
-        copy_btn.pack(fill=tk.X, pady=(0, 6))
+    # ------------------------------------------------------------------
+    #  ИНСТРУМЕНТЫ: переключение, подсветка
+    # ------------------------------------------------------------------
+    def _on_tool_change(self, key):
+        self._set_active_tool(key, focus=True)
+        names = {"grid": "Сетка фото", "captions": "Подписи",
+                 "export": "Экспорт"}
+        self.set_status(f"Инструмент: {names.get(key, key)}")
 
-        b2 = tk.Button(btnbox, text="Загрузить из папки",
-                       image=icons.tk_icon("folder", 18, p["text_dim"], 10),
-                       compound="left",
-                       bg=p["surface_alt"], fg=p["text"],
-                       activebackground=p["surface_hi"],
-                       activeforeground=p["text"],
-                       bd=0, relief="flat", cursor="hand2",
-                       font=("Segoe UI", 10), anchor="w",
-                       highlightthickness=0, takefocus=0,
-                       padx=14, pady=11,
-                       command=self.load_from_folder)
-        b2.pack(fill=tk.X, pady=(0, 4))
+    def _set_active_tool(self, key, focus=False):
+        """Активный инструмент: магентовая полоса у панели и сегмента."""
+        if key not in ("grid", "captions", "export"):
+            return
+        self.active_tool = key
+        try:
+            if getattr(self, "tool_segment", None) is not None:
+                self.tool_segment.set(key)
+        except tk.TclError:
+            pass
+        p = self.palette
+        if getattr(self, "grid_panel", None) is not None:
+            self.grid_panel.set_border(p["magenta"] if key == "grid"
+                                       else p["border"])
+        for name, target in (("_caption_accent", "captions"),
+                             ("_export_accent", "export")):
+            accent = getattr(self, name, None)
+            if accent is not None:
+                try:
+                    accent.configure(bg=p["magenta"] if key == target
+                                     else p["border"])
+                except tk.TclError:
+                    pass
+        if focus:
+            try:
+                if key == "captions" and self.caption_entries:
+                    self.caption_entries[0].entry.focus_set()
+                elif key == "grid":
+                    self.grid_scroll.canvas.focus_set()
+            except (tk.TclError, IndexError):
+                pass
 
-        # ---------- ПРАВАЯ: предпросмотр ----------
-        right_outer, right = self._panel(body, p)
-        right_outer.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(14, 0))
+    # ------------------------------------------------------------------
+    #  ЗУМ СЕТКИ
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _clamp_zoom(value):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 168
+        return max(112, min(240, value))
 
-        rh = tk.Frame(right, bg=p["surface"])
-        rh.pack(fill=tk.X, padx=18, pady=(16, 4))
-        tk.Label(rh, text="ПРЕДПРОСМОТР",
-                 bg=p["surface"], fg=p["text_faint"],
-                 font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+    def _thumb_size(self):
+        """Размер миниатюры внутри ячейки (ячейка минус поля)."""
+        return max(56, int(self.grid_thumb) - 18)
 
-        stage = tk.Frame(right, bg=p["bg"], bd=0)
-        stage.pack(fill=tk.BOTH, expand=True, padx=18, pady=(6, 18))
+    def _step_zoom(self, direction):
+        step = 16 if direction > 0 else -16
+        self._set_grid_zoom(self.grid_thumb + step)
 
-        self.preview_label = tk.Label(
-            stage,
-            text="Здесь появится коллаж\n\nВыберите фото\nили перетащите их в слоты",
-            bg=p["bg"], fg=p["text_dim"],
-            font=("Segoe UI", 11), justify="center", wraplength=260,
-        )
-        self.preview_label.pack(fill=tk.BOTH, expand=True)
+    def _set_grid_zoom(self, value):
+        value = self._clamp_zoom(value)
+        if value != self.grid_thumb:
+            self.grid_thumb = value
+            self.config["grid_zoom"] = value
+            self.config.save()
+            for slot in self.slot_widgets:
+                slot.set_size(value)
+            for i in range(len(self.photos)):
+                self.update_slot(i)
+        try:
+            self.zoom_label.config(text=f"{value} px")
+        except (AttributeError, tk.TclError):
+            pass
+        if getattr(self, "zoom_chip", None) is not None:
+            self.zoom_chip.set_text(f"{value} px", self.palette["magenta"])
+        self._regrid_slots(force=True)
+        try:
+            self.grid_scroll.bind_wheel_tree(self._cells_wrap)
+        except (AttributeError, tk.TclError):
+            pass
+        self._update_grid_summary()
+        self.set_status(f"Масштаб сетки: {value} px")
+        return value
 
-        self.views["collage"] = body
+    # ------------------------------------------------------------------
+    #  СЕТКА: колонки и отклик на ресайз
+    # ------------------------------------------------------------------
+    def _grid_columns_for_width(self):
+        """Сколько ячеек влезает по ширине — без горизонтального скролла."""
+        layout_cols = LAYOUTS.get(self.config["layout"], (2, 2))[0]
+        try:
+            width = self.grid_scroll.canvas.winfo_width()
+        except AttributeError:
+            width = 0
+        if width < 80:
+            width = 560
+        per_cell = int(self.grid_thumb) + 24
+        return max(1, min(layout_cols, max(1, (width - 8) // per_cell)))
 
-    # ==================================================================
-    #  СЛОТЫ
-    # ==================================================================
-        fx.stagger_rise([left_outer, mid_outer, right_outer])
+    def _regrid_slots(self, force=False):
+        if not self._slot_cells:
+            self._grid_columns = 0
+            return
+        cols = self._grid_columns_for_width()
+        if not force and cols == self._grid_columns:
+            return
+        self._grid_columns = cols
+        for i, cell in enumerate(self._slot_cells):
+            cell.grid(row=i // cols, column=i % cols, padx=6, pady=6,
+                      sticky="n")
+        for column in range(12):
+            self._cells_wrap.columnconfigure(column, weight=0)
+        scroll = getattr(self, "grid_scroll", None)
+        if scroll is not None:
+            scroll._on_inner()
+
+    def _on_grid_resize(self, _event=None):
+        if self._grid_resize_job is not None:
+            try:
+                self.root.after_cancel(self._grid_resize_job)
+            except Exception:
+                pass
+        self._grid_resize_job = self.root.after(60, self._regrid_after_resize)
+
+    def _regrid_after_resize(self):
+        self._grid_resize_job = None
+        self._regrid_slots()
 
     def _build_slots(self):
         p = self.palette
-        for w in self.slots_grid.winfo_children():
+        for w in self._cells_wrap.winfo_children():
             w.destroy()
 
         self.slot_widgets = []
+        self._slot_cells = []
+        self.caption_entries = []
         cols, rows = LAYOUTS.get(self.config["layout"], (2, 2))
         total = cols * rows
 
@@ -748,20 +1197,16 @@ class App:
         if len(self.captions) < total:
             self.captions.extend([""] * (total - len(self.captions)))
 
-        # Колонок в сетке: не больше 3, но минимум 1
-        grid_cols = max(1, min(cols, 3))
-
         for i in range(total):
-            r = i // grid_cols
-            c = i % grid_cols
-
+            cell = tk.Frame(self._cells_wrap, bg=p["panel"])
             slot = Slot(
-                self.slots_grid, p, i,
+                cell, p, i,
                 on_click=lambda e, idx=i: self.on_slot_click(idx, e),
                 on_right_click=lambda e, idx=i: self.on_slot_context_menu(e, idx),
                 on_double_click=lambda e, idx=i: self.on_slot_replace(idx),
+                size=self.grid_thumb,
             )
-            slot.grid(row=r * 2, column=c, padx=6, pady=(6, 2))
+            slot.pack()
             slot.bind("<ButtonPress-1>",
                       lambda e, idx=i: self._drag_start(idx, e), add="+")
             slot.bind("<B1-Motion>",
@@ -769,27 +1214,38 @@ class App:
             slot.bind("<ButtonRelease-1>",
                       lambda e, idx=i: self._drag_end(idx, e), add="+")
             self.slot_widgets.append(slot)
+            self._bind_slot_dnd(slot)
 
             # --- поле для подписи под слотом ---
-            cap_var = tk.StringVar(value=self.captions[i] if i < len(self.captions) else "")
-            entry = CaptionEntry(self.slots_grid, p, cap_var)
-            entry.grid(row=r * 2 + 1, column=c,
-                       padx=6, pady=(0, 8), sticky="ew")
+            cap_var = tk.StringVar(
+                value=self.captions[i] if i < len(self.captions) else "")
+            entry = CaptionEntry(cell, p, cap_var)
+            entry.pack(fill=tk.X, pady=(4, 0))
+            entry.entry.bind(
+                "<FocusIn>",
+                lambda e: self._set_active_tool("captions"), add="+")
 
             # сохраняем и обновляем превью при каждом изменении
             cap_var.trace_add(
                 "write",
                 lambda *a, idx=i, v=cap_var: self._on_caption_var_change(idx, v),
             )
-
-            # корректируем ширину колонки по слоту
-            self.slots_grid.columnconfigure(c, weight=0, minsize=168)
+            self._slot_cells.append(cell)
+            self.caption_entries.append(entry)
 
         self.slot_containers = self.slot_widgets
         self.slot_labels = self.slot_widgets
 
+        self._regrid_slots(force=True)
         for i in range(total):
             self.update_slot(i)
+
+        # Колесо над новыми ячейками должно прокручивать сетку, а не теряться.
+        try:
+            self.grid_scroll.bind_wheel_tree(self._cells_wrap)
+        except (AttributeError, tk.TclError):
+            pass
+        self._update_grid_summary()
 
         # Слоты — новые виджеты: всё, что было навешено на старые (например,
         # приёмники drag & drop), нужно навесить заново. Раньше это делалось
@@ -800,6 +1256,194 @@ class App:
                 hook()
             except Exception as e:
                 print(f"slots_rebuilt hook error: {e}")
+
+    # ------------------------------------------------------------------
+    #  DRAG & DROP ПРЯМО В СЕТКУ
+    # ------------------------------------------------------------------
+    def _setup_grid_dnd(self):
+        """Приём файлов на пустую область сетки (ячейки регистрирует плагин)."""
+        canvas = getattr(getattr(self, "grid_scroll", None), "canvas", None)
+        if canvas is None or not hasattr(canvas, "drop_target_register"):
+            self.dnd_ready = False
+            return
+        try:
+            from tkinterdnd2 import DND_FILES, COPY
+        except ImportError:
+            self.dnd_ready = False
+            return
+        try:
+            canvas.drop_target_register(DND_FILES)
+            canvas.dnd_bind("<<DropEnter>>", self._on_grid_drop_enter)
+            canvas.dnd_bind("<<DropLeave>>", self._on_grid_drop_leave)
+            canvas.dnd_bind("<<Drop>>", self._on_grid_drop)
+            self.dnd_ready = True
+            self._dnd_copy = COPY
+        except Exception as e:
+            print(f"[dnd] сетка недоступна для перетаскивания: {e}")
+            self.dnd_ready = False
+        if getattr(self, "dnd_chip", None) is not None:
+            self.dnd_chip.set_text("DND", self.palette["lime"]
+                                   if self.dnd_ready
+                                   else self.palette["text_faint"])
+
+    def _bind_slot_dnd(self, slot):
+        """Подсветка ячейки при перетаскивании (в дополнение к плагину)."""
+        if not hasattr(slot, "drop_target_register"):
+            return
+        try:
+            from tkinterdnd2 import DND_FILES
+            slot.drop_target_register(DND_FILES)
+            slot.dnd_bind("<<DropEnter>>",
+                          lambda e, s=slot: self._on_slot_drop_enter(s),
+                          add="+")
+            slot.dnd_bind("<<DropLeave>>",
+                          lambda e, s=slot: self._on_slot_drop_leave(s),
+                          add="+")
+        except Exception:
+            pass
+
+    def _rebind_slot_dnd_hints(self):
+        """Повесить подсветку заново после плагина drag_drop.
+
+        Плагин регистрирует ячейки раньше нас и вызывает dnd_bind без
+        ``add="+"``, поэтому наши обработчики должны вставать после него —
+        иначе магентовая подсветка ячейки при перетаскивании пропадала.
+        """
+        for slot in list(getattr(self, "slot_widgets", [])):
+            self._bind_slot_dnd(slot)
+
+    def _install_slot_dnd_hook(self):
+        """Перепривязывать подсветку при каждой пересборке слотов."""
+        fn = self._rebind_slot_dnd_hints
+        if fn not in self.slots_rebuilt_hooks:
+            self.slots_rebuilt_hooks.append(fn)
+        self._rebind_slot_dnd_hints()
+
+    def _on_slot_drop_enter(self, slot):
+        try:
+            slot.set_drop_hint(True)
+        except tk.TclError:
+            pass
+        self._set_drop_visuals(True)
+
+    def _on_slot_drop_leave(self, slot):
+        try:
+            slot.set_drop_hint(False)
+        except tk.TclError:
+            pass
+        self._set_drop_visuals(False)
+
+    def _on_grid_drop_enter(self, _event=None):
+        self._set_drop_visuals(True)
+        for slot in self.slot_widgets:
+            try:
+                slot.set_drop_hint(True)
+            except tk.TclError:
+                pass
+        return getattr(self, "_dnd_copy", "copy")
+
+    def _on_grid_drop_leave(self, _event=None):
+        self._set_drop_visuals(False)
+        for slot in self.slot_widgets:
+            try:
+                slot.set_drop_hint(False)
+            except tk.TclError:
+                pass
+
+    def _set_drop_visuals(self, on):
+        """Магентовая рамка сетки + баннер «отпустите» при перетаскивании."""
+        on = bool(on)
+        self._drop_active = on
+        p = self.palette
+        if getattr(self, "grid_panel", None) is not None:
+            try:
+                self.grid_panel.set_border(p["magenta"] if on else (
+                    p["magenta"] if self.active_tool == "grid"
+                    else p["border"]))
+            except tk.TclError:
+                pass
+        banner = getattr(self, "_drop_banner", None)
+        if banner is not None:
+            try:
+                if on:
+                    self._grid_hint_label.pack_forget()
+                    banner.pack(side=tk.LEFT, padx=(10, 0))
+                else:
+                    banner.pack_forget()
+                    self._grid_hint_label.pack(side=tk.LEFT)
+            except (AttributeError, tk.TclError):
+                pass
+
+    def _files_from_drop_event(self, event):
+        data = getattr(event, "data", event)
+        try:
+            raw = self.root.tk.splitlist(data)
+        except Exception:
+            raw = [data]
+        return _collect_image_paths(raw)
+
+    def _on_grid_drop(self, event):
+        """Файлы, брошенные на свободное место сетки → в свободные ячейки."""
+        files = self._files_from_drop_event(event)
+        self._set_drop_visuals(False)
+        for slot in self.slot_widgets:
+            try:
+                slot.set_drop_hint(False)
+            except tk.TclError:
+                pass
+        if not files:
+            self.set_status("Перетащены не изображения")
+            return getattr(self, "_dnd_copy", "copy")
+        placed = self.fill_slots(files, start=None,
+                                 undo_label="Перетаскивание фото")
+        self.set_status(f"Перетащено файлов: {placed} → свободные ячейки")
+        return getattr(self, "_dnd_copy", "copy")
+
+    def _update_grid_summary(self):
+        """Чипы над сеткой: сколько фото, выделено, масштаб, готовность."""
+        if not hasattr(self, "grid_count_chip"):
+            return
+        p = self.palette
+        n = sum(1 for path in self.photos if path)
+        total = len(self.photos)
+        self.grid_count_chip.set_text(f"{n} / {total}", p["cyan"])
+        self.selection_chip.set_text(
+            f"выделено {len(self.marked)} из {total}",
+            p["amber"] if self.marked else p["text_dim"])
+        try:
+            self.zoom_chip.set_text(f"{self.grid_thumb} px", p["magenta"])
+        except tk.TclError:
+            pass
+        if n >= total and total:
+            self.readiness_chip.set_text("ГОТОВО", p["lime"])
+        else:
+            self.readiness_chip.set_text(f"НЕ ХВАТАЕТ {total - n}",
+                                         p["amber"])
+        self._update_caption_preview()
+
+    def _update_caption_preview(self):
+        """Превью подписи выбранной ячейки в правой панели."""
+        if not hasattr(self, "caption_preview"):
+            return
+        p = self.palette
+        idx = self.selected_slot
+        if idx is None or idx >= len(self.captions):
+            idx = next((i for i, c in enumerate(self.captions)
+                        if c and c.strip()), 0)
+        text = ""
+        if 0 <= idx < len(self.captions):
+            text = (self.captions[idx] or "").strip()
+        try:
+            self.caption_preview.config(
+                text=text or "Подпись не задана",
+                fg=p["text"] if text else p["text_faint"])
+            self.caption_slot_chip.set_text(f"ЯЧЕЙКА {idx + 1}",
+                                            p["text_dim"])
+            filled = sum(1 for c in self.captions if c and c.strip())
+            self.caption_count_chip.set_text(
+                f"{filled} / {len(self.captions)}", p["cyan"])
+        except tk.TclError:
+            pass
 
     def open_captions_dialog(self):
         """Окно настроек подписей (плагин captions)."""
@@ -816,6 +1460,7 @@ class App:
             while len(self.captions) <= idx:
                 self.captions.append("")
         self.captions[idx] = text
+        self._update_caption_preview()
         self.schedule_preview()
     # ==================================================================
     #  STATUS BAR
@@ -846,7 +1491,7 @@ class App:
                 self.thumb_refs[idx] = None
         else:
             try:
-                thumb = self._make_thumb(path, 145)
+                thumb = self._make_thumb(path, self._thumb_size())
                 slot.set_thumb(thumb, animate=animate)
                 if idx < len(self.thumb_refs):
                     self.thumb_refs[idx] = thumb
@@ -857,6 +1502,7 @@ class App:
                     self.thumb_refs[idx] = None
         slot.set_marked(idx in self.marked)
         slot.update_border(selected=(self.selected_slot == idx))
+        self._update_caption_preview()
 
     def _make_thumb(self, path, size):
         from .core import load_rgb
@@ -870,6 +1516,7 @@ class App:
     #  КЛИКИ
     # ==================================================================
     def on_slot_click(self, idx, event=None):
+        self._set_active_tool("grid")
         state = getattr(event, "state", 0) or 0
         if not isinstance(state, int):
             state = 0
@@ -1287,7 +1934,8 @@ class App:
             self._syncing = False
 
         if hasattr(self, "quality_label"):
-            self.quality_label.config(text=f"{int(self.config['quality'])}%")
+            self.quality_label.config(
+                text=f"JPEG {int(self.config['quality'])}%")
         if hasattr(self, "quality_slider"):
             self.quality_slider.set(self.config["quality"], notify=False)
         if hasattr(self, "border_color_btn"):
@@ -1448,6 +2096,15 @@ class App:
         self.slot_actions.clear()
         self._preview_seq += 1
         self._preview_pil = None
+        self._export_reset()
+        for name in ("_preview_resize_job", "_grid_resize_job"):
+            job = getattr(self, name, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, name, None)
 
         try:
             if hasattr(self, "status_bar"):
@@ -1469,19 +2126,24 @@ class App:
             except Exception:
                 pass
 
-        self.palette = DARK if self.config["theme"] == "dark" else LIGHT
-        self.ttk = apply_theme(self.root, self.config["theme"])
+        # Редактор фото всегда в тёмном HUD — тема хаба сюда не применяется.
+        self.palette = HUD_PALETTE
+        self.ttk = apply_theme(self.root, "dark")
+        self.root.configure(bg=self.palette["bg"])
+        self._apply_hud_ttk()
         # после смены темы обновляем и титул, и цвета для будущих диалогов
-        apply_dark_titlebar(self.root, dark=self.palette is DARK,
+        apply_dark_titlebar(self.root, dark=True,
                             caption_color=self.palette["bg"],
                             text_color=self.palette["text"],
                             border_color=self.palette["border"])
         apply_dark_titlebar_to_toplevels(
-            self.root, dark=self.palette is DARK,
+            self.root, dark=True,
             caption_color=self.palette["bg"],
             text_color=self.palette["text"],
             border_color=self.palette["border"])
         self.toasts = ToastManager(self.root, self.palette)
+        self.grid_thumb = self._clamp_zoom(
+            self.config.get("grid_zoom", self.grid_thumb))
 
         self.rail_buttons = {}
         self.views = {}
@@ -1516,6 +2178,7 @@ class App:
             # накладывался бы повторно после каждой смены темы
             self.collage_hooks.clear()
             loader.load_all(self)
+            self._install_slot_dnd_hook()
         except Exception as e:
             print(f"reload_ui: плагины не перезагружены: {e}")
 
@@ -1549,7 +2212,7 @@ class App:
 
     def _on_quality_slider(self, value):
         q = int(round(value))
-        self.quality_label.config(text=f"{q}%")
+        self.quality_label.config(text=f"JPEG {q}%")
         self.config["quality"] = q
         self.config.save()
 
@@ -1587,10 +2250,37 @@ class App:
         p = self.palette
         self.preview_label.config(
             image="",
-            text=text or "Здесь появится коллаж\n\nВыберите фото\nили перетащите их в слоты",
+            text=text or "Здесь появится коллаж\n\nВыберите фото\n"
+                         "или перетащите их в ячейки",
             bg=p["bg"])
         self.preview_ref = None
         self._preview_pil = None
+
+    def _preview_max_size(self):
+        """Предел превью по размеру сцены — картинка не обрезается панелью."""
+        try:
+            width = self.preview_stage.winfo_width()
+            height = self.preview_stage.winfo_height()
+        except (AttributeError, tk.TclError):
+            width = height = 0
+        limit_w = min(620, max(180, width - 12)) if width > 80 else 520
+        limit_h = min(620, max(160, height - 12)) if height > 80 else 520
+        return int(limit_w), int(limit_h)
+
+    def _on_preview_stage_resize(self, _event=None):
+        """Сцена изменилась — пересчитать превью (с задержкой, без спешки)."""
+        if self._preview_resize_job is not None:
+            try:
+                self.root.after_cancel(self._preview_resize_job)
+            except Exception:
+                pass
+        self._preview_resize_job = self.root.after(
+            180, self._preview_after_resize)
+
+    def _preview_after_resize(self):
+        self._preview_resize_job = None
+        if any(self.photos):
+            self.schedule_preview()
 
     def _set_preview_image(self, img):
         self.preview_ref = ImageTk.PhotoImage(img)
@@ -1657,7 +2347,7 @@ class App:
                 return
             try:
                 img = self.apply_collage_hooks(img, for_preview=True)
-                img.thumbnail((620, 620), Image.LANCZOS)
+                img.thumbnail(self._preview_max_size(), Image.LANCZOS)
                 self._show_preview(img)
             except Exception as e:
                 self._show_placeholder(f"Ошибка:\n{e}")
@@ -1793,6 +2483,113 @@ class App:
             messagebox.showerror("Ошибка", result)
 
     # ==================================================================
+    #  ПРОГРЕСС ЭКСПОРТА (проценты + время + «Открыть папку»)
+    # ==================================================================
+    def _export_start(self, note="Сборка коллажа…"):
+        """Начать показ прогресса долгого экспорта."""
+        self._export_active = True
+        self._export_t0 = time.monotonic()
+        self._export_path = None
+        if getattr(self, "open_folder_btn", None) is not None:
+            self.open_folder_btn.set_enabled(False)
+        self._export_set(0, note)
+        self._export_tick()
+
+    def _export_set(self, percent, note=None):
+        if not hasattr(self, "export_bar"):
+            return
+        percent = int(max(0, min(100, round(float(percent)))))
+        try:
+            self.export_bar.set(percent / 100.0)
+            self.export_percent.config(text=f"{percent}%")
+            if note:
+                # одна строка: длинное имя файла не наезжает на «Открыть папку»
+                self.export_note.config(text=hud.short(note, 26),
+                                        fg=self.palette["text_dim"])
+            self._update_export_time()
+        except tk.TclError:
+            pass
+
+    def _update_export_time(self):
+        if self._export_t0 is None or not hasattr(self, "export_time"):
+            return
+        elapsed = int(max(0, time.monotonic() - self._export_t0))
+        try:
+            self.export_time.config(
+                text=f"{elapsed // 60}:{elapsed % 60:02d}")
+        except tk.TclError:
+            pass
+
+    def _export_tick(self):
+        self._export_job = None
+        if not self._export_active:
+            return
+        self._update_export_time()
+        try:
+            self._export_job = self.root.after(200, self._export_tick)
+        except Exception:
+            self._export_job = None
+
+    def _export_stop_timer(self):
+        self._export_active = False
+        if self._export_job is not None:
+            try:
+                self.root.after_cancel(self._export_job)
+            except Exception:
+                pass
+            self._export_job = None
+
+    def _export_finish(self, path, note):
+        """Экспорт завершён: 100 %, время остановлено, папка открываема."""
+        self._export_stop_timer()
+        self._export_path = path
+        self._export_set(100, note)
+        try:
+            self.export_note.config(fg=self.palette["lime"])
+            self.open_folder_btn.set_enabled(bool(path))
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _export_fail(self, note):
+        self._export_stop_timer()
+        self._export_set(0, note)
+        try:
+            self.export_note.config(fg=self.palette["danger"])
+            self.open_folder_btn.set_enabled(False)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _export_reset(self):
+        """Сброс индикатора (смена темы/пересборка интерфейса)."""
+        self._export_stop_timer()
+        self._export_t0 = None
+        self._export_path = None
+        if getattr(self, "open_folder_btn", None) is not None:
+            try:
+                self.open_folder_btn.set_enabled(False)
+            except tk.TclError:
+                pass
+
+    def open_export_folder(self):
+        """Открыть папку последнего сохранения (кнопка после экспорта)."""
+        path = self._export_path or self.last_save_path
+        if not path:
+            self.set_status("Папка появится после первого сохранения")
+            return
+        folder = os.path.dirname(os.path.abspath(path))
+        try:
+            import subprocess
+            if sys.platform == "win32":
+                os.startfile(folder)          # noqa: S606 — папка, не файл
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+            self.set_status(f"Открыта папка: {folder}")
+        except Exception as e:
+            self.set_status(f"Не удалось открыть папку: {e}")
+
+    # ==================================================================
     #  СОХРАНЕНИЕ
     # ==================================================================
     def combine_and_save(self, force_dialog=True):
@@ -1825,6 +2622,7 @@ class App:
             return
         self._saving = True
         self.set_status("Сохранение…")
+        self._export_start("Сборка коллажа…")
         if hasattr(self, "status_bar"):
             self.status_bar.set_progress(0.15)
 
@@ -1836,6 +2634,7 @@ class App:
         def fail(e):
             self._saving = False
             self.set_status("Ошибка сохранения")
+            self._export_fail("Не удалось сохранить")
             if hasattr(self, "status_bar"):
                 self.status_bar.set_progress(None)
             messagebox.showerror("Ошибка", f"Не удалось сохранить:\n{e}")
@@ -1848,6 +2647,7 @@ class App:
             except Exception as e:
                 fail(e)
                 return
+            self._export_set(60, "Запись файла…")
             if hasattr(self, "status_bar"):
                 self.status_bar.set_progress(0.6)
             self.run_task(lambda: (img, self._write_image(img, save_path, quality)),
@@ -1860,6 +2660,8 @@ class App:
                 self.status_bar.set_progress(1.0)
                 self.root.after(500, lambda: self.status_bar.set_progress(None))
             name = os.path.basename(save_path)
+            self._export_finish(
+                save_path, f"Сохранено · {size_mb:.2f} МБ")
             try:
                 self.save_btn.burst()            # искры успеха
                 self.track("export_save", w=img.width, h=img.height,
@@ -1935,6 +2737,20 @@ class App:
         self._status_reset_job = None
         self.update_status()
 
+    def _set_hud_action(self, button, text, enabled):
+        """Обновить HUD-кнопку с учётом disabled-состояния."""
+        if button is None:
+            return
+        try:
+            if hasattr(button, "set_text") and hasattr(button, "set_enabled"):
+                button.set_text(text)
+                button.set_enabled(bool(enabled))
+            else:
+                button.config(text=text,
+                              state="normal" if enabled else "disabled")
+        except tk.TclError:
+            pass
+
     def update_status(self):
         if not hasattr(self, "status_bar"):
             return
@@ -1946,38 +2762,42 @@ class App:
         b = int(self.config.get("border", 0))
         w = cols * cell + (cols + 1) * b
         h = rows * cell + (rows + 1) * b
+        ready = int(round(n * 100.0 / total)) if total else 0
 
+        # Нижняя строка: сколько фото, размер выхода и готовность.
         base = (
             f"{n}/{total} фото   ·   {w}×{h} px   ·   "
             f"{self.config['layout']}"
         )
         self.status_bar.set_status(base, "ready")
-
-        metrics = []
+        # Размер выхода уже есть в тексте слева — справа не дублируем.
+        metrics = [("готовность", f"{ready}%")]
         if self.marked:
-            metrics.append(("отмечено", len(self.marked)))
-        metrics += [
-            ("отмены", len(self._undo_stack)),
-            ("плагины", len(self.plugin_flags)),
-        ]
+            metrics.insert(0, ("выделено", f"{len(self.marked)} / {total}"))
         self.status_bar.set_metrics(metrics)
+
+        # Чипы над сеткой и в правой панели.
+        self._update_grid_summary()
+        p = self.palette
+        if getattr(self, "preview_size_chip", None) is not None:
+            self.preview_size_chip.set_text(f"{w}×{h}", p["cyan"])
+        if getattr(self, "output_size_label", None) is not None:
+            try:
+                self.output_size_label.config(text=f"{w}×{h} px")
+            except tk.TclError:
+                pass
 
         # кнопки массовых действий
         n_marked = len(self.marked)
-        if hasattr(self, "bulk_delete_btn"):
-            try:
-                self.bulk_delete_btn.config(
-                    text=f"Удалить ({n_marked})",
-                    state="normal" if n_marked else "disabled")
-                filled = set(self._filled_indices())
-                all_marked = bool(filled) and self.marked >= filled
-                self.mark_all_btn.config(
-                    text="Снять все" if all_marked else "Выбрать все",
-                    state="normal" if filled else "disabled")
-                self.clear_all_btn.config(
-                    state="normal" if filled else "disabled")
-            except tk.TclError:
-                pass
+        filled = set(self._filled_indices())
+        all_marked = bool(filled) and self.marked >= filled
+        self._set_hud_action(self.bulk_delete_btn,
+                             f"УДАЛИТЬ ({n_marked})", bool(n_marked))
+        self._set_hud_action(self.mark_all_btn,
+                             "СНЯТЬ ВСЕ" if all_marked else "ВЫБРАТЬ ВСЕ",
+                             bool(filled))
+        self._set_hud_action(self.clear_all_btn, "ОЧИСТИТЬ ВСЁ",
+                             bool(filled))
 
     def show_hotkeys(self):
         from .screens import about
@@ -2055,6 +2875,9 @@ class App:
         self.root.bind("<Control-z>", lambda e: self.undo())
         self.root.bind("<Control-Z>", lambda e: self.redo())
         self.root.bind("<Control-y>", lambda e: self.redo())
+        # основное действие по плану 12.1 — Ctrl+Enter
+        self.root.bind("<Control-Return>",
+                       lambda e: self.combine_and_save(force_dialog=False))
 
     def _on_tk_error(self, exc, val, tb):
         import traceback
@@ -2106,7 +2929,9 @@ class App:
             return
         self._torn_down = True
         # отложенные задачи редактора больше не должны срабатывать
-        for name in ("_preview_job", "_status_reset_job", "_task_poll"):
+        self._export_stop_timer()
+        for name in ("_preview_job", "_status_reset_job", "_task_poll",
+                     "_export_job", "_grid_resize_job", "_preview_resize_job"):
             job = getattr(self, name, None)
             if job is not None:
                 try:
@@ -2126,7 +2951,7 @@ class App:
         for seq in ("<Control-o>", "<Control-s>", "<Control-S>", "<F5>",
                     "<Escape>", "<Delete>", "<Control-a>", "<Control-A>",
                     "<Control-Shift-C>", "<Control-comma>", "<Control-z>",
-                    "<Control-Z>", "<Control-y>"):
+                    "<Control-Z>", "<Control-y>", "<Control-Return>"):
             try:
                 self.root.unbind(seq)
             except tk.TclError:

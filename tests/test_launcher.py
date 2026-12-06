@@ -1,5 +1,6 @@
 """Общее меню и панель модуля Word (с подставными сценариями)."""
 import gc
+import re
 import sys
 import time
 import tkinter as tk
@@ -15,7 +16,9 @@ from photogrid import updater                                         # noqa: E4
 from photogrid.config import Config                                   # noqa: E402
 from photogrid.launcher import hub as hubmod                          # noqa: E402
 from photogrid.launcher import registry                               # noqa: E402
+from photogrid.launcher import word_panel as word_panel_mod           # noqa: E402
 from photogrid.launcher.hub import HubScreen                          # noqa: E402
+from photogrid.screens import ai_hud                                  # noqa: E402
 from photogrid.theme import DARK, LIGHT                               # noqa: E402
 from photogrid.word import flow as wflow                              # noqa: E402
 
@@ -103,6 +106,8 @@ class Script:
                             if cancel.is_set():
                                 return wflow.Outcome("cancelled", "Загрузка отменена.")
                             time.sleep(0.02)
+                    elif st[0] == "sleep":
+                        time.sleep(st[1])
                     else:
                         report(*st)
                 return script.outcome
@@ -198,12 +203,28 @@ def test_panel_consent_no_returns_without_installing(world):
     h._close()
 
 
+def _action_texts(widget):
+    """Тексты кнопок HUD (Canvas) и обычных tk.Button в панели действий."""
+    texts = []
+    for w in _walk(widget):
+        try:
+            if w.winfo_class() not in ("Button", "Canvas"):
+                continue
+            text = w.cget("text")
+        except tk.TclError:
+            continue
+        if text:
+            texts.append(str(text))
+    return texts
+
+
 def test_panel_error_has_retry_log_and_back(world):
     h = _open_panel(world, Script([("package", "fail", "нет связи")],
                                   wflow.Outcome("error", "Нет связи с сервером.", "package:network")))
     assert pump_until(world.root, lambda: h._panel.outcome is not None, 5)
-    texts = [w.cget("text") for w in _walk(h._panel.actions) if w.winfo_class() == "Button"]
-    assert "Открыть журнал" in texts and "Назад в меню" in texts
+    texts = _action_texts(h._panel.actions)
+    assert "ОТКРЫТЬ ЖУРНАЛ" in texts and "НАЗАД" in texts
+    assert "ПРОВЕРИТЬ" in texts
     h._close()
 
 
@@ -216,6 +237,159 @@ def test_panel_survives_crashing_flow(world):
     h = _open_panel(world, factory)
     assert pump_until(world.root, lambda: h._panel.outcome is not None, 5)
     assert h._panel.outcome.kind == "error" and "журнал" in h._panel.msg.cget("text")
+    h._close()
+
+
+# ------------------------------------------------- 12. Word: HUD-сценарий
+def test_word_panel_has_three_hud_steps_and_status_time(world):
+    """Три шага HUD: проверка → установка → проверка после установки.
+
+    Текущий шаг — магента, выполненный — lime; у статусов есть время.
+    """
+    script = Script([
+        ("check", "running"),
+        ("sleep", 0.6),
+        ("check", "ok", "Word 2021 (сборка 16.0.17328)"),
+        ("launch", "running"),
+        ("sleep", 0.5),
+        ("launch", "ok"),
+    ], wflow.Outcome("launched", "Word запущен."))
+    h = _open_panel(world, script)
+    p = h._panel
+
+    assert [title for _key, title in word_panel_mod.STORY_STEPS] == [
+        "ПРОВЕРКА WORD", "УСТАНОВКА", "ПРОВЕРКА ПОСЛЕ УСТАНОВКИ"]
+    assert pump_until(world.root, lambda: p.story.state["check"] == "running", 5)
+    assert p.story.status_text("check").startswith("ИДЁТ")
+    assert not p.buttons["check"].is_enabled()
+    assert p._tips["check"].text == "Дождитесь завершения текущего шага"
+    assert p.story.itemcget(p.story.find_withtag("label_check")[0],
+                            "fill").lower() == ai_hud.MAGENTA.lower()
+    assert p.story.itemcget(p.story.find_withtag("state_check")[0],
+                            "fill").lower() == ai_hud.MAGENTA.lower()
+
+    assert pump_until(world.root, lambda: p.story.state["postcheck"] == "running", 5)
+    # Word уже подходит: установка пропущена, проверка после установки идёт.
+    assert p.story.state["check"] == "ok" and p.story.state["install"] == "skip"
+    assert pump_until(world.root, lambda: p.outcome is not None, 6)
+    assert p.story.state["postcheck"] == "ok"
+    assert p.story.itemcget(p.story.find_withtag("label_check")[0],
+                            "fill").lower() == ai_hud.LIME.lower()
+    assert re.match(r"ГОТОВО \d+:\d{2}", p.story.status_text("check"))
+    assert p.msg.cget("text") == "Word запущен."
+    assert not world.errors
+    h._close()
+
+
+def test_word_panel_buttons_hints_and_disabled_states(world):
+    """Четыре кнопки с HUD-подписями; неактивные объясняют причину."""
+    h = _open_panel(world, Script([("check", "ok", "Word 2021"), ("launch", "ok")],
+                                  wflow.Outcome("launched", "Word запущен.")))
+    p = h._panel
+    assert pump_until(world.root, lambda: p.outcome is not None, 5)
+    assert [p.buttons[key].cget("text") for key in
+            ("check", "install", "open", "back")] == [
+        "ПРОВЕРИТЬ", "УСТАНОВИТЬ", "ОТКРЫТЬ WORD", "НАЗАД"]
+
+    assert p.buttons["check"].is_enabled()
+    assert p.buttons["back"].is_enabled()
+    assert p.buttons["open"].is_enabled()
+    assert not p.buttons["install"].is_enabled()
+    assert p.hint.cget("text") == "Word уже установлен — можно открыть"
+    assert p._tips["install"].text == "Word уже установлен — установка не требуется"
+    assert p._tips["open"].text == "Word уже установлен — можно открыть"
+
+    # «НАЗАД» возвращает в хаб (окно модуля закрывается).
+    p.buttons["back"]._invoke()
+    assert pump_until(world.root, lambda: h._panel is None, 5)
+    h._close()
+
+
+def test_word_panel_admin_rights_error_is_inline(world):
+    """Ошибка прав администратора — красная строка и подсказка, без диалогов."""
+    outcome = wflow.Outcome(
+        "error", "Установка отменена: не получено разрешение на запуск "
+                 "от имени администратора.", "install:1223")
+    h = _open_panel(world, Script(
+        [("check", "warn", "Word 2019"), ("package", "ok", "setup.exe"),
+         ("install", "fail", "Нет прав")], outcome))
+    p = h._panel
+    assert pump_until(world.root, lambda: p.outcome is not None, 5)
+    assert p.story.state["install"] == "fail"
+    assert p.story.itemcget(p.story.find_withtag("label_install")[0],
+                            "fill").lower() == ai_hud.RED.lower()
+    assert "права администратора" in p.hint.cget("text")
+    assert p.msg.cget("fg").lower() == ai_hud.RED.lower()
+    # Проверку и установку можно повторить, журнал доступен.
+    assert p.buttons["check"].is_enabled() and p.buttons["install"].is_enabled()
+    assert "ОТКРЫТЬ ЖУРНАЛ" in _action_texts(p.actions)
+    assert not world.errors
+    h._close()
+
+
+def test_word_panel_network_error_hint(world):
+    """Нет интернета для загрузки установщика — отдельная подсказка."""
+    outcome = wflow.Outcome("error", "Нет связи с сервером. Проверьте интернет.",
+                            "package:network")
+    h = _open_panel(world, Script([("check", "warn", "Word 2019"),
+                                   ("package", "fail", "нет связи")], outcome))
+    p = h._panel
+    assert pump_until(world.root, lambda: p.outcome is not None, 5)
+    assert p.story.state["install"] == "fail"
+    assert p.hint.cget("text") == "Нет интернета для загрузки установщика"
+    h._close()
+
+
+def test_word_panel_install_button_confirms_consent_and_shows_progress(world):
+    """«УСТАНОВИТЬ» подтверждает согласие; загрузка показывает прогресс."""
+    script = Script([
+        ("check", "warn", "Word 2019"),
+        ("ask",),
+        ("download", "running"),
+        ("progress", 160 * 1024 ** 2, 3 * 1024 ** 3),
+        ("sleep", 0.5),
+        ("download", "ok"),
+        ("install", "running"),
+        ("sleep", 0.3),
+        ("install", "ok"),
+        ("launch", "ok"),
+    ], wflow.Outcome("launched", "Word запущен."), ask=CTX)
+    h = _open_panel(world, script)
+    p = h._panel
+    assert pump_until(world.root, lambda: p.consent.winfo_ismapped(), 5)
+    assert p.buttons["install"].is_enabled()
+    assert p._tips["install"].text == "Подтвердить установку Word 2021"
+
+    p.buttons["install"]._invoke()
+    assert pump_until(world.root,
+                      lambda: p.story.state["install"] == "running"
+                      and p.prog.winfo_ismapped(), 5)
+    assert p.bar.winfo_ismapped()
+    assert "из" in p.prog_text.cget("text")
+    assert script.answer is True
+    assert pump_until(world.root, lambda: p.outcome is not None, 7)
+    assert p.outcome.kind == "launched"
+    assert not p.prog.winfo_ismapped()
+    h._close()
+
+
+def test_word_panel_open_word_launches_detected_version(world, monkeypatch):
+    """«ОТКРЫТЬ WORD» открывает найденную установленную версию."""
+    class Info:
+        installed = True
+        exe_path = r"C:\Office\WINWORD.EXE"
+
+    calls = []
+    monkeypatch.setattr(word_panel_mod.wdetect, "detect_word", lambda: Info())
+    monkeypatch.setattr(word_panel_mod.service, "launch_word",
+                        lambda info: calls.append(info))
+    h = _open_panel(world, Script([("check", "ok", "Word 2021"), ("launch", "ok")],
+                                  wflow.Outcome("launched", "Word запущен.")))
+    p = h._panel
+    assert pump_until(world.root, lambda: p.outcome is not None, 5)
+    p.open_word()
+    assert calls and calls[0].exe_path.endswith("WINWORD.EXE")
+    assert p.msg.cget("text") == "Word запущен."
     h._close()
 
 

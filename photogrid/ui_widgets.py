@@ -1,5 +1,6 @@
 """Кастомные виджеты. Иконки — Segoe MDL2 Assets (Windows 10/11)."""
 import tkinter as tk
+import tkinter.ttk as ttk
 import math
 import random
 
@@ -1043,12 +1044,22 @@ class IconButton(tk.Canvas):
 #  Слот под фото
 # ==============================================================
 class Slot(tk.Canvas):
+    """Ячейка фото: миниатюра, номер ячейки или плейсхолдер «перетащите фото».
+
+    Размер ячейки меняется зумом сетки (``set_size``) — поэтому W/H/RADIUS
+    хранятся в экземпляре, а не только в классе. Рамка умеет показывать
+    магентовую подсветку при перетаскивании файла прямо в ячейку.
+    """
+
     W = 168
     H = 168
     RADIUS = 14
 
     def __init__(self, master, palette, index,
-                 on_click, on_right_click, on_double_click):
+                 on_click, on_right_click, on_double_click, size=None):
+        self.size_px = max(72, int(size if size is not None else self.W))
+        self.W = self.H = self.size_px
+        self.RADIUS = max(8, int(round(self.size_px * 0.083)))
         super().__init__(
             master, width=self.W, height=self.H,
             bg=palette["surface"], highlightthickness=0,
@@ -1060,6 +1071,7 @@ class Slot(tk.Canvas):
         self.hover = False
         self.selected = False
         self.marked = False        # отмечен для массового удаления
+        self.drop_hint = False     # над ячейкой тащат файл из Проводника
         self.thumb = None
         self._hv = 0.0             # плавное наведение 0..1
         self._sel = 0.0            # плавная подсветка выбора 0..1
@@ -1073,6 +1085,33 @@ class Slot(tk.Canvas):
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self._redraw()
+
+    # ------------------------------------------------------------------ размер
+    def set_size(self, size):
+        """Сменить размер ячейки (зум сетки). Миниатюру перерисует app."""
+        size = max(72, int(size))
+        if size == self.size_px:
+            return
+        self.size_px = size
+        self.W = self.H = size
+        self.RADIUS = max(8, int(round(size * 0.083)))
+        try:
+            self.configure(width=size, height=size)
+        except tk.TclError:
+            return
+        self._redraw()
+
+    def set_drop_hint(self, on):
+        """Подсветка «сюда можно бросить фото» (магента, двойная рамка)."""
+        on = bool(on)
+        if on == self.drop_hint:
+            return
+        self.drop_hint = on
+        self._redraw()
+
+    def _font(self, size, bold=False):
+        return ("Segoe UI", max(7, int(size)), "bold") if bold else \
+            ("Segoe UI", max(7, int(size)))
 
     def _on_enter(self, _):
         self.hover = True
@@ -1154,6 +1193,14 @@ class Slot(tk.Canvas):
             bc = _blend_hex(p["accent_hi"], bc, self._flash)
             bw = 2
 
+        # Магентовая подсветка при перетаскивании файла из Проводника:
+        # двойная рамка + лёгкая заливка, чтобы ячейка читалась как цель.
+        if self.drop_hint:
+            magenta = p.get("magenta", p["accent"])
+            bc = _blend_hex(magenta, bc, 0.95)
+            bg = _blend_hex(_blend_hex(magenta, p["slot_bg"], 0.14), bg, 0.78)
+            bw = max(bw, 2)
+
         rounded_rect(self, 1, 1, w - 1, h - 1, radius=r,
                      fill=bg, outline=bc, width=bw)
 
@@ -1166,18 +1213,29 @@ class Slot(tk.Canvas):
                         "gray25" if self._reveal < 0.85 else "gray12")
                 self.create_rectangle(3, 3, w - 3, h - 3, fill=bg,
                                       outline="", stipple=stip)
+            self._draw_number_badge(w, h)
         else:
             cx, cy = w / 2, h / 2
             color = _blend_hex(p["accent"], p["text_faint"], hv)
             lift = 3 * hv                               # плюс «подпрыгивает»
             # неоновый плюс: «включается» при наведении
             glow = round(min(1.0, hv * 1.1) * 4) / 4.0
-            icons.draw_neon(self, "plus", cx, cy - 22 - lift, size=26,
-                            color=neon_color(icons.NEON["violet"], p["text_faint"], glow),
+            icons.draw_neon(self, "plus", cx, cy - h * 0.16 - lift,
+                            size=max(18, int(w * 0.15)),
+                            color=neon_color(icons.NEON["violet"],
+                                             p["text_faint"], glow),
                             glow=glow)
             tc = _blend_hex(p["text"], p["text_dim"], hv)
-            self.create_text(cx, cy + 30, text=f"Фото {self.index + 1}",
-                             fill=tc, font=("Segoe UI", 10))
+            if self.drop_hint:
+                tc = p.get("magenta", p["accent"])
+            self.create_text(cx, cy + h * 0.11,
+                             text="Перетащите фото",
+                             fill=tc, font=self._font(max(7, int(w / 17))))
+            # номер ячейки — всегда виден, даже когда ячейка пустая
+            self.create_text(cx, cy + h * 0.29,
+                             text=f"ЯЧЕЙКА {self.index + 1}",
+                             fill=p["text_faint"],
+                             font=self._font(max(7, int(w / 24)), bold=True))
 
         if self.marked:
             # галочка-бейдж в правом верхнем углу
@@ -1187,6 +1245,21 @@ class Slot(tk.Canvas):
             self.create_line(bx - 5, by, bx - 1, by + 4, bx + 5, by - 4,
                              fill="#ffffff", width=2, capstyle="round",
                              joinstyle="round")
+
+    def _draw_number_badge(self, w, h):
+        """Номер ячейки поверх миниатюры: тёмная плашка и моно-цифры."""
+        p = self.palette
+        text = f"№{self.index + 1}"
+        pad_x, pad_y = 5, 2
+        bw = max(20, 8 * len(text) + 2 * pad_x)
+        bh = max(15, int(round(w * 0.09)) + 2 * pad_y)
+        x, y = 7, 7
+        rounded_rect(self, x, y, x + bw, y + bh, radius=4,
+                     fill=p.get("bg", p["slot_bg"]),
+                     outline=p.get("border_hi", p["slot_border"]), width=1)
+        self.create_text(x + bw / 2, y + bh / 2, text=text,
+                         fill=p.get("cyan", p["accent_hi"]),
+                         font=self._font(max(7, int(bh * 0.55)), bold=True))
 
 
 # ==============================================================
@@ -1314,6 +1387,245 @@ def enable_mousewheel(canvas):
     canvas.bind("<Enter>", _on_enter, add="+")
     canvas.bind("<Leave>", _on_leave, add="+")
     canvas.bind("<Destroy>", _on_destroy, add="+")
+
+
+# ==============================================================
+#  Плавно прокручиваемая область (сетка фото, панель инструментов)
+# ==============================================================
+class SmoothScrollFrame(tk.Frame):
+    """Область с вертикальной прокруткой: колесо/клавиши и плавный ход.
+
+    Полоса прокрутки появляется только когда содержимое не помещается.
+    Колесо обрабатывается прямой привязкой ко всем детям (а не bind_all),
+    поэтому две такие области рядом не перехватывают событие друг у друга.
+    """
+
+    def __init__(self, master, palette, bg=None, height=200,
+                 step=0.075, **kwargs):
+        self.palette = palette
+        self._bg = bg or palette.get("surface", palette.get("bg", "#111"))
+        super().__init__(master, bg=self._bg, **kwargs)
+        self._step = float(step)
+        self._anim = anim.get(self)
+        self._scroll_key = (id(self), "smooth-scroll")
+        self._bar_visible = True
+
+        self.canvas = tk.Canvas(self, bg=self._bg, height=height,
+                                highlightthickness=0, bd=0, takefocus=1)
+        self.vbar = ttk.Scrollbar(self, orient="vertical",
+                                  command=self._on_scrollbar)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.vbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.inner = tk.Frame(self.canvas, bg=self._bg)
+        self._win = self.canvas.create_window((0, 0), window=self.inner,
+                                              anchor="nw")
+        self.canvas.configure(yscrollcommand=self._on_yview)
+
+        self.inner.bind("<Configure>", self._on_inner)
+        self.canvas.bind("<Configure>", self._on_canvas)
+        self.canvas.bind("<Destroy>", self._on_destroy, add="+")
+
+        for seq, fn in (("<Prior>", lambda e: self.scroll_page(-1)),
+                        ("<Next>", lambda e: self.scroll_page(1)),
+                        ("<Home>", lambda e: self.scroll_home()),
+                        ("<End>", lambda e: self.scroll_end()),
+                        ("<Up>", lambda e: self.scroll_units(-1)),
+                        ("<Down>", lambda e: self.scroll_units(1)),
+                        ("<Button-1>", lambda e: self.canvas.focus_set())):
+            try:
+                self.canvas.bind(seq, fn)
+            except tk.TclError:
+                pass
+        self.bind_wheel_tree()
+
+    # ----------------------------------------------------------- геометрия
+    def _on_inner(self, _event=None):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            return
+        self._sync_bar()
+
+    def _on_canvas(self, event):
+        try:
+            # содержимое всегда по ширине области — горизонтального скролла нет
+            self.canvas.itemconfigure(self._win, width=max(1, event.width))
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            return
+        self._sync_bar()
+
+    def _on_yview(self, first, last):
+        try:
+            self.vbar.set(first, last)
+        except tk.TclError:
+            return
+        self._sync_bar()
+
+    def _sync_bar(self):
+        """Скрыть/показать полосу: она нужна только при переполнении."""
+        try:
+            first, last = self.canvas.yview()
+        except tk.TclError:
+            return
+        need = first > 0.001 or last < 0.999
+        if need == self._bar_visible:
+            return
+        self._bar_visible = need
+        try:
+            if need:
+                self.vbar.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                self.vbar.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _on_scrollbar(self, *args):
+        try:
+            if args and args[0] == "moveto":
+                self.canvas.yview_moveto(float(args[1]))
+            elif args and args[0] == "scroll":
+                self.canvas.yview_scroll(int(args[1]), args[2])
+        except (tk.TclError, ValueError, IndexError):
+            pass
+        self._sync_bar()
+
+    # ------------------------------------------------------------- прокрутка
+    def _walk(self, widget):
+        yield widget
+        try:
+            children = widget.winfo_children()
+        except tk.TclError:
+            children = []
+        for child in children:
+            yield from self._walk(child)
+
+    def bind_wheel_tree(self, widget=None):
+        """Привязать колесо ко всем детям (вызывать после пересборки сетки)."""
+        for child in self._walk(widget or self.inner):
+            if getattr(child, "_pe_scroll_bound", False):
+                continue
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    child.bind(seq, self._on_wheel, add="+")
+                except tk.TclError:
+                    pass
+            try:
+                child._pe_scroll_bound = True
+            except Exception:
+                pass
+
+    def _on_wheel(self, event):
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self.scroll_units(-delta / 120.0)
+        else:
+            num = getattr(event, "num", 0)
+            self.scroll_units(-1 if num == 4 else 1)
+        return "break"
+
+    def scroll_units(self, units):
+        """Плавный сдвиг на ``units`` «щелчков» колеса (дробные допустимы)."""
+        try:
+            first, last = self.canvas.yview()
+        except tk.TclError:
+            return
+        span = last - first
+        if span >= 0.999:
+            return
+        start = first
+        target = max(0.0, min(1.0 - span, first + units * self._step))
+        if abs(target - start) < 0.0005:
+            return
+
+        def upd(t):
+            try:
+                self.canvas.yview_moveto(start + (target - start) * t)
+            except tk.TclError:
+                pass
+
+        self._anim.animate(110, upd, key=self._scroll_key,
+                           easing=anim.ease_out_quad, target=self.canvas)
+
+    def scroll_page(self, direction):
+        try:
+            first, last = self.canvas.yview()
+        except tk.TclError:
+            return "break"
+        span = last - first
+        if span >= 0.999:
+            return "break"
+        self.scroll_units(direction * 4)
+        return "break"
+
+    def scroll_home(self):
+        try:
+            self.canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def scroll_end(self):
+        try:
+            self.canvas.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_destroy(self, event):
+        if event.widget is self.canvas:
+            try:
+                self._anim.cancel(self._scroll_key)
+            except Exception:
+                pass
+
+
+# ==============================================================
+#  HUD-индикатор прогресса (длинные операции: экспорт, сборка)
+# ==============================================================
+class HudProgressBar(tk.Canvas):
+    """Тонкая полоса прогресса с неоновым заполнением и «искрой» на конце."""
+
+    def __init__(self, master, palette, height=6, color=None, **kwargs):
+        self.palette = palette
+        self._color = color or palette.get("accent", "#22D3EE")
+        self._value = 0.0
+        super().__init__(master, height=max(4, int(height)),
+                         bg=palette.get("surface", palette.get("bg", "#111")),
+                         highlightthickness=0, bd=0, **kwargs)
+        self.bind("<Configure>", lambda e: self._redraw())
+
+    def set(self, value):
+        value = max(0.0, min(1.0, float(value)))
+        if abs(value - self._value) < 0.0005:
+            return
+        self._value = value
+        self._redraw()
+
+    def get(self):
+        return self._value
+
+    def _redraw(self):
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+        p = self.palette
+        w = max(1, self.winfo_width())
+        h = max(1, self.winfo_height())
+        cy = h / 2
+        rounded_rect(self, 0, cy - 2, w, cy + 2, radius=2,
+                     fill=p.get("surface_hi", p.get("border", "#333")),
+                     outline="")
+        if self._value <= 0:
+            return
+        fill_w = max(2.0, (w - 2) * self._value)
+        rounded_rect(self, 0, cy - 2, fill_w, cy + 2, radius=2,
+                     fill=self._color, outline="")
+        if fill_w > 8:
+            self.create_oval(fill_w - 3, cy - 3, fill_w + 3, cy + 3,
+                             fill="#ffffff", outline="")
 
 
 # ==============================================================
@@ -1728,9 +2040,10 @@ class AnimatedStatusBar(tk.Canvas):
                     fill=p["accent_hi"] if moving else p["text"],
                     font=("Segoe UI", 9, "bold"),
                 )
-                value_w = max(20, len(str(value)) * 7 + 4)
+                # запас по ширине: иначе «готовность» прилипает к «100%»
+                value_w = max(24, len(str(value)) * 8 + 6)
                 self.create_text(
-                    x - value_w - 4, cy, text=label, anchor="e",
+                    x - value_w - 8, cy, text=label, anchor="e",
                     fill=p["text_faint"], font=("Segoe UI", 8),
                 )
                 label_w = len(label) * 6 + 8
